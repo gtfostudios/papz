@@ -1,0 +1,1020 @@
+//! CLI flags and MCP-compatible JSON configuration loader.
+//! Independent Rust loader honoring drop-in Playwright-MCP JSON config schemas
+//! (e.g. `~/.gemini/config/papz.config.json`) and `--caps` flags.
+
+use crate::engine::BrowserKind;
+use anyhow::{Context, Result};
+use clap::Parser;
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "papz",
+    version,
+    about = "Fast Rust browser MCP server (86 tools; Chromium, Firefox, WebKit, Servo) & headless QA CLI"
+)]
+pub struct CliArgs {
+    /// Path to JSON browser/MCP configuration file.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Comma-separated optional capability groups (e.g. "storage,pdf,vision").
+    #[arg(long)]
+    pub caps: Option<String>,
+
+    /// Target browser engine (`chromium`, `firefox`, `webkit`, `servo`; overrides config & PAPZ_BROWSER).
+    #[arg(long)]
+    pub browser: Option<String>,
+
+    /// Explicit path to Chromium / Chrome binary (overrides auto-discovery and PAPZ_CHROMIUM).
+    #[arg(long)]
+    pub chromium: Option<PathBuf>,
+
+    /// Explicit path to Firefox binary (overrides auto-discovery and PAPZ_FIREFOX).
+    #[arg(long)]
+    pub firefox: Option<PathBuf>,
+
+    /// Explicit path to WebKit WebDriver binary (`WebKitWebDriver`, `WPEWebDriver`, or `safaridriver`; overrides PAPZ_WEBKIT).
+    #[arg(long)]
+    pub webkit: Option<PathBuf>,
+
+    /// Explicit path to Servo browser binary (`servoshell` / `servo`; overrides PAPZ_SERVO).
+    #[arg(long)]
+    pub servo: Option<PathBuf>,
+
+    /// Attach to an existing Chromium/Chrome/Edge CDP endpoint (`http://127.0.0.1:9222` or `ws://...`; overrides PAPZ_CDP_URL).
+    #[arg(long)]
+    pub cdp_url: Option<String>,
+
+    /// Attach to an existing Firefox W3C WebDriver BiDi endpoint (`ws://127.0.0.1:<port>`; overrides PAPZ_BIDI_URL).
+    #[arg(long)]
+    pub bidi_url: Option<String>,
+
+    /// Connect to a local authenticated `papz relay` (`--relay` uses state file port, or pass `ws://127.0.0.1:19222`; overrides PAPZ_RELAY).
+    #[arg(long, num_args = 0..=1, default_missing_value = "auto")]
+    pub relay: Option<String>,
+
+    /// Custom directory for `papz relay` credentials & pairing state (default `~/.config/papz/relay`; overrides PAPZ_RELAY_DIR).
+    #[arg(long)]
+    pub relay_dir: Option<PathBuf>,
+
+    /// Strict read-only mode: blocks all mutating input/cookie/storage/route tools and JS eval (overrides PAPZ_READ_ONLY).
+    #[arg(long)]
+    pub read_only: bool,
+
+    /// Permit `browser_evaluate` while `--read-only` is active (explicit opt-in; default false).
+    #[arg(long)]
+    pub read_only_allow_eval: bool,
+
+    /// Comma-separated allowed domain patterns (e.g. `x.com,*.x.com,localhost`; overrides PAPZ_ALLOW_DOMAINS).
+    #[arg(long)]
+    pub allow_domains: Option<String>,
+
+    /// Output directory for screenshots/snapshots (overrides config.outputDir).
+    #[arg(long)]
+    pub output_dir: Option<PathBuf>,
+
+    /// Allow reading/writing files outside outputDir, workspace cwd, and system temp dir.
+    #[arg(long)]
+    pub allow_unrestricted_file_access: bool,
+
+    /// Allow navigating to local `file://` URLs (blocked by default to prevent file exfiltration).
+    #[arg(long)]
+    pub allow_file_urls: bool,
+
+    /// Optional CLI QA subcommand (omit to run the MCP stdio server).
+    #[command(subcommand)]
+    pub command: Option<crate::qa::QaCommand>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawConfigFile {
+    #[serde(default)]
+    pub browser: RawBrowserConfig,
+    pub output_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub timeouts: RawTimeouts,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawBrowserConfig {
+    pub browser_name: Option<String>,
+    pub isolated: Option<bool>,
+    #[serde(default)]
+    pub launch_options: RawLaunchOptions,
+    #[serde(default)]
+    pub context_options: RawContextOptions,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawLaunchOptions {
+    pub headless: Option<bool>,
+    pub executable_path: Option<PathBuf>,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawContextOptions {
+    pub viewport: Option<Viewport>,
+    pub ignore_https_errors: Option<bool>,
+    pub user_agent: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub struct Viewport {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 900,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawTimeouts {
+    pub action: Option<u64>,
+    pub navigation: Option<u64>,
+    pub idle: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedConfig {
+    pub browser: BrowserKind,
+    pub chromium_path: Option<PathBuf>,
+    pub firefox_path: Option<PathBuf>,
+    pub webkit_path: Option<PathBuf>,
+    pub servo_path: Option<PathBuf>,
+    pub cdp_url: Option<String>,
+    pub bidi_url: Option<String>,
+    pub relay_url: Option<String>,
+    pub relay_dir: Option<PathBuf>,
+    pub headless: bool,
+    pub isolated: bool,
+    pub launch_args: Vec<String>,
+    pub viewport: Viewport,
+    pub ignore_https_errors: bool,
+    pub user_agent: Option<String>,
+    pub output_dir: PathBuf,
+    pub action_timeout: Duration,
+    pub navigation_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub capabilities: HashSet<String>,
+    pub allow_unrestricted_file_access: bool,
+    pub allow_file_urls: bool,
+    pub read_only: bool,
+    pub read_only_allow_eval: bool,
+    pub allowed_domains: Vec<String>,
+}
+
+impl Default for ResolvedConfig {
+    fn default() -> Self {
+        let mut capabilities = HashSet::new();
+        for cap in ["core", "core-navigation", "core-input", "core-tabs"] {
+            capabilities.insert(cap.to_string());
+        }
+        Self {
+            browser: BrowserKind::Chromium,
+            chromium_path: discover_chromium(true),
+            firefox_path: discover_firefox(),
+            webkit_path: discover_webkit(),
+            servo_path: discover_servo(),
+            cdp_url: None,
+            bidi_url: None,
+            relay_url: None,
+            relay_dir: None,
+            headless: true,
+            isolated: true,
+            launch_args: vec!["--disable-gpu".to_string()],
+            viewport: Viewport::default(),
+            ignore_https_errors: true,
+            user_agent: None,
+            output_dir: std::env::temp_dir().join("papz"),
+            action_timeout: Duration::from_millis(10_000),
+            navigation_timeout: Duration::from_millis(30_000),
+            idle_timeout: Duration::from_millis(300_000),
+            capabilities,
+            allow_unrestricted_file_access: false,
+            allow_file_urls: false,
+            read_only: false,
+            read_only_allow_eval: false,
+            allowed_domains: Vec::new(),
+        }
+    }
+}
+
+impl ResolvedConfig {
+    /// Load and merge CLI arguments with optional JSON config file.
+    pub fn from_cli(args: &CliArgs) -> Result<Self> {
+        let raw = if let Some(ref path) = args.config {
+            let txt = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read config file {}", path.display()))?;
+            serde_json::from_str::<RawConfigFile>(&txt)
+                .with_context(|| format!("failed to parse JSON config {}", path.display()))?
+        } else {
+            RawConfigFile::default()
+        };
+
+        // 1. Apply browser & launch options.
+        let browser_name = args
+            .browser
+            .clone()
+            .or_else(|| std::env::var("PAPZ_BROWSER").ok())
+            .or_else(|| raw.browser.browser_name.clone());
+        let browser = match browser_name {
+            Some(ref name) if !name.trim().is_empty() => name.parse::<BrowserKind>()?,
+            _ => BrowserKind::Chromium,
+        };
+        let mut cfg = Self {
+            browser,
+            headless: raw.browser.launch_options.headless.unwrap_or(true),
+            isolated: raw.browser.isolated.unwrap_or(true),
+            ..Self::default()
+        };
+        if !raw.browser.launch_options.args.is_empty() {
+            cfg.launch_args = raw.browser.launch_options.args;
+        }
+        cfg.chromium_path = args
+            .chromium
+            .clone()
+            .or_else(|| {
+                (cfg.browser == BrowserKind::Chromium)
+                    .then(|| raw.browser.launch_options.executable_path.clone())
+                    .flatten()
+            })
+            .or_else(|| discover_chromium(cfg.headless));
+        cfg.firefox_path = args
+            .firefox
+            .clone()
+            .or_else(|| {
+                (cfg.browser == BrowserKind::Firefox)
+                    .then(|| raw.browser.launch_options.executable_path.clone())
+                    .flatten()
+            })
+            .or_else(discover_firefox);
+        cfg.webkit_path = args
+            .webkit
+            .clone()
+            .or_else(|| {
+                (cfg.browser == BrowserKind::WebKit)
+                    .then(|| raw.browser.launch_options.executable_path.clone())
+                    .flatten()
+            })
+            .or_else(discover_webkit);
+        cfg.servo_path = args
+            .servo
+            .clone()
+            .or_else(|| {
+                (cfg.browser == BrowserKind::Servo)
+                    .then(|| raw.browser.launch_options.executable_path.clone())
+                    .flatten()
+            })
+            .or_else(discover_servo);
+
+        // 2. Apply context options.
+        if let Some(vp) = raw.browser.context_options.viewport {
+            cfg.viewport = vp;
+        }
+        if let Some(ignore) = raw.browser.context_options.ignore_https_errors {
+            cfg.ignore_https_errors = ignore;
+        }
+        cfg.user_agent = raw.browser.context_options.user_agent;
+
+        // 3. Apply outputDir & timeouts.
+        if let Some(out) = args.output_dir.clone().or(raw.output_dir) {
+            cfg.output_dir = out;
+        }
+        if let Some(ms) = raw.timeouts.action {
+            cfg.action_timeout = Duration::from_millis(ms);
+        }
+        if let Some(ms) = raw.timeouts.navigation {
+            cfg.navigation_timeout = Duration::from_millis(ms);
+        }
+        if let Some(ms) = raw.timeouts.idle {
+            cfg.idle_timeout = Duration::from_millis(ms);
+        }
+
+        // 4. Merge capability flags from config + CLI `--caps`.
+        for cap in raw.capabilities {
+            let trimmed = cap.trim();
+            if !trimmed.is_empty() {
+                cfg.capabilities.insert(trimmed.to_string());
+            }
+        }
+        if let Some(ref caps_csv) = args.caps {
+            for cap in caps_csv.split(',') {
+                let trimmed = cap.trim();
+                if !trimmed.is_empty() {
+                    cfg.capabilities.insert(trimmed.to_string());
+                }
+            }
+        }
+        cfg.allow_unrestricted_file_access = args.allow_unrestricted_file_access;
+        cfg.allow_file_urls = args.allow_file_urls;
+
+        // 5. Direct attach endpoints (`--cdp-url` / `--bidi-url`) & guardrails (`--read-only`, `--allow-domains`).
+        cfg.cdp_url = args
+            .cdp_url
+            .clone()
+            .or_else(|| std::env::var("PAPZ_CDP_URL").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        cfg.bidi_url = args
+            .bidi_url
+            .clone()
+            .or_else(|| std::env::var("PAPZ_BIDI_URL").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        cfg.relay_url = args
+            .relay
+            .clone()
+            .or_else(|| std::env::var("PAPZ_RELAY").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        cfg.relay_dir = args.relay_dir.clone().or_else(|| {
+            std::env::var("PAPZ_RELAY_DIR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
+        if cfg.relay_url.is_some() || cfg.cdp_url.is_some() {
+            cfg.browser = BrowserKind::Chromium;
+            // Inherit the user's logged-in browser profile when attaching unless explicitly isolated.
+            if raw.browser.isolated.is_none() {
+                cfg.isolated = false;
+            }
+        } else if cfg.bidi_url.is_some() {
+            cfg.browser = BrowserKind::Firefox;
+            if raw.browser.isolated.is_none() {
+                cfg.isolated = false;
+            }
+        }
+
+        cfg.read_only = args.read_only || env_truthy("PAPZ_READ_ONLY");
+        cfg.read_only_allow_eval =
+            args.read_only_allow_eval || env_truthy("PAPZ_READ_ONLY_ALLOW_EVAL");
+        if let Some(csv) = args
+            .allow_domains
+            .clone()
+            .or_else(|| std::env::var("PAPZ_ALLOW_DOMAINS").ok())
+        {
+            for raw_dom in csv.split(',') {
+                let d = raw_dom.trim().to_ascii_lowercase();
+                if !d.is_empty() && !cfg.allowed_domains.contains(&d) {
+                    cfg.allowed_domains.push(d);
+                }
+            }
+        }
+
+        Ok(cfg)
+    }
+
+    pub fn is_attached(&self) -> bool {
+        self.cdp_url.is_some() || self.bidi_url.is_some() || self.relay_url.is_some()
+    }
+
+    pub fn has_capability(&self, cap: &str) -> bool {
+        self.capabilities.contains(cap)
+    }
+}
+
+fn env_truthy(key: &str) -> bool {
+    std::env::var(key).is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Return OS-native user cache root directories for browser binary discovery
+/// (Linux: `$XDG_CACHE_HOME` / `~/.cache`; macOS: `~/Library/Caches` + `~/.cache`;
+/// Windows: `%LOCALAPPDATA%` + `%USERPROFILE%\.cache`).
+pub fn user_cache_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            push_unique(Path::new(&home).join("Library/Caches"));
+        }
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            push_unique(PathBuf::from(xdg));
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            push_unique(Path::new(&home).join(".cache"));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            push_unique(PathBuf::from(local_app_data));
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            push_unique(Path::new(&profile).join("AppData").join("Local"));
+            push_unique(Path::new(&profile).join(".cache"));
+        }
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            push_unique(PathBuf::from(xdg));
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            push_unique(Path::new(&home).join(".cache"));
+        }
+    }
+
+    roots
+}
+
+/// Build the ordered list of browser cache directories under `cache_roots`.
+/// Prioritizes `<root>/papz` first, then scans 1-level sibling cache directories so
+/// pre-installed revisioned browser caches are discovered automatically across OSes.
+pub fn browser_cache_search_dirs_in(cache_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+
+    for root in cache_roots {
+        push_unique(root.join("papz"));
+    }
+    for root in cache_roots {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            let mut extra: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "papz"))
+                .collect();
+            extra.sort();
+            for p in extra {
+                push_unique(p);
+            }
+        }
+    }
+    dirs
+}
+
+/// Search `PATH` for the first matching executable filename (cross-platform `split_paths`).
+pub fn find_executable_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn chromium_headless_shell_rel_paths() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            "chrome-headless-shell-mac-arm64/chrome-headless-shell",
+            "chrome-headless-shell-mac-x64/chrome-headless-shell",
+            "chrome-mac/headless_shell",
+        ]
+    }
+    #[cfg(windows)]
+    {
+        &[
+            "chrome-headless-shell-win64/chrome-headless-shell.exe",
+            "chrome-headless-shell-win32/chrome-headless-shell.exe",
+            "chrome-win/headless_shell.exe",
+        ]
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        &[
+            "chrome-headless-shell-linux64/chrome-headless-shell",
+            "chrome-headless-shell-linux-arm64/chrome-headless-shell",
+            "chrome-linux/headless_shell",
+        ]
+    }
+}
+
+fn chromium_full_rel_paths() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+        ]
+    }
+    #[cfg(windows)]
+    {
+        &["chrome-win64/chrome.exe", "chrome-win/chrome.exe"]
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        &[
+            "chrome-linux64/chrome",
+            "chrome-linux-arm64/chrome",
+            "chrome-linux/chrome",
+        ]
+    }
+}
+
+fn system_chromium_candidates() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let app_suffixes = [
+            "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+            "Applications/Chromium.app/Contents/MacOS/Chromium",
+            "Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ];
+        let mut out: Vec<PathBuf> = app_suffixes
+            .iter()
+            .map(|s| Path::new("/").join(s))
+            .collect();
+        if let Ok(home) = std::env::var("HOME") {
+            let home_path = Path::new(&home);
+            for s in app_suffixes {
+                out.push(home_path.join(s));
+            }
+        }
+        out
+    }
+
+    #[cfg(windows)]
+    {
+        let mut bases: Vec<PathBuf> = Vec::new();
+        for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Ok(val) = std::env::var(key) {
+                if !val.trim().is_empty() {
+                    let p = PathBuf::from(val);
+                    if !bases.contains(&p) {
+                        bases.push(p);
+                    }
+                }
+            }
+        }
+        let rels = [
+            "Google\\Chrome\\Application\\chrome.exe",
+            "Microsoft\\Edge\\Application\\msedge.exe",
+            "Chromium\\Application\\chrome.exe",
+            "BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+        ];
+        let mut out = Vec::new();
+        for rel in rels {
+            for base in &bases {
+                out.push(base.join(rel));
+            }
+        }
+        out
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        [
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/google-chrome",
+            "/snap/bin/chromium",
+            "/usr/bin/microsoft-edge-stable",
+            "/usr/bin/brave-browser",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
+    }
+}
+
+/// Auto-discover a local Chromium / Chrome / Edge executable across Linux, macOS, and Windows.
+/// When `prefer_headless_shell` is true, prefers lightweight `chrome-headless-shell`
+/// (faster launch, lower child RAM) before falling back to full Chromium or system browsers.
+pub fn discover_chromium(prefer_headless_shell: bool) -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("PAPZ_CHROMIUM") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    // 1. Check OS-native user cache roots (`papz/` first, then sibling browser caches).
+    let cache_roots = user_cache_roots();
+    let cache_dirs = browser_cache_search_dirs_in(&cache_roots);
+
+    if prefer_headless_shell {
+        let shell_rels = chromium_headless_shell_rel_paths();
+        for dir in &cache_dirs {
+            if let Some(found) =
+                find_cached_browser_binary(dir, "chromium_headless_shell-", shell_rels)
+            {
+                return Some(found);
+            }
+        }
+    }
+    let full_rels = chromium_full_rel_paths();
+    for dir in &cache_dirs {
+        if let Some(found) = find_cached_browser_binary(dir, "chromium-", full_rels) {
+            return Some(found);
+        }
+    }
+
+    // 2. Fallback to standard OS-specific system install locations.
+    for candidate in system_chromium_candidates() {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    // 3. Final fallback: search PATH for standard browser binaries.
+    #[cfg(windows)]
+    let path_names = &[
+        "chrome-headless-shell.exe",
+        "chrome.exe",
+        "msedge.exe",
+        "chromium.exe",
+    ];
+    #[cfg(not(windows))]
+    let path_names = &[
+        "chrome-headless-shell",
+        "chromium",
+        "chromium-browser",
+        "google-chrome-stable",
+        "google-chrome",
+        "microsoft-edge",
+    ];
+    find_executable_in_path(path_names)
+}
+
+fn firefox_cache_rel_paths() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            "firefox/Firefox.app/Contents/MacOS/firefox",
+            "firefox/Nightly.app/Contents/MacOS/firefox",
+        ]
+    }
+    #[cfg(windows)]
+    {
+        &["firefox/firefox.exe"]
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        &[
+            "firefox/firefox",
+            "firefox-linux-arm64/firefox",
+            "firefox-linux64/firefox",
+        ]
+    }
+}
+
+fn system_firefox_candidates() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let app_suffixes = [
+            "Applications/Firefox.app/Contents/MacOS/firefox",
+            "Applications/Firefox Developer Edition.app/Contents/MacOS/firefox",
+            "Applications/Firefox Nightly.app/Contents/MacOS/firefox",
+        ];
+        let mut out: Vec<PathBuf> = app_suffixes
+            .iter()
+            .map(|s| Path::new("/").join(s))
+            .collect();
+        if let Ok(home) = std::env::var("HOME") {
+            let home_path = Path::new(&home);
+            for s in app_suffixes {
+                out.push(home_path.join(s));
+            }
+        }
+        out
+    }
+
+    #[cfg(windows)]
+    {
+        let mut bases: Vec<PathBuf> = Vec::new();
+        for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Ok(val) = std::env::var(key) {
+                if !val.trim().is_empty() {
+                    let p = PathBuf::from(val);
+                    if !bases.contains(&p) {
+                        bases.push(p);
+                    }
+                }
+            }
+        }
+        let rels = [
+            "Mozilla Firefox\\firefox.exe",
+            "Firefox Developer Edition\\firefox.exe",
+            "Firefox Nightly\\firefox.exe",
+        ];
+        let mut out = Vec::new();
+        for rel in rels {
+            for base in &bases {
+                out.push(base.join(rel));
+            }
+        }
+        out
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        [
+            "/usr/bin/firefox-esr",
+            "/usr/local/bin/firefox",
+            "/opt/firefox/firefox",
+            "/usr/bin/firefox",
+            "/snap/bin/firefox",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
+    }
+}
+
+/// Auto-discover a local stock Firefox executable across Linux, macOS, and Windows.
+/// Prioritizes `PAPZ_FIREFOX`, then OS-native cache dirs (`~/.cache/papz/firefox-*`),
+/// then system installs and `PATH`.
+pub fn discover_firefox() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("PAPZ_FIREFOX") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let cache_roots = user_cache_roots();
+    let cache_dirs = browser_cache_search_dirs_in(&cache_roots);
+    let rels = firefox_cache_rel_paths();
+    for dir in &cache_dirs {
+        if let Some(found) = find_cached_browser_binary(dir, "firefox-", rels) {
+            return Some(found);
+        }
+    }
+
+    for candidate in system_firefox_candidates() {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    #[cfg(windows)]
+    let path_names = &["firefox.exe"];
+    #[cfg(not(windows))]
+    let path_names = &["firefox-esr", "firefox"];
+    find_executable_in_path(path_names)
+}
+
+/// Auto-discover a local WebKit W3C WebDriver daemon across Linux (`WebKitWebDriver` / `WPEWebDriver`),
+/// macOS (`/usr/bin/safaridriver`), and Windows (`PAPZ_WEBKIT` / `PATH`).
+pub fn discover_webkit() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("PAPZ_WEBKIT") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let cache_roots = user_cache_roots();
+    let cache_dirs = browser_cache_search_dirs_in(&cache_roots);
+    #[cfg(windows)]
+    let cache_rels = &["WebKitWebDriver.exe", "bin/WebKitWebDriver.exe"];
+    #[cfg(not(windows))]
+    let cache_rels = &["WebKitWebDriver", "WPEWebDriver", "bin/WebKitWebDriver"];
+    for dir in &cache_dirs {
+        if let Some(found) = find_cached_browser_binary(dir, "webkit-", cache_rels) {
+            return Some(found);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    let sys_candidates = ["/usr/bin/safaridriver"];
+    #[cfg(windows)]
+    let sys_candidates: [&str; 0] = [];
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let sys_candidates = [
+        "/usr/bin/WebKitWebDriver",
+        "/usr/bin/WPEWebDriver",
+        "/usr/local/bin/WebKitWebDriver",
+        "/usr/local/bin/WPEWebDriver",
+    ];
+    for candidate in sys_candidates {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    #[cfg(windows)]
+    let path_names = &["WebKitWebDriver.exe"];
+    #[cfg(target_os = "macos")]
+    let path_names = &["safaridriver", "WebKitWebDriver"];
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let path_names = &["WebKitWebDriver", "WPEWebDriver"];
+    find_executable_in_path(path_names)
+}
+
+/// Auto-discover a local Rust-native Servo (`servoshell` / `servo`) executable across
+/// Linux, macOS, and Windows (`PAPZ_SERVO`, `~/.cache/papz/servo-*`, system paths, `PATH`).
+pub fn discover_servo() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("PAPZ_SERVO") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let cache_roots = user_cache_roots();
+    let cache_dirs = browser_cache_search_dirs_in(&cache_roots);
+    #[cfg(windows)]
+    let cache_rels = &[
+        "servo/servoshell.exe",
+        "servo/servo.exe",
+        "servoshell.exe",
+        "servo.exe",
+    ];
+    #[cfg(not(windows))]
+    let cache_rels = &["servo/servoshell", "servo/servo", "servoshell", "servo"];
+    for dir in &cache_dirs {
+        if let Some(found) = find_cached_browser_binary(dir, "servo-", cache_rels) {
+            return Some(found);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    let sys_candidates = [
+        "/Applications/Servo.app/Contents/MacOS/servoshell",
+        "/Applications/Servo.app/Contents/MacOS/servo",
+        "/usr/local/bin/servoshell",
+        "/usr/local/bin/servo",
+    ];
+    #[cfg(windows)]
+    let sys_candidates: [&str; 0] = [];
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let sys_candidates = [
+        "/usr/local/bin/servoshell",
+        "/usr/local/bin/servo",
+        "/usr/bin/servoshell",
+        "/usr/bin/servo",
+        "/opt/servo/servoshell",
+        "/opt/servo/servo",
+    ];
+    for candidate in sys_candidates {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    #[cfg(windows)]
+    let path_names = &["servoshell.exe", "servo.exe"];
+    #[cfg(not(windows))]
+    let path_names = &["servoshell", "servo"];
+    find_executable_in_path(path_names)
+}
+
+pub fn find_cached_browser_binary(
+    cache_dir: &Path,
+    prefix: &str,
+    rel_paths: &[&str],
+) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(cache_dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix))
+        })
+        .collect();
+    // Reverse sort so higher revision numbers (e.g. 1255) win over older ones.
+    dirs.sort();
+    dirs.reverse();
+
+    for dir in dirs {
+        for rel in rel_paths {
+            let p = dir.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn parses_mcp_config_file() {
+        let out_dir = std::env::temp_dir().join("test-cdp-out");
+        let out_dir_json = serde_json::to_string(&out_dir.to_string_lossy()).expect("json");
+        let mut f = tempfile::NamedTempFile::new().expect("temp file");
+        writeln!(
+            f,
+            r#"{{
+              "browser": {{
+                "browserName": "chromium",
+                "isolated": true,
+                "launchOptions": {{
+                  "headless": true,
+                  "args": ["--disable-gpu", "--host-resolver-rules=MAP app.local 127.0.0.1"]
+                }},
+                "contextOptions": {{
+                  "viewport": {{ "width": 1440, "height": 900 }},
+                  "ignoreHTTPSErrors": true
+                }}
+              }},
+              "outputDir": {out_dir_json},
+              "timeouts": {{ "action": 5000, "navigation": 15000, "idle": 60000 }}
+            }}"#
+        )
+        .expect("write config");
+
+        let cli = CliArgs {
+            config: Some(f.path().to_path_buf()),
+            caps: Some("storage,pdf".to_string()),
+            browser: None,
+            chromium: None,
+            firefox: None,
+            webkit: None,
+            servo: None,
+            cdp_url: None,
+            bidi_url: None,
+            relay: None,
+            relay_dir: None,
+            read_only: false,
+            read_only_allow_eval: false,
+            allow_domains: None,
+            output_dir: None,
+            allow_unrestricted_file_access: false,
+            allow_file_urls: false,
+            command: None,
+        };
+        let cfg = ResolvedConfig::from_cli(&cli).expect("parse config");
+        assert_eq!(cfg.browser, BrowserKind::Chromium);
+        assert!(cfg.headless);
+        assert!(cfg.isolated);
+        assert_eq!(
+            cfg.viewport,
+            Viewport {
+                width: 1440,
+                height: 900
+            }
+        );
+        assert_eq!(cfg.output_dir, out_dir);
+        assert_eq!(cfg.action_timeout, Duration::from_secs(5));
+        assert_eq!(cfg.navigation_timeout, Duration::from_secs(15));
+        assert_eq!(cfg.idle_timeout, Duration::from_secs(60));
+        assert_eq!(cfg.launch_args.len(), 2);
+        assert!(cfg.has_capability("core"));
+        assert!(cfg.has_capability("storage"));
+        assert!(cfg.has_capability("pdf"));
+        assert!(!cfg.has_capability("vision"));
+    }
+
+    #[test]
+    fn prioritizes_papz_cache_and_newest_revision() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let own = root.join("papz").join("chromium-1300").join("bin");
+        let sibling = root.join("other-cache").join("chromium-1200").join("bin");
+        std::fs::create_dir_all(&own).expect("mkdir own");
+        std::fs::create_dir_all(&sibling).expect("mkdir sibling");
+        std::fs::write(own.join("chrome"), b"v1300").expect("write own");
+        std::fs::write(sibling.join("chrome"), b"v1200").expect("write sibling");
+
+        let dirs = browser_cache_search_dirs_in(&[root]);
+        assert_eq!(dirs[0], tmp.path().join("papz"));
+        let found = dirs
+            .iter()
+            .find_map(|d| find_cached_browser_binary(d, "chromium-", &["bin/chrome"]));
+        assert_eq!(found, Some(own.join("chrome")));
+    }
+}

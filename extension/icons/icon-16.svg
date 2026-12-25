@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- GTFO Studios obsidian rounded tile matching public/favicon.svg -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#222536" stroke="#94a3b8" stroke-width="3"/>
+  <!-- Left royal-purple diamond link -->
+  <polygon points="24,12 40,28 40,36 24,52 8,32" fill="#8b5cf6"/>
+  <polygon points="24,21 31,32 24,43 17,32" fill="#222536"/>
+  <!-- Right pearl-white diamond link -->
+  <polygon points="40,12 56,32 40,52 24,36 24,28" fill="#f8fafc"/>
+  <polygon points="40,21 47,32 40,43 33,32" fill="#222536"/>
+  <!-- Interlock re-overpass on purple upper-left edge so rings visibly link -->
+  <polygon points="24,12 34,22 29,27 24,21 17,32 8,32" fill="#8b5cf6"/>
+  <!-- Cool silver-grey center keystone bridge bar -->
+  <polygon points="22,28 42,28 46,32 42,36 22,36 18,32" fill="#cbd5e1" stroke="#222536" stroke-width="2"/>
+</svg>

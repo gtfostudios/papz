@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target
+Cargo.lock
+
+# Local user-specific configs, private test targets, & screenshots (never commit!)
+local/
+local-tests/
+*.local.json
+*.local.toml
+papz.local.config.json
+reports/
+
+# Editor / OS clutter
+.DS_Store
+*.swp
+*~

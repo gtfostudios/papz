@@ -1,0 +1,35 @@
+[package]
+name = "papz"
+version = "0.1.0"
+edition = "2021"
+description = "Fast, lightweight native Rust browser-automation MCP server & headless QA CLI (Chromium, Firefox, WebKit, Servo)"
+license = "MIT"
+repository = "https://github.com/gtfostudios/papz"
+publish = false
+
+[features]
+default = ["quickjs", "relay"]
+quickjs = ["dep:rquickjs"]
+relay = ["dep:getrandom", "dep:hex", "dep:sha2", "dep:subtle"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+getrandom = { version = "0.2", optional = true }
+hex = { version = "0.4", optional = true }
+regex = "1"
+rquickjs = { version = "0.15", default-features = false, features = ["std"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.10", optional = true }
+subtle = { version = "2", optional = true }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-std", "io-util", "process", "fs", "net", "signal"] }
+tokio-tungstenite = "0.24"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

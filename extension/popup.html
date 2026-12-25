@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>papz Bridge</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0b12;
+      --surface: #14141f;
+      --border: #2a2d40;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #7c3aed;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      width: 340px;
+      padding: 14px;
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.45 system-ui, -apple-system, sans-serif;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    h1 { font-size: 14px; margin: 0; font-weight: 600; }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.ok { color: #bbf7d0; border-color: #15803d; background: #14532d; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .card h2 {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin: 0 0 8px 0;
+    }
+    label { display: block; font-size: 11px; color: var(--muted); margin: 6px 0 3px; }
+    input {
+      width: 100%;
+      padding: 6px 8px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 12px;
+    }
+    .row { display: flex; gap: 6px; margin-top: 8px; }
+    .brand { display: flex; align-items: center; gap: 8px; }
+    .brand img { width: 24px; height: 24px; display: block; }
+    button {
+      flex: 1;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid #6d28d9;
+      background: #7c3aed;
+      color: #f8fafc;
+      font-weight: 600;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button.secondary { background: var(--bg); color: var(--text); }
+    button.danger { background: #7f1d1d; border-color: #b91c1c; color: #fecaca; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .tab-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 0;
+      border-top: 1px solid var(--border);
+    }
+    .tab-item:first-child { border-top: none; padding-top: 0; }
+    .tab-meta { min-width: 0; flex: 1; }
+    .tab-title { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tab-url { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tab-actions { display: flex; gap: 4px; }
+    .tab-actions button { flex: 0 0 auto; padding: 4px 7px; font-size: 11px; }
+    .error { color: #fca5a5; font-size: 12px; margin-top: 6px; min-height: 16px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <img src="icons/icon-32.png" alt="papz Bridge" />
+      <h1>papz Bridge</h1>
+    </div>
+    <span id="statusBadge" class="badge">Disconnected</span>
+  </header>
+
+  <section id="pairCard" class="card">
+    <h2>Pair with Local Relay</h2>
+    <label for="relayUrl">Relay WebSocket URL</label>
+    <input id="relayUrl" type="text" value="ws://127.0.0.1:19222/extension" />
+    <label for="pairCode">One-Time Pairing Code (from <code>papz relay</code>)</label>
+    <input id="pairCode" type="text" placeholder="XXXX-XXXX" autocomplete="off" />
+    <label for="profileName">Profile Label</label>
+    <input id="profileName" type="text" value="Desktop Chrome" />
+    <div class="row">
+      <button id="pairBtn" type="button">Pair &amp; Connect</button>
+    </div>
+  </section>
+
+  <section id="activeCard" class="card hidden">
+    <h2>Current Tab</h2>
+    <div id="activeTabTitle" class="tab-title">—</div>
+    <div id="activeTabUrl" class="tab-url">—</div>
+    <div id="activeTabButtons" class="row"></div>
+  </section>
+
+  <section id="sharedCard" class="card hidden">
+    <h2>Shared Tabs (<span id="sharedCount">0</span>)</h2>
+    <div id="sharedList"></div>
+    <div class="row">
+      <button id="revokeAllBtn" type="button" class="danger">Revoke All Tabs</button>
+      <button id="reconnectBtn" type="button" class="secondary">Reconnect</button>
+    </div>
+    <div class="row">
+      <button id="forgetBtn" type="button" class="secondary">Unpair Profile</button>
+    </div>
+  </section>
+
+  <div id="errorBox" class="error"></div>
+  <script src="popup.js" type="module"></script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+{
+  "browser": {
+    "browserName": "chromium",
+    "launchOptions": {
+      "headless": true
+    },
+    "contextOptions": {
+      "viewport": {
+        "width": 1280,
+        "height": 900
+      }
+    }
+  },
+  "outputDir": "/tmp/papz",
+  "saveTrace": false,
+  "qa": {
+    "baseUrl": "http://localhost:3000",
+    "routes": [
+      "/",
+      "/login"
+    ]
+  }
+}
