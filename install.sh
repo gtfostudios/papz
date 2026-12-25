@@ -36,5 +36,9 @@ fi
 mkdir -p "$BIN_DIR"
 install -m 0755 "$SCRIPT_DIR/target/release/papz" "$BIN_DIR/papz"
 echo "==> Installed binary: $BIN_DIR/papz"
+if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
+  echo "==> Note: $BIN_DIR is not on your PATH yet. Add this to your shell profile (~/.bashrc or ~/.zshrc):"
+  echo "    export PATH=\"$BIN_DIR:\$PATH\""
+fi
 echo "==> Running environment check:"
 "$BIN_DIR/papz" doctor || true

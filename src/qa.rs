@@ -2547,14 +2547,15 @@ async fn run_doctor(args: DoctorArgs, base_cfg: ResolvedConfig) -> Result<i32> {
         }
         if relay_enabled {
             let port_num = relay_port.unwrap_or(19222);
-            let status_txt = if relay_listening {
-                "listening"
+            if relay_listening {
+                println!(
+                    "  [OK]   Relay:    listening on 127.0.0.1:{port_num} ({relay_profiles} paired profile(s))"
+                );
             } else {
-                "stopped"
-            };
-            println!(
-                "  [INFO] Relay:    {status_txt} on 127.0.0.1:{port_num} ({relay_profiles} paired profile(s); start via `papz relay`)"
-            );
+                println!(
+                    "  [INFO] Relay:    stopped on 127.0.0.1:{port_num} ({relay_profiles} paired profile(s); start via `papz relay`)"
+                );
+            }
         } else {
             println!("  [INFO] Relay:    disabled at compile time (--no-default-features)");
         }
