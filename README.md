@@ -1,57 +1,68 @@
 # papz
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-native%20binary-orange.svg)](#building-from-source)
-[![MCP Tools](https://img.shields.io/badge/MCP%20tools-86-informational.svg)](#capability-groups)
-[![Version](https://img.shields.io/badge/version-0.1.0-brightgreen.svg)](CHANGELOG.md)
+A fast, lightweight Rust browser automation server and QA CLI for AI coding agents, giving your agent eyes, clicks, screenshots, video, and UI audits across Chrome, Firefox, WebKit, and Servo without Node.js or Playwright.
 
-A fast, lightweight Rust browser paparazzi for AI coding agents — giving your agent eyes, clicks, screenshots, video, and UI audits across Chrome, Firefox, WebKit, and Servo without dragging Node.js or Playwright along.
+`papz` compiles to a single 6 to 7 MB native binary, starts in 5.7 ms (158x faster than `@playwright/mcp`), idles at 8 MB of RAM, and ships 86 MCP tools plus 7 terminal QA commands.
 
-One standalone Rust binary (~6–7 MB, zero Node.js runtime), 5.7 ms cold start (158× faster than `@playwright/mcp`), 8 MB idle RAM (−155 MB per session), 86 MCP tools, and 7 terminal QA commands. Drives external browser binaries over native protocols; optional `ffmpeg` on `PATH` enables video export.
+**Current status:** Pre-1.0 (`v0.1.0`) | **License:** [MIT](LICENSE)
 
-> **Clean-Room Note:** papz is not Playwright and contains zero Playwright or Node.js code. It speaks directly to browsers over Chrome DevTools Protocol, W3C WebDriver BiDi, and W3C WebDriver HTTP while keeping the same MCP tool names and schemas so existing configs work drop-in.
+[Install](INSTALL.md) | [Benchmarks](BENCHMARKS.md) | [Compatibility](COMPATIBILITY.md) | [Security](SECURITY.md) | [Extension](extension/README.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 
-## Why papz?
+---
 
-Letting an AI agent test web apps through Node-based browser MCP servers comes with three immediate headaches:
+## Why We Built It
 
-- **Heavy idle RAM drain.** Every session keeps a Node.js + Playwright driver sitting at 132–170 MB RAM before a browser even opens.
-- **Slow cold starts and chat bloat.** Booting V8 burns 1–2 seconds per handshake, and full-page snapshots dump giant DOM trees into chat on every click.
-- **No safe way to share a logged-in browser.** Either the agent starts logged out in a blank profile, or you expose every open tab.
+Playwright and `@playwright/mcp` are great tools, and their MCP tool schemas have become the standard way AI coding agents inspect web apps. Running them on top of Node.js and V8, however, brings real overhead on every single coding session:
 
-papz replaces the entire Node layer with one native Rust binary — adding token-saving snapshot diffs (60–90% smaller per step), built-in accessibility and layout audits, a sandboxed QuickJS script runner, and a Chrome extension that shares only chosen tabs (even locked read-only).
+- **Heavy idle RAM:** Every MCP session keeps a Node.js and Playwright driver sitting at 132 to 170 MB of RAM before a browser even opens.
+- **Slow cold starts and noisy snapshots:** Booting V8 burns nearly a second on every handshake, and full-page snapshots dump giant DOM trees into chat after every click.
+- **No safe way to share a logged-in browser:** Either your agent starts logged out in a blank profile, or you expose every open tab in your browser.
 
-## Benchmarks
+We wrote `papz` from scratch in Rust to speak directly to Chrome DevTools Protocol (CDP), W3C WebDriver BiDi, and W3C WebDriver HTTP while keeping the exact same MCP tool names and schemas so existing configs work as a drop-in replacement.
 
-Measured head-to-head on Raspberry Pi 5 (`aarch64`, Chromium 159) across 11 scenarios, 10 browser sessions, and 81 MCP calls:
+*(Clean-room note: `papz` is not Playwright and contains zero Playwright or Node.js code. It drives your existing external browser binaries over their native protocols.)*
 
-| Metric | `@playwright/mcp` (Node) | papz (Rust) | Difference |
+---
+
+## Fast, Lean, and Native
+
+Every number below was measured head-to-head on a Raspberry Pi 5 (4-core ARM64, Chromium 159) running the exact same 11 scenarios, 10 browser sessions, and 81 MCP JSON-RPC calls back to back against Microsoft's Node `@playwright/mcp`:
+
+| Metric | `@playwright/mcp` (Node) | `papz` (Rust) | Result |
 | :--- | ---: | ---: | :--- |
-| Cold start (`initialize` + `tools/list`) | 900.1 ms | **5.7 ms** | 158× faster |
-| Idle driver RAM (`VmRSS`) | 132.3 MB | **8.0 MB** | 16.5× less RAM |
-| Post-close driver RAM | 170.6 MB | **14.9 MB** | −155.7 MB saved |
-| Total wall time (81 RPCs) | 11.94 s | **3.20 s** | 3.7× faster |
-| Driver CPU time (81 RPCs) | 4,470 ms | **90 ms** | 49.7× less CPU |
-| Install footprint | ~80+ MB Node + `node_modules` | **~6–7 MB** binary | Zero Node runtime |
+| **Cold Start (`initialize` + `tools/list`)** | 900.1 ms | **5.7 ms** | **158x faster** |
+| **Idle Driver RAM (`VmRSS`)** | 132.3 MB | **8.0 MB** | **16.5x less RAM** |
+| **Post-Close Driver RAM** | 170.6 MB | **14.9 MB** | **155.7 MB saved per session** |
+| **Driver CPU Time (81 RPCs)** | 4,470 ms | **90 ms** | **49.7x less CPU** |
+| **Total Wall Time (81 RPCs)** | 11.94 s | **3.20 s** | **3.7x faster** |
+| **Install Footprint** | ~80+ MB Node + `node_modules` | **6 to 7 MB binary** | **Zero Node runtime** |
 
-For headless QA suites (screenshots, visual regression, accessibility, and responsive checks) vs. Node/Puppeteer: **95.9 s → 26.8 s** (3.6× faster, −119 MB peak RAM).
+For standalone headless QA suites (screenshots, visual regression, accessibility, and responsive layout checks) compared to Node/Puppeteer: **95.9 s down to 26.8 s** (3.6x faster, 119 MB less peak RAM).
 
-## Features
+*(One honest trade-off: `papz` still drives an external browser binary like Chromium, Firefox, WebKit, or Servo, so browser renderer RAM itself stays the same as any other driver. Video export also expects `ffmpeg` on your `PATH` if you enable screencast recording.)*
 
-| Feature | What it does |
+Full methodology, scenario breakdowns, and reproduction steps live in [BENCHMARKS.md](BENCHMARKS.md).
+
+---
+
+## What It Does
+
+| Area | Capabilities |
 | :--- | :--- |
-| Four browser engines | Drives external browser binaries over native protocols: Chromium/Chrome/Edge (CDP), Firefox (W3C BiDi, no `geckodriver`), WebKit/Safari (`WebKitWebDriver`/`safaridriver`), and Rust-native Servo (`servoshell` on `PATH` or `~/.cache/papz/servo-*`) via `--browser chromium\|firefox\|webkit\|servo`. |
-| Snapshot diffs | `browser_snapshot` with `diff: true` returns only what changed since the last step (60–90% fewer tokens), plus `maxChars` caps for huge pages. |
-| Visual Set-of-Mark | `browser_annotate` draws numbered `[1]..[N]` boxes on interactive elements so vision models can click accurately even on headless Linux servers. |
-| Accessibility and layout audits | `browser_audit_a11y` (WCAG 2.1 AA contrast ratios, ARIA labels, heading skips) and `browser_audit_layout` (horizontal overflow, clipped toolbars, broken images, tap targets). |
-| Safe Chrome tab sharing | Pair the bundled Chrome/Edge/Brave MV3 extension ([`extension/`](extension/README.md)) with an 8-character one-time code via `papz relay` and share only chosen tabs — with per-tab Read-Only locks enforced on both sides. |
-| Sandboxed multi-step scripts | `browser_run_code` (`--caps script`) runs async ES2023 `page.*` loops in embedded QuickJS-ng with a 32 MiB heap cap, interrupt timeouts, and zero host filesystem or network access. |
-| Traces, HAR, and video | Export DevTools-compatible `.har` files, Chrome/Perfetto traces with long-task summaries, and optional `ffmpeg` (external binary on `PATH`) screencast `.mp4`/`.webm` videos with animated clicks and chapter cards. |
-| Standalone QA CLI | Run checks directly from your terminal (`papz doctor`, `papz shot`, `papz a11y`, `papz visual-regression`, `papz responsive-audit`) without launching an MCP client. |
+| **Four Browser Engines** | Drives Chromium/Chrome/Edge (direct CDP), Firefox (direct W3C WebDriver BiDi, no `geckodriver`), WebKit/Safari (`WebKitWebDriver`/`safaridriver`), and Rust-native Servo (`servoshell`) via `--browser chromium\|firefox\|webkit\|servo`. |
+| **Token-Saving Snapshot Diffs** | `browser_snapshot` with `diff: true` returns only what changed since the last step (60% to 90% fewer tokens), plus `maxChars` caps for large pages. |
+| **Visual Set-of-Mark** | `browser_annotate` draws numbered `[1]..[N]` overlays on interactive elements so vision models can click accurately even on headless Linux servers. |
+| **Accessibility and Layout Audits** | `browser_audit_a11y` (WCAG 2.1 AA contrast, ARIA labels, heading order) and `browser_audit_layout` (horizontal overflow, clipped toolbars, broken images, tap targets). |
+| **Safe Chrome Tab Sharing** | Pair the bundled MV3 extension ([extension/README.md](extension/README.md)) with an 8-character one-time code via `papz relay` and share only chosen tabs, with per-tab Read-Only locks enforced on both sides. |
+| **Sandboxed Multi-Step Scripts** | `browser_run_code` (`--caps script`) runs async ES2023 `page.*` loops inside embedded QuickJS-ng with a 32 MiB heap cap, interrupt timeouts, and zero host filesystem or network access. |
+| **Traces, HAR, and Video** | Exports DevTools-compatible `.har` files, Chrome/Perfetto traces with long-task summaries, and optional `ffmpeg` `.mp4`/`.webm` screencasts with click indicators and chapter cards. |
+| **Standalone Terminal QA CLI** | Run checks directly from your shell (`papz doctor`, `papz shot`, `papz a11y`, `papz visual-regression`, `papz responsive-audit`) without starting an MCP client. |
 
-## Quick Start
+---
 
-### Install
+## Quickstart
+
+### Build and Install
 
 ```bash
 git clone https://github.com/gtfostudios/papz.git papz
@@ -59,9 +70,9 @@ cd papz
 bash install.sh
 ```
 
-This builds `papz`, installs it to `~/.local/bin/papz` (or `/usr/local/bin/papz` as root), and runs `papz doctor` to show which browsers are detected on your machine.
+`install.sh` compiles `papz`, installs it to `~/.local/bin/papz` (or `/usr/local/bin/papz` as root), and runs `papz doctor` to show which browsers are detected on your machine. See [INSTALL.md](INSTALL.md) for pure-Rust builds without a C compiler (`--no-default-features`) and multi-browser setup.
 
-### Configure Your MCP Client
+### Wire Into Your MCP Client
 
 Works with Antigravity, Claude Code, Cursor, VS Code, Windsurf, Zed, or any MCP client (`mcp_config.json`):
 
@@ -79,72 +90,55 @@ Works with Antigravity, Claude Code, Cursor, VS Code, Windsurf, Zed, or any MCP 
 }
 ```
 
-For custom viewport, headless, or QA defaults, copy [`config/papz.example.json`](config/papz.example.json) and pass `--config /path/to/papz.config.json`.
+For custom viewports, headless defaults, or domain allowlists, copy [config/papz.example.json](config/papz.example.json) and pass `--config /path/to/papz.config.json`.
 
-### Share Logged-In Chrome Tabs Safely
+### Share a Logged-In Chrome Tab Safely
 
 ```bash
-# Terminal 1: start loopback relay and print an 8-char one-time pairing code
+# Terminal 1: start the loopback relay and print an 8-character one-time pairing code
 papz relay
 
-# Load extension/ unpacked in chrome://extensions, paste code, share 1 tab (Read-Only or Interactive)
+# Load extension/ unpacked in chrome://extensions, paste the code, and share 1 tab
 
 # Terminal 2 / MCP args: connect strictly read-only to allowed domains
 papz --relay --read-only --allow-domains example.com,*.example.com
 ```
 
-See [`extension/README.md`](extension/README.md) for the 60-second browser setup.
-
 ### Standalone Terminal QA Commands
 
 ```bash
-papz doctor [--json] [--browser chromium|firefox|webkit|servo]
+papz doctor --browser chromium
 papz shot http://localhost:3000/ /tmp/page.png
-papz a11y [--json] [/ /login /dashboard]
-papz visual-regression [--out-dir reports/screenshots]
-papz responsive-audit [--browsers=chromium,firefox,webkit,servo] [--all-viewports] [--screenshots] /dashboard
+papz a11y / /login /dashboard
+papz visual-regression --out-dir reports/screenshots
+papz responsive-audit --browsers=chromium,firefox,webkit,servo --all-viewports /dashboard
 ```
 
-## Capability Groups
+---
 
-86 MCP tools organized into toggleable capability groups:
+## Capability Groups and Testing
 
-- `core` (always enabled — navigation, input, tabs; 33 tools): navigate, back/forward, reload, tabs, close, resize, emulate media, screenshot, evaluate, console, network requests, snapshot, find, click, drag, hover, select, check/uncheck, upload, drop, keyboard, fill form, wait, dialogs.
-- `storage` (17 tools): cookies, `localStorage`, `sessionStorage`, and full `storage_state` save/restore.
-- `pdf` (1 tool): `browser_pdf_save`.
-- `network` (5 tools): offline/online toggle, request interception/mocking, and W3C HAR 1.2 export.
-- `vision` (6 tools): coordinate mouse move/click/down/up/drag/wheel.
-- `testing` (7 tools): element/text/list/value assertions, locator generator, WCAG a11y audit, responsive layout audit.
-- `devtools` (15 tools): element highlight, Set-of-Mark annotate, Chrome tracing, `ffmpeg` video recording + chapters, action recording, WebMCP discovery/calls.
-- `config` (1 tool): `browser_get_config`.
-- `script` (1 tool): `browser_run_code` (sandboxed QuickJS-ng `page.*` runner).
+`papz` organizes its 86 MCP tools into toggleable capability groups: `core` (33 tools, always enabled), `storage` (17), `devtools` (15), `testing` (7), `vision` (6), `network` (5), `pdf` (1), `config` (1), and `script` (1).
 
-See [`COMPATIBILITY.md`](COMPATIBILITY.md) for the full tool-by-tool compatibility and test matrix.
+| Verification Layer | Scope | Result |
+| :--- | :--- | :--- |
+| **Upstream Tool Parity** | `@playwright/mcp` 83-tool contract audit | **82 / 83 upstream tools** (1 intentional security refusal) + 4 built-in audit/annotate tools |
+| **Unit Tests** | Config, ARIA distillation, diffing, cookies, HAR, relay auth, security sandbox | **46 / 46 passed** |
+| **Live Browser Integration Suites** | Chromium CDP, Firefox BiDi, WebKit HTTP, Servo, Direct Attach, Relay, QuickJS, Security | **22 / 22 suites passed** |
+| **Static Analysis** | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `gitleaks` | **0 warnings, 0 leaks** |
 
-## Security
+See [COMPATIBILITY.md](COMPATIBILITY.md) for the full tool-by-tool parity matrix and [SECURITY.md](SECURITY.md) for sandbox boundaries, relay authentication, and vulnerability reporting.
 
-- **Fail-closed `--read-only` and `--allow-domains`:** blocks clicks, typing, cookies, routes, and arbitrary JS in read-only mode; quarantines out-of-scope redirects to `about:blank`.
-- **Filesystem and symlink sandboxing:** canonicalizes paths, confines file reads/writes to your workspace, output, or temp directory, and blocks sensitive targets (`~/.ssh`, `~/.aws`, `~/.gnupg`, `.env*`, `/etc/shadow`, etc.) unless `--allow-unrestricted-file-access` is explicitly passed.
-- **URL allowlisting:** blocks `file://` (unless `--allow-file-urls`), `chrome://`, `devtools://`, `view-source:`, and `javascript:` navigations.
-- **Authenticated relay:** loopback-only (`127.0.0.1`), CSWSH `Origin` validation, constant-time Bearer auth, 10-minute pairing codes with 5-attempt lockout, and `0600` credential files.
-- **Hard-bounded QuickJS sandbox:** 32 MiB heap cap, 512 KiB stack cap, bytecode interrupt timeouts, zero host filesystem or network APIs.
+---
 
-## Building from Source
+## Help Us Test and Improve It
 
-```bash
-# Default: all 4 browser engines + QuickJS-ng script sandbox + authenticated extension relay
-cargo build --release
+`papz` is **pre-1.0 (`v0.1.0`)**. If you use browser MCP tools with AI coding agents, try swapping `papz` into your config and let us know where a site, browser version, or MCP client behaves differently than expected.
 
-# Pure-Rust build (no C compiler needed; omits QuickJS-ng and relay)
-cargo build --release --no-default-features
+When opening an issue, please include:
 
-# Pure-Rust + extension relay only (no C compiler / QuickJS-ng)
-cargo build --release --no-default-features --features relay
+1. Output of `papz --version` and `papz doctor --json`.
+2. The browser engine (`chromium`, `firefox`, `webkit`, or `servo`) and OS you tested on.
+3. The failing MCP tool call or CLI command and a minimal reproduction URL or HTML snippet.
 
-# Lint and unit tests
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --lib
-```
-
-## License
-
-Licensed under the [MIT License](LICENSE) — free for everyone (individuals, teams, commercial, and AI companies), provided AS-IS at your own risk.
+Licensed under the [MIT License](LICENSE).
