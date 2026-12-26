@@ -4,6 +4,15 @@ All notable changes to `papz` are documented here.
 
 ---
 
+## [0.1.1] (2026-12-26)
+
+### Added
+- **Startup `storageState` & Sandbox Env Parity (mirrors `microsoft/playwright-mcp#1923` & `#1862`):** Added `browser.contextOptions.storageState`, `--storage-state`, `PAPZ_STORAGE_STATE` / `PLAYWRIGHT_MCP_STORAGE_STATE` startup hydration (sandboxed via `resolve_safe_read_path` with `Page.addScriptToEvaluateOnNewDocument` origin `localStorage` replay), plus `--no-sandbox` / `PLAYWRIGHT_MCP_SANDBOX=false` launch-arg parity.
+
+### Security
+- **Dangling Symlink Sandbox Escape (`src/security.rs`, mirrors `microsoft/playwright#44825` / `#44828` in `playwright-mcp v0.0.88`):** Updated `canonicalize_with_tail` to inspect `symlink_metadata` and resolve symlink targets (including dangling symlinks and symlinked directories) with a 40-hop fail-closed cycle guard before checking allowed roots and sensitive-file denylists. Added `security::tests::blocks_dangling_symlinks_escaping_sandbox`.
+- **RustSec Advisory Audit (`rustsec/advisory-db` @ `bc59f0e1a`):** Verified `cargo audit` across all 102 dependencies (`0` vulnerabilities, `0` warnings).
+
 ## [0.1.0] (2026-12-25)
 
 Initial pre-1.0 release.

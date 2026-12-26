@@ -352,6 +352,27 @@ impl BrowserContextManager {
             self.create_tab("about:blank").await?;
         }
 
+        // 5. Hydrate startup `storageState` (browser.contextOptions.storageState / --storage-state)
+        //    on Chromium CDP sessions using the same sandboxed path resolver as `browser_set_storage_state`.
+        if let Some(ref state_path) = self.config.storage_state {
+            if let Some(cdp) = self.browser.as_ref().and_then(|b| b.cdp.clone()) {
+                let sid_opt = {
+                    let st = self.shared_tabs.lock().await;
+                    st.tabs.get(st.current_index).map(|t| t.session_id.clone())
+                };
+                if let Some(sid) = sid_opt {
+                    let path_str = state_path.to_string_lossy().to_string();
+                    crate::tools::storage::apply_storage_state_file(
+                        &cdp,
+                        &sid,
+                        &self.config,
+                        &path_str,
+                    )
+                    .await?;
+                }
+            }
+        }
+
         Ok(engine)
     }
 

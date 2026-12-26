@@ -1,6 +1,6 @@
 # Roadmap and Open Items (`TODO.md`)
 
-`papz` is currently **pre-1.0 (`v0.1.0`)**. Core MCP parity (82 of 83 upstream tools plus 4 built-in audit/annotate tools), four browser engines, authenticated tab sharing, and the QuickJS script sandbox are complete and verified.
+`papz` is currently **pre-1.0 (`v0.1.1`)**. Core MCP parity (82 of 83 upstream tools plus 4 built-in audit/annotate tools), four browser engines, authenticated tab sharing, and the QuickJS script sandbox are complete and verified.
 
 ## Near-Term (Toward `v0.2.0`)
 

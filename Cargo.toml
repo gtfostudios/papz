@@ -1,6 +1,6 @@
 [package]
 name = "papz"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Fast, lightweight native Rust browser-automation MCP server & headless QA CLI (Chromium, Firefox, WebKit, Servo)"
 license = "MIT"

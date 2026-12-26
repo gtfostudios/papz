@@ -85,6 +85,15 @@ pub struct CliArgs {
     #[arg(long)]
     pub allow_file_urls: bool,
 
+    /// Path to a saved Playwright-format storage state JSON file to load on session startup
+    /// (overrides `browser.contextOptions.storageState`, `PAPZ_STORAGE_STATE`, and `PLAYWRIGHT_MCP_STORAGE_STATE`).
+    #[arg(long)]
+    pub storage_state: Option<PathBuf>,
+
+    /// Disable the Chromium OS sandbox (passes `--no-sandbox`; also honored via `PLAYWRIGHT_MCP_SANDBOX=false`).
+    #[arg(long)]
+    pub no_sandbox: bool,
+
     /// Optional CLI QA subcommand (omit to run the MCP stdio server).
     #[command(subcommand)]
     pub command: Option<crate::qa::QaCommand>,
@@ -128,6 +137,7 @@ pub struct RawContextOptions {
     pub viewport: Option<Viewport>,
     pub ignore_https_errors: Option<bool>,
     pub user_agent: Option<String>,
+    pub storage_state: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -170,6 +180,7 @@ pub struct ResolvedConfig {
     pub viewport: Viewport,
     pub ignore_https_errors: bool,
     pub user_agent: Option<String>,
+    pub storage_state: Option<PathBuf>,
     pub output_dir: PathBuf,
     pub action_timeout: Duration,
     pub navigation_timeout: Duration,
@@ -204,6 +215,7 @@ impl Default for ResolvedConfig {
             viewport: Viewport::default(),
             ignore_https_errors: true,
             user_agent: None,
+            storage_state: None,
             output_dir: std::env::temp_dir().join("papz"),
             action_timeout: Duration::from_millis(10_000),
             navigation_timeout: Duration::from_millis(30_000),
@@ -248,6 +260,15 @@ impl ResolvedConfig {
         };
         if !raw.browser.launch_options.args.is_empty() {
             cfg.launch_args = raw.browser.launch_options.args;
+        }
+        // Honor `--no-sandbox` and upstream `PLAYWRIGHT_MCP_SANDBOX=false|0` (playwright-mcp#1862).
+        let env_sandbox_off = std::env::var("PLAYWRIGHT_MCP_SANDBOX")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"));
+        if (args.no_sandbox || env_sandbox_off)
+            && !cfg.launch_args.iter().any(|a| a == "--no-sandbox")
+        {
+            cfg.launch_args.push("--no-sandbox".to_string());
         }
         cfg.chromium_path = args
             .chromium
@@ -294,6 +315,19 @@ impl ResolvedConfig {
             cfg.ignore_https_errors = ignore;
         }
         cfg.user_agent = raw.browser.context_options.user_agent;
+        // Resolve startup storageState (playwright-mcp#1923): CLI > PAPZ_STORAGE_STATE > PLAYWRIGHT_MCP_STORAGE_STATE > config.
+        cfg.storage_state = args
+            .storage_state
+            .clone()
+            .or_else(|| {
+                std::env::var("PAPZ_STORAGE_STATE")
+                    .ok()
+                    .or_else(|| std::env::var("PLAYWRIGHT_MCP_STORAGE_STATE").ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or(raw.browser.context_options.storage_state);
 
         // 3. Apply outputDir & timeouts.
         if let Some(out) = args.output_dir.clone().or(raw.output_dir) {
@@ -948,7 +982,8 @@ mod tests {
                 }},
                 "contextOptions": {{
                   "viewport": {{ "width": 1440, "height": 900 }},
-                  "ignoreHTTPSErrors": true
+                  "ignoreHTTPSErrors": true,
+                  "storageState": "auth-state.json"
                 }}
               }},
               "outputDir": {out_dir_json},
@@ -975,12 +1010,15 @@ mod tests {
             output_dir: None,
             allow_unrestricted_file_access: false,
             allow_file_urls: false,
+            storage_state: None,
+            no_sandbox: false,
             command: None,
         };
         let cfg = ResolvedConfig::from_cli(&cli).expect("parse config");
         assert_eq!(cfg.browser, BrowserKind::Chromium);
         assert!(cfg.headless);
         assert!(cfg.isolated);
+        assert_eq!(cfg.storage_state, Some(PathBuf::from("auth-state.json")));
         assert_eq!(
             cfg.viewport,
             Viewport {
@@ -997,6 +1035,17 @@ mod tests {
         assert!(cfg.has_capability("storage"));
         assert!(cfg.has_capability("pdf"));
         assert!(!cfg.has_capability("vision"));
+
+        // Verify `--no-sandbox` and `--storage-state` CLI overrides (playwright-mcp#1862 / #1923).
+        let mut cli_override = cli;
+        cli_override.no_sandbox = true;
+        cli_override.storage_state = Some(PathBuf::from("override-state.json"));
+        let cfg2 = ResolvedConfig::from_cli(&cli_override).expect("parse config override");
+        assert!(cfg2.launch_args.iter().any(|a| a == "--no-sandbox"));
+        assert_eq!(
+            cfg2.storage_state,
+            Some(PathBuf::from("override-state.json"))
+        );
     }
 
     #[test]

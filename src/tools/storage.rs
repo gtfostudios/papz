@@ -169,6 +169,93 @@ fn handle_save_storage_state(
     })
 }
 
+/// Restore cookies and origin `localStorage` from a Playwright-format storage state JSON file.
+/// Enforces `resolve_safe_read_path` sandboxing (including dangling-symlink confinement) and
+/// registers a `Page.addScriptToEvaluateOnNewDocument` hook so saved origins hydrate automatically
+/// on subsequent navigations (used by both `browser_set_storage_state` and `contextOptions.storageState`).
+pub async fn apply_storage_state_file(
+    cdp: &Arc<crate::cdp::CdpClient>,
+    sid: &str,
+    cfg: &crate::config::ResolvedConfig,
+    filename: &str,
+) -> anyhow::Result<()> {
+    let timeout = cfg.action_timeout;
+    let path = crate::security::resolve_safe_read_path(cfg, filename)?;
+    let raw = tokio::fs::read_to_string(&path)
+        .await
+        .with_context(|| format!("failed to read storage state {}", path.display()))?;
+    let state: StorageStateFile = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid storage state JSON in {}", path.display()))?;
+
+    // 1. Clear existing cookies and restore saved cookies.
+    cdp.call(
+        Some(sid),
+        "Network.clearBrowserCookies",
+        json!({}),
+        timeout,
+    )
+    .await?;
+    for c in &state.cookies {
+        let mut params = json!({
+            "name": c.name,
+            "value": c.value,
+            "domain": c.domain,
+            "path": c.path,
+            "httpOnly": c.http_only,
+            "secure": c.secure,
+            "sameSite": c.same_site,
+        });
+        if c.expires > 0.0 {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("expires".to_string(), json!(c.expires));
+            }
+        }
+        let _ = cdp
+            .call(Some(sid), "Network.setCookie", params, timeout)
+            .await;
+    }
+
+    // 2. Hydrate saved origin localStorage now and on future document loads.
+    let origins_lit = serde_json::to_string(&state.origins)?;
+    let hydrate_expr = format!(
+        "(() => {{ \
+            try {{ \
+                if (location.origin && location.origin !== 'null') {{ \
+                    localStorage.clear(); \
+                    const origins = {origins_lit}; \
+                    const hit = origins.find(o => o.origin === location.origin); \
+                    if (hit) {{ \
+                        for (const item of hit.localStorage || []) {{ \
+                            localStorage.setItem(item.name, item.value); \
+                        }} \
+                    }} \
+                }} \
+            }} catch (_) {{}} \
+            return true; \
+        }})()"
+    );
+    if !state.origins.is_empty() {
+        let _ = cdp
+            .call(
+                Some(sid),
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": hydrate_expr }),
+                timeout,
+            )
+            .await;
+    }
+    let _ = cdp
+        .call(
+            Some(sid),
+            "Runtime.evaluate",
+            json!({ "expression": hydrate_expr, "returnByValue": true }),
+            timeout,
+        )
+        .await;
+
+    Ok(())
+}
+
 fn handle_set_storage_state(
     args: Value,
     ctx: Arc<Mutex<BrowserContextManager>>,
@@ -180,69 +267,7 @@ fn handle_set_storage_state(
             .ok_or_else(|| anyhow!("missing required parameter: filename"))?;
 
         let (cdp, sid, cfg) = BrowserContextManager::active_session_shared(&ctx).await?;
-        let timeout = cfg.action_timeout;
-        let path = crate::security::resolve_safe_read_path(&cfg, filename)?;
-        let raw = tokio::fs::read_to_string(&path)
-            .await
-            .with_context(|| format!("failed to read storage state {}", path.display()))?;
-        let state: StorageStateFile = serde_json::from_str(&raw)
-            .with_context(|| format!("invalid storage state JSON in {}", path.display()))?;
-
-        // 1. Clear existing cookies and restore saved cookies.
-        cdp.call(
-            Some(&sid),
-            "Network.clearBrowserCookies",
-            json!({}),
-            timeout,
-        )
-        .await?;
-        for c in &state.cookies {
-            let mut params = json!({
-                "name": c.name,
-                "value": c.value,
-                "domain": c.domain,
-                "path": c.path,
-                "httpOnly": c.http_only,
-                "secure": c.secure,
-                "sameSite": c.same_site,
-            });
-            if c.expires > 0.0 {
-                if let Some(obj) = params.as_object_mut() {
-                    obj.insert("expires".to_string(), json!(c.expires));
-                }
-            }
-            let _ = cdp
-                .call(Some(&sid), "Network.setCookie", params, timeout)
-                .await;
-        }
-
-        // 2. Clear current origin's localStorage and hydrate matching saved origin immediately.
-        let origins_lit = serde_json::to_string(&state.origins)?;
-        let hydrate_expr = format!(
-            "(() => {{ \
-                try {{ \
-                    if (location.origin && location.origin !== 'null') {{ \
-                        localStorage.clear(); \
-                        const origins = {origins_lit}; \
-                        const hit = origins.find(o => o.origin === location.origin); \
-                        if (hit) {{ \
-                            for (const item of hit.localStorage || []) {{ \
-                                localStorage.setItem(item.name, item.value); \
-                            }} \
-                        }} \
-                    }} \
-                }} catch (_) {{}} \
-                return true; \
-            }})()"
-        );
-        let _ = cdp
-            .call(
-                Some(&sid),
-                "Runtime.evaluate",
-                json!({ "expression": hydrate_expr, "returnByValue": true }),
-                timeout,
-            )
-            .await;
+        apply_storage_state_file(&cdp, &sid, &cfg, filename).await?;
 
         let mut resp = ToolResponse::new();
         resp.add_result(format!("Storage state restored from {filename}"));

@@ -162,29 +162,70 @@ pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Resolve symlinks on the deepest existing ancestor of `path` and append the non-existent tail.
-fn canonicalize_with_tail(path: &Path) -> PathBuf {
-    let lex = strip_windows_verbatim_prefix(&normalize_lexical(path));
-    let mut existing = lex.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        if existing.exists() {
-            let raw_base =
-                std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
-            let mut base = strip_windows_verbatim_prefix(&raw_base);
-            for seg in tail.into_iter().rev() {
-                base.push(seg);
+/// Resolve symlinks (including dangling symlinks — microsoft/playwright#44825 / #44828)
+/// on the deepest existing path entry and append any non-existent tail segments.
+/// Fails closed if a symlink chain exceeds `MAX_SYMLINK_HOPS`.
+fn canonicalize_with_tail(path: &Path) -> Result<PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let mut cur = strip_windows_verbatim_prefix(&normalize_lexical(path));
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let mut existing = cur.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut resolved_symlink: Option<PathBuf> = None;
+        let mut final_base: Option<PathBuf> = None;
+
+        loop {
+            match std::fs::symlink_metadata(existing) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let link_target = std::fs::read_link(existing).with_context(|| {
+                        format!("failed reading symlink target: {}", existing.display())
+                    })?;
+                    let mut next = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        existing
+                            .parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .join(link_target)
+                    };
+                    for seg in tail.into_iter().rev() {
+                        next.push(seg);
+                    }
+                    resolved_symlink =
+                        Some(strip_windows_verbatim_prefix(&normalize_lexical(&next)));
+                    break;
+                }
+                Ok(_) => {
+                    let raw_base =
+                        std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+                    let mut base = strip_windows_verbatim_prefix(&raw_base);
+                    for seg in tail.into_iter().rev() {
+                        base.push(seg);
+                    }
+                    final_base = Some(base);
+                    break;
+                }
+                Err(_) => match (existing.parent(), existing.file_name()) {
+                    (Some(parent), Some(name)) => {
+                        tail.push(name.to_os_string());
+                        existing = parent;
+                    }
+                    _ => return Ok(cur),
+                },
             }
-            return base;
         }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                tail.push(name.to_os_string());
-                existing = parent;
-            }
-            _ => return lex,
+
+        if let Some(base) = final_base {
+            return Ok(base);
+        }
+        if let Some(next) = resolved_symlink {
+            cur = next;
         }
     }
+    Err(anyhow!(
+        "symlink resolution exceeded {MAX_SYMLINK_HOPS} hops (possible symlink loop): {}",
+        path.display()
+    ))
 }
 
 /// Check whether `canonical` hits a sensitive credential/system path across Unix and Windows.
@@ -239,11 +280,15 @@ fn path_is_within_root(canonical: &Path, root: &Path) -> bool {
 
 fn allowed_roots(cfg: &ResolvedConfig) -> Vec<PathBuf> {
     let mut roots = Vec::with_capacity(3);
-    roots.push(canonicalize_with_tail(&cfg.output_dir));
+    roots.push(
+        canonicalize_with_tail(&cfg.output_dir)
+            .unwrap_or_else(|_| normalize_lexical(&cfg.output_dir)),
+    );
     if let Ok(cwd) = std::env::current_dir() {
-        roots.push(canonicalize_with_tail(&cwd));
+        roots.push(canonicalize_with_tail(&cwd).unwrap_or_else(|_| normalize_lexical(&cwd)));
     }
-    roots.push(canonicalize_with_tail(&std::env::temp_dir()));
+    let tmp = std::env::temp_dir();
+    roots.push(canonicalize_with_tail(&tmp).unwrap_or_else(|_| normalize_lexical(&tmp)));
     roots
 }
 
@@ -297,7 +342,7 @@ pub fn resolve_safe_output_path(
         cfg.output_dir.join(format!("{prefix}-{ts}.{ext}"))
     };
 
-    let canonical = canonicalize_with_tail(&raw);
+    let canonical = canonicalize_with_tail(&raw)?;
     check_sandbox(cfg, &canonical)?;
     Ok(canonical)
 }
@@ -709,5 +754,63 @@ mod tests {
         assert!(validate_domain_allowlist("https://notx.com/", &domains).is_err());
         assert!(validate_domain_allowlist("https://x.com.evil.org/", &domains).is_err());
         assert!(validate_domain_allowlist("data:text/html,<h1>hi</h1>", &domains).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_dangling_symlinks_escaping_sandbox() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ResolvedConfig {
+            output_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        // 1. Direct dangling symlink pointing outside allowed roots (microsoft/playwright#44825)
+        let dangling_outside = dir.path().join("escape.txt");
+        symlink("/etc/nonexistent-papz-escape-target", &dangling_outside).unwrap();
+        assert!(
+            resolve_safe_output_path(&cfg, Some(&dangling_outside.to_string_lossy()), "out", "txt")
+                .is_err(),
+            "dangling symlink to /etc/* must be blocked"
+        );
+
+        // 2. Dangling symlink directory with nested nonexistent tail
+        let dangling_dir = dir.path().join("linked-dir");
+        symlink("/etc/nonexistent-papz-dir", &dangling_dir).unwrap();
+        let nested = dangling_dir.join("sub").join("out.txt");
+        assert!(
+            resolve_safe_output_path(&cfg, Some(&nested.to_string_lossy()), "out", "txt").is_err(),
+            "nested path through dangling directory symlink must be blocked"
+        );
+
+        // 3. Dangling symlink to sensitive filename inside output_dir (.env)
+        let dangling_env = dir.path().join("harmless.txt");
+        symlink(dir.path().join(".env"), &dangling_env).unwrap();
+        assert!(
+            resolve_safe_output_path(&cfg, Some(&dangling_env.to_string_lossy()), "out", "txt")
+                .is_err(),
+            "dangling symlink to .env must be blocked"
+        );
+
+        // 4. Symlink loop must fail closed
+        let loop_a = dir.path().join("loop_a");
+        let loop_b = dir.path().join("loop_b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        assert!(
+            resolve_safe_output_path(&cfg, Some(&loop_a.to_string_lossy()), "out", "txt").is_err(),
+            "symlink loop must fail closed"
+        );
+
+        // 5. Dangling symlink whose target stays inside output_dir is allowed
+        let safe_dangling = dir.path().join("safe-link.txt");
+        symlink(dir.path().join("real-target.txt"), &safe_dangling).unwrap();
+        assert!(
+            resolve_safe_output_path(&cfg, Some(&safe_dangling.to_string_lossy()), "out", "txt")
+                .is_ok(),
+            "in-sandbox dangling symlink must be allowed"
+        );
     }
 }

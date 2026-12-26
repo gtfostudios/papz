@@ -4,7 +4,7 @@ A fast, lightweight Rust browser automation server and QA CLI for AI coding agen
 
 `papz` compiles to a single 6 to 7 MB native binary, starts in 5.7 ms (158x faster than `@playwright/mcp`), idles at 8 MB of RAM, and ships 86 MCP tools plus 7 terminal QA commands.
 
-**Current status:** Pre-1.0 (`v0.1.0`) | **License:** [MIT](LICENSE)
+**Current status:** Pre-1.0 (`v0.1.1`) | **License:** [MIT](LICENSE)
 
 [Install](INSTALL.md) | [Benchmarks](BENCHMARKS.md) | [Compatibility](COMPATIBILITY.md) | [Security](SECURITY.md) | [Extension](extension/README.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 
