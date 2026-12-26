@@ -1,0 +1,16 @@
+name: "papz"
+arch: "${PKG_ARCH}"
+platform: "linux"
+version: "${PKG_VERSION}"
+section: "devel"
+priority: "optional"
+maintainer: "GTFO Studios <packages@gtfostudios.com>"
+description: "Fast, lightweight native Rust browser-automation MCP server and headless QA CLI"
+homepage: "https://github.com/gtfostudios/papz"
+license: "MIT"
+
+contents:
+  - src: "${PKG_BIN_PATH}"
+    dst: "/usr/bin/papz"
+    file_info:
+      mode: 0755
