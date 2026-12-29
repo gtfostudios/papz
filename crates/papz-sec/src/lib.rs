@@ -7,7 +7,10 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use subtle::ConstantTimeEq;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const MERKLE_LEAF_PREFIX: &[u8] = b"\x00papz-dom-leaf-v1:";
 const MERKLE_BRANCH_PREFIX: &[u8] = b"\x01papz-dom-node-v1:";
@@ -46,8 +49,8 @@ pub fn merkle_branch_hash(header: &[u8], children: &[[u8; 32]]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-/// Writes `bytes` to a sibling `.tmp` file, fsyncs, sets `0600` when `private_mode` is true on Unix,
-/// and atomically renames over `target`.
+/// Writes `bytes` to a unique sibling `.tmp` file (`O_CREAT | O_EXCL`), fsyncs, sets `0600`
+/// when `private_mode` is true on Unix, and atomically renames over `target`.
 ///
 /// # Errors
 /// Returns `io::Error` if parent directory creation, temp write, fsync, or atomic rename fails.
@@ -59,21 +62,35 @@ pub fn atomic_write_file(target: &Path, bytes: &[u8], private_mode: bool) -> io:
         .and_then(|n| n.to_str())
         .unwrap_or("state");
     let pid = std::process::id();
-    let tmp_path = parent.join(format!(".{file_name}.{pid}.tmp"));
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    if private_mode {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    let (mut file, tmp_path) = loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private_mode;
+
+        match opts.open(&candidate) {
+            Ok(f) => break (f, candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+
+    if let Err(err) = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })() {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    #[cfg(not(unix))]
-    let _ = private_mode;
-
-    let mut file = opts.open(&tmp_path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
     drop(file);
 
     if let Err(err) = fs::rename(&tmp_path, target) {
