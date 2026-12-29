@@ -20,7 +20,13 @@ use papz_layout::probe_image_dimensions;
 use papz_math::{lz4_compress_block, lz4_decompress_block};
 use papz_paint::{render_selectable_pdf, PaintCommand};
 use papz_style::RgbaColor;
-use papz_wire::{resolve_url, StoredCookie, WireClient, WireClientConfig, WireExchangeRecord};
+use papz_wire::security_headers::{
+    is_blocked_mixed_content, verify_sri_integrity, CspPolicySet, FetchCredentials, FetchMode,
+    ReferrerPolicy,
+};
+use papz_wire::{
+    resolve_url, StoredCookie, WireClient, WireClientConfig, WireExchangeRecord, WireFetchContext,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -38,6 +44,7 @@ pub struct BuiltinConfig {
     pub js_timeout: Duration,
     pub idle_park_after_secs: u64,
     pub filter_hidden_prompt_injection: bool,
+    pub isolate_origins: bool,
     pub storage_snapshot_path: Option<PathBuf>,
     pub wire: WireClientConfig,
 }
@@ -53,6 +60,7 @@ impl Default for BuiltinConfig {
             js_timeout: Duration::from_secs(15),
             idle_park_after_secs: 30,
             filter_hidden_prompt_injection: true,
+            isolate_origins: false,
             storage_snapshot_path: None,
             wire: WireClientConfig::default(),
         }
@@ -105,6 +113,8 @@ pub(crate) struct TabDocState {
     pub(crate) pending_form_submit: Option<(u32, Option<u32>)>,
     pub(crate) pending_history_nav_url: Option<String>,
     pub(crate) offline: bool,
+    pub(crate) csp: CspPolicySet,
+    pub(crate) referrer_policy: ReferrerPolicy,
     pub(crate) dom: ArenaDom,
     pub(crate) console_logs: Vec<(String, String)>,
 }
@@ -134,6 +144,8 @@ impl TabDocState {
             pending_form_submit: None,
             pending_history_nav_url: None,
             offline: false,
+            csp: CspPolicySet::default(),
+            referrer_policy: ReferrerPolicy::default(),
             dom: ArenaDom::parse_html(
                 "<!doctype html><html><head></head><body></body></html>",
                 max_nodes,
@@ -177,6 +189,7 @@ struct BuiltinTab {
     doc: Arc<Mutex<TabDocState>>,
     #[cfg(feature = "quickjs")]
     js_worker: Mutex<Option<TabJsWorker>>,
+    origin_wire: Mutex<Option<(String, Arc<WireClient>)>>,
 }
 
 impl BuiltinTab {
@@ -185,6 +198,7 @@ impl BuiltinTab {
             doc: Arc::new(Mutex::new(TabDocState::new(width, height, max_nodes))),
             #[cfg(feature = "quickjs")]
             js_worker: Mutex::new(None),
+            origin_wire: Mutex::new(None),
         }
     }
 
@@ -347,6 +361,28 @@ impl BuiltinBrowser {
         }
     }
 
+    /// Returns either the shared `WireClient` or, when `--isolate-origins` is active, a dedicated
+    /// per-origin `WireClient` (isolated cookie jar, HTTP cache, and Web Storage) bound to `tab`.
+    fn wire_for_tab(&self, tab: &Arc<BuiltinTab>, url: &str) -> Arc<WireClient> {
+        if !self.cfg.isolate_origins {
+            return Arc::clone(&self.wire);
+        }
+        let origin = papz_wire::ParsedUrl::parse_http(url)
+            .map(|u| u.origin())
+            .unwrap_or_else(|_| "null".to_string());
+        if let Ok(mut guard) = tab.origin_wire.lock() {
+            if let Some((ref cur_origin, ref client)) = *guard {
+                if cur_origin == &origin {
+                    return Arc::clone(client);
+                }
+            }
+            let fresh = Arc::new(WireClient::new(self.cfg.wire.clone()));
+            *guard = Some((origin, Arc::clone(&fresh)));
+            return fresh;
+        }
+        Arc::clone(&self.wire)
+    }
+
     fn get_tab(&self, tab_id: &str) -> Option<Arc<BuiltinTab>> {
         self.ensure_tab_exists(tab_id);
         let tab = self.tabs.lock().ok()?.get(tab_id).cloned()?;
@@ -442,8 +478,8 @@ impl BuiltinBrowser {
             return Ok(Some("net::ERR_INTERNET_DISCONNECTED".to_string()));
         }
 
-        let resp = match self
-            .wire
+        let tab_wire = self.wire_for_tab(&tab, url);
+        let resp = match tab_wire
             .fetch(method, url, extra_headers, body, false, timeout)
             .await
         {
@@ -451,20 +487,45 @@ impl BuiltinBrowser {
             Err(e) => return Ok(Some(e.to_string())),
         };
         let final_url = resp.final_url.clone();
+        let tab_wire = self.wire_for_tab(&tab, &final_url);
+        let csp = CspPolicySet::from_headers(&resp.headers);
+        let referrer_policy = resp
+            .headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("referrer-policy"))
+            .and_then(|(_, v)| ReferrerPolicy::parse(v))
+            .unwrap_or_default();
         let mut dom =
             ArenaDom::parse_html_bytes(&resp.body, &resp.content_type, self.cfg.max_dom_nodes);
 
-        // 1. Fetch external `<link rel="stylesheet" href="...">` (bounded to 16 sheets).
-        let css_links = dom.stylesheet_links();
+        // 1. Fetch external `<link rel="stylesheet" href="...">` (bounded to 16 sheets, CSP + Mixed Content + SRI).
+        let css_links = dom.stylesheet_link_entries();
         let sub_timeout = timeout.min(Duration::from_secs(5));
-        for href in css_links.into_iter().take(16) {
+        for (href, integrity) in css_links.into_iter().take(16) {
             let css_url = resolve_url(&final_url, &href);
-            if let Ok(css_resp) = self
-                .wire
-                .fetch("GET", &css_url, &[], None, true, sub_timeout)
+            if is_blocked_mixed_content(&final_url, &css_url, true)
+                || !csp.allows_url("style-src", &final_url, &css_url, None)
+            {
+                continue;
+            }
+            let sub_ctx = WireFetchContext {
+                initiator_url: Some(final_url.clone()),
+                mode: FetchMode::NoCors,
+                credentials: FetchCredentials::SameOrigin,
+                dest: "style".to_string(),
+                referrer_policy,
+            };
+            if let Ok(css_resp) = tab_wire
+                .fetch_with_context("GET", &css_url, &[], None, true, &sub_ctx, sub_timeout)
                 .await
             {
                 if (200..300).contains(&css_resp.status) {
+                    if let Some(ref sri) = integrity {
+                        if !verify_sri_integrity(sri, &css_resp.body) {
+                            continue;
+                        }
+                    }
                     dom.external_stylesheets.push(
                         decode_html_bytes(&css_resp.body, &css_resp.content_type).into_owned(),
                     );
@@ -477,9 +538,26 @@ impl BuiltinBrowser {
         let range_hdr = [("Range".to_string(), "bytes=0-511".to_string())];
         for (img_id, src) in img_sources.into_iter().take(32) {
             let img_url = resolve_url(&final_url, &src);
-            if let Ok(img_resp) = self
-                .wire
-                .fetch("GET", &img_url, &range_hdr, None, true, sub_timeout)
+            if !csp.allows_url("img-src", &final_url, &img_url, None) {
+                continue;
+            }
+            let img_ctx = WireFetchContext {
+                initiator_url: Some(final_url.clone()),
+                mode: FetchMode::NoCors,
+                credentials: FetchCredentials::SameOrigin,
+                dest: "image".to_string(),
+                referrer_policy,
+            };
+            if let Ok(img_resp) = tab_wire
+                .fetch_with_context(
+                    "GET",
+                    &img_url,
+                    &range_hdr,
+                    None,
+                    true,
+                    &img_ctx,
+                    sub_timeout,
+                )
                 .await
             {
                 if let Some((iw, ih)) = probe_image_dimensions(&img_resp.body) {
@@ -489,18 +567,47 @@ impl BuiltinBrowser {
             }
         }
 
-        // 3. Collect ordered `<script>` descriptors (fetching external `<script src>` in order).
+        // 3. Collect ordered `<script>` descriptors (enforcing CSP Level 3, Mixed Content, and SRI).
         let script_entries = dom.ordered_scripts();
         let mut scripts_to_run: Vec<String> = Vec::with_capacity(script_entries.len());
         for entry in script_entries.into_iter().take(32) {
             if let Some(src) = entry.src {
                 let script_url = resolve_url(&final_url, &src);
-                if let Ok(s_resp) = self
-                    .wire
-                    .fetch("GET", &script_url, &[], None, true, sub_timeout)
+                if is_blocked_mixed_content(&final_url, &script_url, true)
+                    || !csp.allows_url(
+                        "script-src",
+                        &final_url,
+                        &script_url,
+                        entry.nonce.as_deref(),
+                    )
+                {
+                    continue;
+                }
+                let script_ctx = WireFetchContext {
+                    initiator_url: Some(final_url.clone()),
+                    mode: FetchMode::NoCors,
+                    credentials: FetchCredentials::SameOrigin,
+                    dest: "script".to_string(),
+                    referrer_policy,
+                };
+                if let Ok(s_resp) = tab_wire
+                    .fetch_with_context(
+                        "GET",
+                        &script_url,
+                        &[],
+                        None,
+                        true,
+                        &script_ctx,
+                        sub_timeout,
+                    )
                     .await
                 {
                     if (200..300).contains(&s_resp.status) {
+                        if let Some(ref sri) = entry.integrity {
+                            if !verify_sri_integrity(sri, &s_resp.body) {
+                                continue;
+                            }
+                        }
                         let code =
                             decode_html_bytes(&s_resp.body, &s_resp.content_type).into_owned();
                         if !code.trim().is_empty() {
@@ -508,7 +615,9 @@ impl BuiltinBrowser {
                         }
                     }
                 }
-            } else if !entry.inline_code.trim().is_empty() {
+            } else if !entry.inline_code.trim().is_empty()
+                && csp.allows_inline_script(entry.nonce.as_deref(), &entry.inline_code)
+            {
                 scripts_to_run.push(entry.inline_code);
             }
         }
@@ -533,6 +642,8 @@ impl BuiltinBrowser {
             let epoch = doc.current_doc_epoch;
             doc.url = final_url.clone();
             doc.title = title;
+            doc.csp = csp;
+            doc.referrer_policy = referrer_policy;
             dom.media = prev_media;
             doc.dom = dom;
             doc.raw_html_lz4 = html_lz4;
@@ -1200,9 +1311,15 @@ impl BuiltinBrowser {
             .lock()
             .map_err(|_| anyhow!("js worker lock poisoned"))?;
         if guard.is_none() {
+            let cur_url = tab
+                .doc
+                .lock()
+                .map(|d| d.url.clone())
+                .unwrap_or_else(|_| "about:blank".into());
+            let tab_wire = self.wire_for_tab(tab, &cur_url);
             let worker = TabJsWorker::spawn(
                 Arc::clone(&tab.doc),
-                Arc::clone(&self.wire),
+                tab_wire,
                 self.cfg.js_heap_cap_bytes,
                 self.cfg.js_stack_cap_bytes,
                 self.cfg.js_timeout,

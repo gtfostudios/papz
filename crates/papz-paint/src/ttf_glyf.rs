@@ -31,6 +31,8 @@ const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
 
 const MAX_GLYPH_POINTS: usize = 2048;
 const MAX_COMPOSITE_DEPTH: u8 = 4;
+const MAX_TOTAL_COMPOSITE_COMPONENTS: usize = 64;
+const MAX_TOTAL_GLYPH_EDGES: usize = 8_192;
 
 const SYSTEM_TTF_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -299,9 +301,10 @@ impl TrueTypeFont {
         gid: u16,
         xf: Affine2d,
         depth: u8,
+        comp_budget: &mut usize,
         edges: &mut Vec<OutlineEdge>,
     ) -> bool {
-        if depth > MAX_COMPOSITE_DEPTH {
+        if depth > MAX_COMPOSITE_DEPTH || edges.len() >= MAX_TOTAL_GLYPH_EDGES {
             return false;
         }
         let Some(slice) = self.glyph_slice(gid) else {
@@ -319,7 +322,7 @@ impl TrueTypeFont {
         if num_contours >= 0 {
             self.decode_simple_glyph(slice, num_contours as usize, xf, edges)
         } else {
-            self.decode_composite_glyph(slice, xf, depth, edges)
+            self.decode_composite_glyph(slice, xf, depth, comp_budget, edges)
         }
     }
 
@@ -433,18 +436,22 @@ impl TrueTypeFont {
         // 4. Flatten closed contours (with TrueType implicit midpoints) into directed line edges.
         let mut contour_start = 0usize;
         for &contour_end in &end_pts {
-            if contour_end >= contour_start {
-                flatten_contour(
-                    &xs[contour_start..=contour_end],
-                    &ys[contour_start..=contour_end],
-                    &flags[contour_start..=contour_end],
-                    xf,
-                    edges,
-                );
+            if contour_end >= num_points || contour_end < contour_start {
+                return false;
             }
+            if edges.len() >= MAX_TOTAL_GLYPH_EDGES {
+                return false;
+            }
+            flatten_contour(
+                &xs[contour_start..=contour_end],
+                &ys[contour_start..=contour_end],
+                &flags[contour_start..=contour_end],
+                xf,
+                edges,
+            );
             contour_start = contour_end + 1;
         }
-        true
+        edges.len() <= MAX_TOTAL_GLYPH_EDGES
     }
 
     fn decode_composite_glyph(
@@ -452,10 +459,15 @@ impl TrueTypeFont {
         slice: &[u8],
         parent_xf: Affine2d,
         depth: u8,
+        comp_budget: &mut usize,
         edges: &mut Vec<OutlineEdge>,
     ) -> bool {
         let mut pos = 10usize;
         loop {
+            if *comp_budget == 0 {
+                return false;
+            }
+            *comp_budget -= 1;
             let (Some(flags), Some(sub_gid)) =
                 (read_u16_be(slice, pos), read_u16_be(slice, pos + 2))
             else {
@@ -522,7 +534,13 @@ impl TrueTypeFont {
                 local.d = d;
             }
 
-            if !self.collect_glyph_edges(sub_gid, parent_xf.compose(local), depth + 1, edges) {
+            if !self.collect_glyph_edges(
+                sub_gid,
+                parent_xf.compose(local),
+                depth + 1,
+                comp_budget,
+                edges,
+            ) {
                 return false;
             }
             if (flags & MORE_COMPONENTS) == 0 {
@@ -615,8 +633,9 @@ impl GlyphMaskAtlas {
             dx: sub_dx,
             dy: 0.0,
         };
+        let mut comp_budget = MAX_TOTAL_COMPOSITE_COMPONENTS;
         if gid == 0
-            || !font.collect_glyph_edges(gid, xf, 0, &mut self.edges_scratch)
+            || !font.collect_glyph_edges(gid, xf, 0, &mut comp_budget, &mut self.edges_scratch)
             || self.edges_scratch.is_empty()
         {
             let empty = CachedGlyphMask {

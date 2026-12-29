@@ -33,7 +33,8 @@ impl fmt::Display for NetGuardError {
 
 impl std::error::Error for NetGuardError {}
 
-/// Unwraps IPv4-mapped (`::ffff:a.b.c.d`) and IPv4-compatible IPv6 addresses to canonical `IpAddr::V4`.
+/// Unwraps IPv4-mapped (`::ffff:a.b.c.d`) and legacy IPv4-compatible (`::a.b.c.d`, excluding `::` and `::1`)
+/// IPv6 addresses to canonical `IpAddr::V4`.
 #[must_use]
 pub const fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
@@ -42,7 +43,22 @@ pub const fn canonical_ip(ip: IpAddr) -> IpAddr {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 IpAddr::V4(mapped)
             } else {
-                IpAddr::V6(v6)
+                let segs = v6.segments();
+                // Legacy IPv4-compatible `::a.b.c.d` (`0:0:0:0:0:0:w6:w7`, excluding `::` and `::1`).
+                if segs[0] == 0
+                    && segs[1] == 0
+                    && segs[2] == 0
+                    && segs[3] == 0
+                    && segs[4] == 0
+                    && segs[5] == 0
+                    && (segs[6] != 0 || segs[7] > 1)
+                {
+                    let [a, b] = segs[6].to_be_bytes();
+                    let [c, d] = segs[7].to_be_bytes();
+                    IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+                } else {
+                    IpAddr::V6(v6)
+                }
             }
         }
     }
@@ -77,12 +93,24 @@ const fn is_private_or_reserved_v4(ip: Ipv4Addr) -> bool {
 
 const fn is_private_or_reserved_v6(ip: Ipv6Addr) -> bool {
     let segs = ip.segments();
+    // Extract embedded IPv4 from NAT64 (`64:ff9b::/96`), local NAT64 (`64:ff9b:1::/48`),
+    // 6to4 (`2002::/16`), and Teredo (`2001:0000::/32`) — fail-closed on transition ranges.
+    let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b;
+    let is_6to4 = segs[0] == 0x2002;
+    let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+    let is_discard =
+        segs[0] == 0x0100 && segs[1] == 0x0000 && segs[2] == 0x0000 && segs[3] == 0x0000;
+
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
         || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
         || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 documentation
+        || is_nat64
+        || is_6to4
+        || is_teredo
+        || is_discard
 }
 
 /// Returns `true` if `host` is a local/internal domain suffix that must not be resolved in public-only mode.

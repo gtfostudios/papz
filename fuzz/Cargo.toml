@@ -1,0 +1,59 @@
+[package]
+name = "papz-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+papz-dom = { path = "../crates/papz-dom" }
+papz-layout = { path = "../crates/papz-layout" }
+papz-net = { path = "../crates/papz-net" }
+papz-paint = { path = "../crates/papz-paint" }
+papz-style = { path = "../crates/papz-style" }
+papz-wire = { path = "../crates/papz-wire" }
+
+[[bin]]
+name = "fuzz_html5_dom"
+path = "fuzz_targets/fuzz_html5_dom.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_css_style"
+path = "fuzz_targets/fuzz_css_style.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wire_h1_h2"
+path = "fuzz_targets/fuzz_wire_h1_h2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_url_ssrf"
+path = "fuzz_targets/fuzz_url_ssrf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ttf_png"
+path = "fuzz_targets/fuzz_ttf_png.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hpack_cookies_csp"
+path = "fuzz_targets/fuzz_hpack_cookies_csp.rs"
+test = false
+doc = false
+bench = false

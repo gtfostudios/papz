@@ -210,9 +210,12 @@ pub struct ComputedStyle {
     pub grid_cols: Vec<GridTrack>,
     pub hidden_visibility: bool,
     pub opacity_zero: bool,
+    pub opacity_val: f32,
     pub font_size_zero: bool,
     pub zero_area_clip: bool,
     pub offscreen_text_indent: bool,
+    pub transform_hidden: bool,
+    pub z_index: i32,
     pub color_set: bool,
     pub overflow_x_hidden: bool,
     pub width_px: Option<f32>,
@@ -254,9 +257,12 @@ impl Default for ComputedStyle {
             grid_cols: Vec::new(),
             hidden_visibility: false,
             opacity_zero: false,
+            opacity_val: 1.0,
             font_size_zero: false,
             zero_area_clip: false,
             offscreen_text_indent: false,
+            transform_hidden: false,
+            z_index: 0,
             color_set: false,
             overflow_x_hidden: false,
             width_px: None,
@@ -440,7 +446,11 @@ impl ComputedStyle {
                 self.hidden_visibility = matches!(val, "hidden" | "collapse");
             }
             CssPropAtom::Opacity => {
-                self.opacity_zero = val.parse::<f32>().is_ok_and(|o| o <= 0.01);
+                if let Ok(o) = val.parse::<f32>() {
+                    let clamped = o.clamp(0.0, 1.0);
+                    self.opacity_val = clamped;
+                    self.opacity_zero = clamped <= 0.05;
+                }
             }
             CssPropAtom::Overflow => {
                 self.overflow_x_hidden = matches!(val, "hidden" | "clip" | "scroll" | "auto");
@@ -449,14 +459,27 @@ impl ComputedStyle {
                 let compact: String = val.chars().filter(|c| !c.is_ascii_whitespace()).collect();
                 self.zero_area_clip = compact.contains("rect(0,0,0,0)")
                     || compact.contains("rect(0px,0px,0px,0px)")
+                    || compact.contains("rect(0,1px,1px,0)")
+                    || compact.contains("rect(0px,1px,1px,0px)")
                     || compact.starts_with("inset(50%")
+                    || compact.starts_with("inset(49")
                     || compact.starts_with("inset(100%")
                     || compact == "polygon(00)"
-                    || compact.starts_with("circle(0");
+                    || compact.starts_with("polygon(00,1px0,01px)")
+                    || compact.starts_with("circle(0")
+                    || compact.starts_with("ellipse(0");
             }
             CssPropAtom::TextIndent => {
                 if let Some(px) = parse_css_length(val, vw, vh, fs) {
-                    self.offscreen_text_indent = px <= -500.0;
+                    self.offscreen_text_indent = px.abs() >= 300.0;
+                }
+            }
+            CssPropAtom::Transform => {
+                self.transform_hidden = is_hiding_transform(val);
+            }
+            CssPropAtom::ZIndex => {
+                if let Ok(z) = val.parse::<i32>() {
+                    self.z_index = z;
                 }
             }
             CssPropAtom::Width => {
@@ -586,7 +609,7 @@ impl ComputedStyle {
             }
             CssPropAtom::FontSize => {
                 if let Some(px) = parse_css_length(val, vw, vh, 16.0) {
-                    self.font_size_zero = px <= 0.5;
+                    self.font_size_zero = px <= 1.0;
                     self.font_size_px = px.clamp(8.0, 128.0);
                     self.line_height_px = (self.font_size_px * 1.32).round();
                 }
@@ -662,6 +685,8 @@ pub enum CssPropAtom {
     Overflow,
     Clip,
     TextIndent,
+    Transform,
+    ZIndex,
     Width,
     MinWidth,
     MaxWidth,
@@ -744,6 +769,8 @@ impl CssPropAtom {
                     Some(Self::Border)
                 } else if p.eq_ignore_ascii_case("bottom") {
                     Some(Self::Bottom)
+                } else if p.eq_ignore_ascii_case("z-index") {
+                    Some(Self::ZIndex)
                 } else {
                     None
                 }
@@ -757,6 +784,8 @@ impl CssPropAtom {
                     Some(Self::Opacity)
                 } else if p.eq_ignore_ascii_case("row-gap") {
                     Some(Self::RowGap)
+                } else if p.eq_ignore_ascii_case("z-index") {
+                    Some(Self::ZIndex)
                 } else {
                     None
                 }
@@ -783,6 +812,8 @@ impl CssPropAtom {
                     Some(Self::MaxWidth)
                 } else if p.eq_ignore_ascii_case("clip-path") {
                     Some(Self::Clip)
+                } else if p.eq_ignore_ascii_case("transform") {
+                    Some(Self::Transform)
                 } else {
                     None
                 }
@@ -1186,53 +1217,168 @@ fn strip_css_comments(css: &str) -> String {
     out
 }
 
+const MAX_CALC_DEPTH: usize = 16;
+
+fn is_hiding_transform(val: &str) -> bool {
+    let compact: String = val.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.contains("scale(0)")
+        || compact.contains("scale(0,")
+        || compact.contains(",0)")
+        || compact.contains("scalex(0)")
+        || compact.contains("scaley(0)")
+        || compact.contains("scale3d(0")
+        || compact.contains("rotatey(90deg)")
+        || compact.contains("rotatex(90deg)")
+    {
+        return true;
+    }
+    for prefix in ["translatex(", "translatey(", "translate(", "translate3d("] {
+        if let Some(pos) = compact.find(prefix) {
+            let rest = &compact[pos + prefix.len()..];
+            if let Some(end) = rest.find(')') {
+                for arg in rest[..end].split(',') {
+                    if let Some(num) = arg.strip_suffix("px").and_then(|s| s.parse::<f32>().ok()) {
+                        if num.abs() >= 500.0 {
+                            return true;
+                        }
+                    }
+                    if let Some(num) = arg
+                        .strip_suffix("vw")
+                        .or_else(|| arg.strip_suffix("vh"))
+                        .and_then(|s| s.parse::<f32>().ok())
+                    {
+                        if num.abs() >= 100.0 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 #[must_use]
 pub fn parse_css_length(token: &str, vw: f32, vh: f32, font_px: f32) -> Option<f32> {
+    parse_css_length_depth(token, vw, vh, font_px, 0)
+}
+
+fn parse_css_length_depth(
+    token: &str,
+    vw: f32,
+    vh: f32,
+    font_px: f32,
+    depth: usize,
+) -> Option<f32> {
+    if depth > MAX_CALC_DEPTH {
+        return None;
+    }
     let t = token.trim();
     if t == "0" {
         return Some(0.0);
     }
     if let Some(inner) = t.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
-        return eval_simple_calc(inner, vw, vh, font_px);
+        return eval_simple_calc(inner, vw, vh, font_px, depth + 1);
     }
     if let Some(n) = t.strip_suffix("px") {
-        return n.trim().parse::<f32>().ok();
+        return n.trim().parse::<f32>().ok().filter(|v| v.is_finite());
     }
     if let Some(n) = t.strip_suffix("rem") {
-        return n.trim().parse::<f32>().ok().map(|v| v * 16.0);
+        return n
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v * 16.0);
     }
     if let Some(n) = t.strip_suffix("em") {
-        return n.trim().parse::<f32>().ok().map(|v| v * font_px);
+        return n
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v * font_px);
     }
     if let Some(n) = t.strip_suffix("vw") {
-        return n.trim().parse::<f32>().ok().map(|v| (v / 100.0) * vw);
+        return n
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| (v / 100.0) * vw);
     }
     if let Some(n) = t.strip_suffix("vh") {
-        return n.trim().parse::<f32>().ok().map(|v| (v / 100.0) * vh);
+        return n
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| (v / 100.0) * vh);
     }
     if let Some(n) = t.strip_suffix('%') {
-        return n.trim().parse::<f32>().ok().map(|v| (v / 100.0) * vw);
+        return n
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| (v / 100.0) * vw);
     }
     if let Some(n) = t.strip_suffix("pt") {
-        return n.trim().parse::<f32>().ok().map(|v| v * (96.0 / 72.0));
+        return n
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v * (96.0 / 72.0));
     }
     None
 }
 
-fn eval_simple_calc(expr: &str, vw: f32, vh: f32, font_px: f32) -> Option<f32> {
-    let mut acc = 0.0f32;
+fn eval_simple_calc(expr: &str, vw: f32, vh: f32, font_px: f32, depth: usize) -> Option<f32> {
+    if depth > MAX_CALC_DEPTH {
+        return None;
+    }
+    let tokens: Vec<&str> = expr.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 64 {
+        return None;
+    }
+    let mut sum = 0.0f32;
     let mut sign = 1.0f32;
-    for tok in expr.split_whitespace() {
-        match tok {
-            "+" => sign = 1.0,
-            "-" => sign = -1.0,
-            other => {
-                let v = parse_css_length(other, vw, vh, font_px)?;
-                acc += sign * v;
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i] {
+            "+" => {
+                sign = 1.0;
+                i += 1;
+            }
+            "-" => {
+                sign = -1.0;
+                i += 1;
+            }
+            tok => {
+                let mut term = parse_css_length_depth(tok, vw, vh, font_px, depth)
+                    .or_else(|| tok.parse::<f32>().ok().filter(|v| v.is_finite()))?;
+                i += 1;
+                while i + 1 < tokens.len() && matches!(tokens[i], "*" | "/") {
+                    let op = tokens[i];
+                    let rhs_tok = tokens[i + 1];
+                    let rhs = parse_css_length_depth(rhs_tok, vw, vh, font_px, depth)
+                        .or_else(|| rhs_tok.parse::<f32>().ok().filter(|v| v.is_finite()))?;
+                    if op == "*" {
+                        term *= rhs;
+                    } else {
+                        if rhs.abs() < f32::EPSILON {
+                            return None;
+                        }
+                        term /= rhs;
+                    }
+                    i += 2;
+                }
+                sum += sign * term;
             }
         }
     }
-    Some(acc)
+    sum.is_finite().then_some(sum)
 }
 
 #[must_use]

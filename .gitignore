@@ -16,3 +16,7 @@ reports/
 *~
 
 /dist/
+/.test-corpora/
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/target/

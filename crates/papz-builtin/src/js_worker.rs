@@ -8,8 +8,11 @@ use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use papz_dom::{TagAtom, NONE_ID};
 use papz_style::eval_media_query;
-use papz_wire::{resolve_url, WireClient};
-use rquickjs::{Context, Function, Runtime};
+use papz_wire::security_headers::{
+    is_blocked_mixed_content, is_loopback_host, FetchCredentials, FetchMode,
+};
+use papz_wire::{resolve_url, ParsedUrl, WireClient, WireFetchContext};
+use rquickjs::{Context, Function, Object, Persistent, Runtime};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -119,6 +122,12 @@ impl TabJsWorker {
     }
 }
 
+struct SealedBridgeHooks {
+    refresh_meta: Persistent<Function<'static>>,
+    dispatch_native: Persistent<Function<'static>>,
+    on_ws_event: Persistent<Function<'static>>,
+}
+
 fn run_worker_loop(
     mut rx: tokio_mpsc::UnboundedReceiver<JsCmd>,
     boot_tx: SyncSender<Result<(), String>>,
@@ -177,8 +186,8 @@ fn run_worker_loop(
     let ws_events: Arc<Mutex<Vec<WsInboundEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let next_ws_id = Arc::new(AtomicU32::new(1));
 
-    let boot_res = ctx.with(|ctx| {
-        install_native_bindings(
+    let boot_res: Result<SealedBridgeHooks, String> = ctx.with(|ctx| {
+        let native_obj = install_native_bindings(
             &ctx,
             &doc_state,
             &wire,
@@ -188,14 +197,35 @@ fn run_worker_loop(
             &ws_events,
             &next_ws_id,
         )?;
-        ctx.eval::<(), _>(DOM_BRIDGE_JS.as_bytes())
-            .map_err(|e| format!("DOM bridge bootstrap failed: {e}"))
+        let boot_fn: Function<'_> = ctx
+            .eval(DOM_BRIDGE_JS.as_bytes())
+            .map_err(|e| format!("DOM bridge bootstrap compile failed: {e}"))?;
+        let hooks_obj: Object<'_> = boot_fn
+            .call((native_obj,))
+            .map_err(|e| format!("DOM bridge bootstrap call failed: {e}"))?;
+        let refresh_meta: Function<'_> = hooks_obj
+            .get("refreshMeta")
+            .map_err(|e| format!("missing refreshMeta hook: {e}"))?;
+        let dispatch_native: Function<'_> = hooks_obj
+            .get("dispatchNative")
+            .map_err(|e| format!("missing dispatchNative hook: {e}"))?;
+        let on_ws_event: Function<'_> = hooks_obj
+            .get("onWsEvent")
+            .map_err(|e| format!("missing onWsEvent hook: {e}"))?;
+        Ok(SealedBridgeHooks {
+            refresh_meta: Persistent::save(&ctx, refresh_meta),
+            dispatch_native: Persistent::save(&ctx, dispatch_native),
+            on_ws_event: Persistent::save(&ctx, on_ws_event),
+        })
     });
 
-    if let Err(e) = boot_res {
-        let _ = boot_tx.send(Err(e));
-        return;
-    }
+    let hooks = match boot_res {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = boot_tx.send(Err(e));
+            return;
+        }
+    };
     let _ = boot_tx.send(Ok(()));
 
     // Blocking on `rx.recv()` inside `io_rt.block_on` keeps the worker's epoll reactor driving
@@ -215,7 +245,7 @@ fn run_worker_loop(
                 if let Ok(mut dl) = deadline_ms.lock() {
                     *dl = Instant::now() + timeout.min(default_timeout);
                 }
-                let mut res = execute_in_ctx(&ctx, &code, &io_rt, &ws_events);
+                let mut res = execute_in_ctx(&ctx, &hooks, &code, &io_rt, &ws_events);
                 wire.storage.flush();
                 collect_and_store_logs(&turn_logs, &doc_state, &mut res);
                 let _ = reply.send(res);
@@ -230,18 +260,16 @@ fn run_worker_loop(
                 if let Ok(mut dl) = deadline_ms.lock() {
                     *dl = Instant::now() + timeout.min(default_timeout);
                 }
-                let js = format!(
-                    "globalThis.__papz_dispatch_native({node_id}, {}, {detail_json})",
-                    serde_json::to_string(&event_type).unwrap_or_else(|_| "\"click\"".into())
+                let (default_prevented, mut res) = dispatch_sealed_event(
+                    &ctx,
+                    &hooks,
+                    node_id,
+                    &event_type,
+                    &detail_json,
+                    &io_rt,
+                    &ws_events,
                 );
-                let mut res = execute_in_ctx(&ctx, &js, &io_rt, &ws_events);
                 wire.storage.flush();
-                let default_prevented = res
-                    .value
-                    .as_ref()
-                    .and_then(|v| v.get("defaultPrevented"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
                 collect_and_store_logs(&turn_logs, &doc_state, &mut res);
                 let _ = reply.send((default_prevented, res));
             }
@@ -270,8 +298,95 @@ fn collect_and_store_logs(
     res.console_logs = logs;
 }
 
+fn dispatch_sealed_event(
+    ctx: &Context,
+    hooks: &SealedBridgeHooks,
+    node_id: u32,
+    event_type: &str,
+    detail_json: &str,
+    io_rt: &Arc<tokio::runtime::Runtime>,
+    ws_events: &Arc<Mutex<Vec<WsInboundEvent>>>,
+) -> (bool, JsEvalResult) {
+    io_rt.block_on(async {
+        tokio::task::yield_now().await;
+    });
+    ctx.with(|ctx| {
+        if let Ok(rf) = hooks.refresh_meta.clone().restore(&ctx) {
+            let _ = rf.call::<_, ()>((false,));
+        }
+        for _ in 0..8 {
+            let delivered = deliver_ws_events(&ctx, hooks, ws_events);
+            let _ = ctx.drain_jobs();
+            if !delivered {
+                break;
+            }
+        }
+        let Ok(df) = hooks.dispatch_native.clone().restore(&ctx) else {
+            return (
+                false,
+                JsEvalResult {
+                    value: None,
+                    undefined: true,
+                    description: None,
+                    exception: Some("sealed dispatch hook unavailable".into()),
+                    console_logs: Vec::new(),
+                },
+            );
+        };
+        let call_res: rquickjs::Result<String> =
+            df.call((node_id, event_type.to_string(), detail_json.to_string()));
+        for _ in 0..8 {
+            let _ = ctx.drain_jobs();
+            io_rt.block_on(async {
+                tokio::task::yield_now().await;
+            });
+            if !deliver_ws_events(&ctx, hooks, ws_events) {
+                break;
+            }
+        }
+        let _ = ctx.drain_jobs();
+        match call_res {
+            Ok(raw_json) => {
+                let val: Value = serde_json::from_str(&raw_json).unwrap_or(Value::Null);
+                let dp = val
+                    .get("defaultPrevented")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                (
+                    dp,
+                    JsEvalResult {
+                        description: Some(raw_json),
+                        value: Some(val),
+                        undefined: false,
+                        exception: None,
+                        console_logs: Vec::new(),
+                    },
+                )
+            }
+            Err(_) => {
+                let exc = ctx.catch();
+                let msg = exc
+                    .as_exception()
+                    .and_then(|ex| ex.message())
+                    .unwrap_or_else(|| format!("{exc:?}"));
+                (
+                    false,
+                    JsEvalResult {
+                        value: None,
+                        undefined: false,
+                        description: None,
+                        exception: Some(msg),
+                        console_logs: Vec::new(),
+                    },
+                )
+            }
+        }
+    })
+}
+
 fn execute_in_ctx(
     ctx: &Context,
+    hooks: &SealedBridgeHooks,
     expression: &str,
     io_rt: &Arc<tokio::runtime::Runtime>,
     ws_events: &Arc<Mutex<Vec<WsInboundEvent>>>,
@@ -286,10 +401,12 @@ fn execute_in_ctx(
         let _ = globals.remove("__PAPZ_OUT");
         let _ = globals.remove("__PAPZ_ERR");
 
-        // Sync fresh refs & viewport metrics and drain all queued WebSocket events (including cascades).
-        let _ = ctx.eval::<(), _>(b"globalThis.__papz_refresh_meta && globalThis.__papz_refresh_meta();");
+        // Sync fresh refs & viewport metrics via sealed hook and drain queued WebSocket events.
+        if let Ok(rf) = hooks.refresh_meta.clone().restore(&ctx) {
+            let _ = rf.call::<_, ()>((false,));
+        }
         for _ in 0..8 {
-            let delivered = deliver_ws_events(&ctx, ws_events);
+            let delivered = deliver_ws_events(&ctx, hooks, ws_events);
             let _ = ctx.drain_jobs();
             if !delivered {
                 break;
@@ -332,13 +449,14 @@ fn execute_in_ctx(
             io_rt.block_on(async {
                 tokio::task::yield_now().await;
             });
-            if !deliver_ws_events(&ctx, ws_events) {
+            if !deliver_ws_events(&ctx, hooks, ws_events) {
                 break;
             }
         }
         let _ = ctx.drain_jobs();
 
         if let Ok(err_msg) = globals.get::<_, String>("__PAPZ_ERR") {
+            let _ = globals.remove("__PAPZ_ERR");
             return JsEvalResult {
                 value: None,
                 undefined: false,
@@ -348,6 +466,7 @@ fn execute_in_ctx(
             };
         }
         if let Ok(raw_json) = globals.get::<_, String>("__PAPZ_OUT") {
+            let _ = globals.remove("__PAPZ_OUT");
             let parsed: Value = serde_json::from_str(&raw_json).unwrap_or(Value::Null);
             let is_undef = parsed.get("u").and_then(Value::as_bool).unwrap_or(false);
             let val = if is_undef {
@@ -374,7 +493,11 @@ fn execute_in_ctx(
     })
 }
 
-fn deliver_ws_events(ctx: &rquickjs::Ctx<'_>, ws_events: &Arc<Mutex<Vec<WsInboundEvent>>>) -> bool {
+fn deliver_ws_events(
+    ctx: &rquickjs::Ctx<'_>,
+    hooks: &SealedBridgeHooks,
+    ws_events: &Arc<Mutex<Vec<WsInboundEvent>>>,
+) -> bool {
     let batch: Vec<WsInboundEvent> = ws_events
         .lock()
         .map(|mut g| std::mem::take(&mut *g))
@@ -382,20 +505,17 @@ fn deliver_ws_events(ctx: &rquickjs::Ctx<'_>, ws_events: &Arc<Mutex<Vec<WsInboun
     if batch.is_empty() {
         return false;
     }
-    for ev in batch {
-        let data_json = serde_json::to_string(&ev.data).unwrap_or_else(|_| "\"\"".into());
-        let call = format!(
-            "globalThis.__papz_on_ws_event && globalThis.__papz_on_ws_event({}, \"{}\", {});",
-            ev.ws_id, ev.kind, data_json
-        );
-        let _ = ctx.eval::<(), _>(call.as_bytes());
+    if let Ok(cb) = hooks.on_ws_event.clone().restore(ctx) {
+        for ev in batch {
+            let _ = cb.call::<_, ()>((ev.ws_id, ev.kind.to_string(), ev.data));
+        }
     }
     true
 }
 
 #[allow(clippy::too_many_arguments)]
-fn install_native_bindings(
-    ctx: &rquickjs::Ctx<'_>,
+fn install_native_bindings<'js>(
+    ctx: &rquickjs::Ctx<'js>,
     doc_state: &Arc<Mutex<TabDocState>>,
     wire: &Arc<WireClient>,
     io_rt: &Arc<tokio::runtime::Runtime>,
@@ -403,8 +523,9 @@ fn install_native_bindings(
     ws_senders: &Arc<Mutex<HashMap<u32, tokio_mpsc::UnboundedSender<WsMessage>>>>,
     ws_events: &Arc<Mutex<Vec<WsInboundEvent>>>,
     next_ws_id: &Arc<AtomicU32>,
-) -> Result<(), String> {
-    let globals = ctx.globals();
+) -> Result<Object<'js>, String> {
+    // Sealed private bridge object passed ONLY into `DOM_BRIDGE_JS(native)` — never exposed on `globalThis`.
+    let globals = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
 
     // 1. Console logger (`__papz_log`)
     {
@@ -1129,7 +1250,7 @@ fn install_native_bindings(
             .map_err(|e| e.to_string())?;
     }
 
-    // 9. In-page `fetch()` over `papz-wire::WireClient` (SSRF + RFC 6265 cookies + HTTP/2 + dcz/dcb/zstd/br)
+    // 9. In-page `fetch()` over `papz-wire::WireClient` (SOP/CORS + CSP `connect-src` + Mixed Content + SSRF + RFC 6265bis)
     {
         let st_c = Arc::clone(doc_state);
         let wire_c = Arc::clone(wire);
@@ -1139,16 +1260,33 @@ fn install_native_bindings(
             move |method: String,
                   raw_url: String,
                   headers_json: String,
-                  body_opt: Option<String>|
+                  body_opt: Option<String>,
+                  mode_str: String,
+                  creds_str: String|
                   -> String {
-                let (base_url, offline) = st_c
+                let (base_url, offline, csp, referrer_policy) = st_c
                     .lock()
                     .ok()
-                    .map(|s| (s.url.clone(), s.offline))
-                    .unwrap_or_else(|| ("about:blank".into(), false));
+                    .map(|s| (s.url.clone(), s.offline, s.csp.clone(), s.referrer_policy))
+                    .unwrap_or_else(|| {
+                        (
+                            "about:blank".into(),
+                            false,
+                            papz_wire::security_headers::CspPolicySet::default(),
+                            papz_wire::security_headers::ReferrerPolicy::default(),
+                        )
+                    });
                 let target_url = resolve_url(&base_url, &raw_url);
                 if offline && !target_url.starts_with("data:") {
-                    return json!({ "error": "Failed to fetch: offline" }).to_string();
+                    return json!({ "error": "TypeError: Failed to fetch: offline" }).to_string();
+                }
+                if is_blocked_mixed_content(&base_url, &target_url, true) {
+                    return json!({ "error": "TypeError: Mixed Content blocked active fetch" })
+                        .to_string();
+                }
+                if !csp.allows_url("connect-src", &base_url, &target_url, None) {
+                    return json!({ "error": "TypeError: Refused to connect due to Content Security Policy" })
+                        .to_string();
                 }
                 let mut hdrs: Vec<(String, String)> = Vec::new();
                 if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&headers_json) {
@@ -1158,17 +1296,47 @@ fn install_native_bindings(
                         }
                     }
                 }
+                let mode = match mode_str.to_ascii_lowercase().as_str() {
+                    "no-cors" => FetchMode::NoCors,
+                    "same-origin" => FetchMode::SameOrigin,
+                    _ => FetchMode::Cors,
+                };
+                let credentials = match creds_str.to_ascii_lowercase().as_str() {
+                    "omit" => FetchCredentials::Omit,
+                    "include" => FetchCredentials::Include,
+                    _ => FetchCredentials::SameOrigin,
+                };
+                let fetch_ctx = WireFetchContext {
+                    initiator_url: Some(base_url),
+                    mode,
+                    credentials,
+                    dest: "fetch".to_string(),
+                    referrer_policy,
+                };
                 let body_bytes = body_opt.map(String::into_bytes);
-                let res = rt_c.block_on(wire_c.fetch(
+                let res = rt_c.block_on(wire_c.fetch_with_context(
                     &method,
                     &target_url,
                     &hdrs,
                     body_bytes.as_deref(),
                     true,
+                    &fetch_ctx,
                     Duration::from_secs(10),
                 ));
                 match res {
                     Ok(resp) => {
+                        if resp.status == 0 {
+                            return json!({
+                                "type": "opaque",
+                                "ok": false,
+                                "status": 0,
+                                "statusText": "",
+                                "url": "",
+                                "headers": {},
+                                "body": "",
+                            })
+                            .to_string();
+                        }
                         let mut hmap = serde_json::Map::new();
                         for (k, v) in resp.headers {
                             hmap.insert(k.to_ascii_lowercase(), Value::String(v));
@@ -1177,6 +1345,7 @@ fn install_native_bindings(
                             hmap.insert("content-type".into(), Value::String(resp.content_type));
                         }
                         json!({
+                            "type": "basic",
                             "ok": (200..300).contains(&resp.status),
                             "status": resp.status,
                             "statusText": resp.status_text,
@@ -1207,11 +1376,16 @@ fn install_native_bindings(
 
         let f_open = Function::new(ctx.clone(), move |raw_url: String| -> u32 {
             let ws_id = id_gen.fetch_add(1, Ordering::Relaxed);
-            let base_url = st_c
+            let (base_url, csp) = st_c
                 .lock()
                 .ok()
-                .map(|s| s.url.clone())
-                .unwrap_or_else(|| "http://localhost/".into());
+                .map(|s| (s.url.clone(), s.csp.clone()))
+                .unwrap_or_else(|| {
+                    (
+                        "http://localhost/".into(),
+                        papz_wire::security_headers::CspPolicySet::default(),
+                    )
+                });
             let resolved = if raw_url.starts_with("ws://") || raw_url.starts_with("wss://") {
                 raw_url
             } else {
@@ -1224,6 +1398,16 @@ fn install_native_bindings(
                     http_resolved
                 }
             };
+            // Block insecure `ws://` from `https://` pages (non-loopback) and enforce CSP `connect-src`.
+            let blocked_ws_mixed = base_url.starts_with("https://")
+                && resolved.starts_with("ws://")
+                && ParsedUrl::parse_http(&resolved.replacen("ws://", "http://", 1))
+                    .is_ok_and(|u| !is_loopback_host(&u.host));
+            if blocked_ws_mixed || !csp.allows_url("connect-src", &base_url, &resolved, None) {
+                push_ws_event(&events_c, ws_id, "error", "WebSocket blocked by security policy".into());
+                push_ws_event(&events_c, ws_id, "close", String::new());
+                return ws_id;
+            }
 
             let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<WsMessage>();
             if let Ok(mut g) = senders_c.lock() {
@@ -1328,7 +1512,7 @@ fn install_native_bindings(
             .map_err(|e| e.to_string())?;
     }
 
-    Ok(())
+    Ok(globals)
 }
 
 fn push_ws_event(
@@ -1365,14 +1549,35 @@ fn extract_origin(url: &str) -> String {
 }
 
 const DOM_BRIDGE_JS: &str = r#"
-(() => {
-  const wrappers = new Map();
-  const observers = new Set();
-  const wsInstances = new Map();
-  let meta = JSON.parse(__papz_doc_meta());
+(native) => {
+  const {
+    __papz_log, __papz_doc_meta, __papz_meta_changed, __papz_scroll_dims,
+    __papz_node_info, __papz_node_parent, __papz_node_children,
+    __papz_get_attr, __papz_set_attr, __papz_rem_attr,
+    __papz_get_text, __papz_set_text, __papz_get_box, __papz_get_style,
+    __papz_query, __papz_create_el, __papz_create_text,
+    __papz_append_child, __papz_insert_before, __papz_detach, __papz_dom_mut,
+    __papz_storage_snapshot, __papz_storage_op, __papz_history_op,
+    __papz_resolve_url, __papz_form_entries, __papz_queue_form_submit,
+    __papz_match_media, __papz_btoa, __papz_atob, __papz_fetch_sync,
+    __papz_ws_open, __papz_ws_send, __papz_ws_close,
+  } = native;
+
+  // Snapshot core JS intrinsics before any untrusted page script runs (prototype-pollution defense).
+  const _jsonParse = JSON.parse;
+  const _jsonStringify = JSON.stringify;
+  const _objectEntries = Object.entries;
+  const _Map = Map;
+  const _Set = Set;
+  const _Promise = Promise;
+
+  const wrappers = new _Map();
+  const observers = new _Set();
+  const wsInstances = new _Map();
+  let meta = _jsonParse(__papz_doc_meta());
   let storageOrigin = null;
-  const localMap = new Map();
-  const sessionMap = new Map();
+  const localMap = new _Map();
+  const sessionMap = new _Map();
 
   const syncStorageMaps = (nextOrigin) => {
     if (storageOrigin === nextOrigin) return;
@@ -2021,17 +2226,20 @@ const DOM_BRIDGE_JS: &str = r#"
         body = String(init.body);
       }
     }
-    const raw = JSON.parse(__papz_fetch_sync(method, url, JSON.stringify(hdrs.toJSON()), body));
-    if (raw.error) throw new Error(raw.error);
+    const mode = String(init.mode || 'cors').toLowerCase();
+    const credentials = String(init.credentials || 'same-origin').toLowerCase();
+    const raw = _jsonParse(__papz_fetch_sync(method, url, _jsonStringify(hdrs.toJSON()), body, mode, credentials));
+    if (raw.error) throw new TypeError(raw.error);
     const respHeaders = new globalThis.Headers(raw.headers || {});
     return {
+      type: raw.type || 'basic',
       ok: Boolean(raw.ok),
       status: raw.status,
       statusText: raw.statusText || '',
       url: raw.url || url,
       headers: respHeaders,
       text: async () => raw.body ?? '',
-      json: async () => JSON.parse(raw.body || 'null'),
+      json: async () => _jsonParse(raw.body || 'null'),
     };
   };
 
@@ -2055,7 +2263,7 @@ const DOM_BRIDGE_JS: &str = r#"
     }
   };
 
-  globalThis.__papz_on_ws_event = (id, kind, data) => {
+  const onWsEvent = (id, kind, data) => {
     const ws = wsInstances.get(id);
     if (!ws) return;
     if (kind === 'open') {
@@ -2107,23 +2315,23 @@ const DOM_BRIDGE_JS: &str = r#"
     get length() { return meta.historyLen || 1; },
     get state() { return meta.historyState ?? null; },
     pushState(state, _unused = '', url) {
-      const sJson = state === undefined ? 'null' : JSON.stringify(state);
+      const sJson = state === undefined ? 'null' : _jsonStringify(state);
       const uStr = (url === undefined || url === null) ? '' : String(url);
       const res = __papz_history_op('push', sJson, uStr);
       if (res && res.startsWith('ERR:')) throw new Error(res.slice(4));
-      globalThis.__papz_refresh_meta(true);
+      refreshMeta(true);
     },
     replaceState(state, _unused = '', url) {
-      const sJson = state === undefined ? 'null' : JSON.stringify(state);
+      const sJson = state === undefined ? 'null' : _jsonStringify(state);
       const uStr = (url === undefined || url === null) ? '' : String(url);
       const res = __papz_history_op('replace', sJson, uStr);
       if (res && res.startsWith('ERR:')) throw new Error(res.slice(4));
-      globalThis.__papz_refresh_meta(true);
+      refreshMeta(true);
     },
     go(delta = 0) {
-      const res = JSON.parse(__papz_history_op('go', String(Number(delta) || 0), '') || '{}');
+      const res = _jsonParse(__papz_history_op('go', String(Number(delta) || 0), '') || '{}');
       if (res.moved && res.sameDoc) {
-        globalThis.__papz_refresh_meta(true);
+        refreshMeta(true);
         globalThis.dispatchEvent(new globalThis.PopStateEvent('popstate', { state: res.state ?? null }));
       }
     },
@@ -2201,9 +2409,9 @@ const DOM_BRIDGE_JS: &str = r#"
   };
 
   let scrollPropsBound = false;
-  globalThis.__papz_refresh_meta = (force = false) => {
+  const refreshMeta = (force = false) => {
     if (!force && !__papz_meta_changed()) return;
-    meta = JSON.parse(__papz_doc_meta());
+    meta = _jsonParse(__papz_doc_meta());
     syncStorageMaps(meta.origin || 'null');
     const locParts = parseUrlComponents(meta.url);
     globalThis.location = {
@@ -2233,32 +2441,33 @@ const DOM_BRIDGE_JS: &str = r#"
       }
     }
     if (meta.focusedId) doc.activeElement = wrapNode(meta.focusedId);
-    const refMap = new Map();
-    for (const [r, nid] of Object.entries(meta.refs || {})) {
+    const refMap = new _Map();
+    for (const [r, nid] of _objectEntries(meta.refs || {})) {
       const w = wrapNode(Number(nid));
       if (w) refMap.set(r, w);
     }
     globalThis.__cdpMcpRefs = refMap;
   };
 
-  globalThis.__papz_dispatch_native = (nid, type, detail) => {
+  const dispatchNative = (nid, type, detailJson) => {
+    const detail = _jsonParse(detailJson || '{}');
     if (type === 'popstate') {
       const ev = new globalThis.PopStateEvent('popstate', { state: detail.state ?? null });
       globalThis.dispatchEvent(ev);
-      return { dispatched: true, defaultPrevented: ev.defaultPrevented };
+      return _jsonStringify({ dispatched: true, defaultPrevented: ev.defaultPrevented });
     }
     if (nid === 0 && type === 'load') {
       const ev = new globalThis.Event('load', { bubbles: false });
       globalThis.dispatchEvent(ev);
-      return { dispatched: true, defaultPrevented: ev.defaultPrevented };
+      return _jsonStringify({ dispatched: true, defaultPrevented: ev.defaultPrevented });
     }
     if (nid === 0 && type === 'DOMContentLoaded') {
       const ev = new globalThis.Event('DOMContentLoaded', { bubbles: true });
       globalThis.document.dispatchEvent(ev);
-      return { dispatched: true, defaultPrevented: ev.defaultPrevented };
+      return _jsonStringify({ dispatched: true, defaultPrevented: ev.defaultPrevented });
     }
     const el = wrapNode(nid);
-    if (!el) return { dispatched: false, defaultPrevented: false };
+    if (!el) return _jsonStringify({ dispatched: false, defaultPrevented: false });
     let ev;
     if (type === 'click' || type === 'mousedown' || type === 'mouseup' || type === 'mousemove') {
       ev = new globalThis.MouseEvent(type, { bubbles: true, clientX: detail.x || 0, clientY: detail.y || 0 });
@@ -2271,9 +2480,10 @@ const DOM_BRIDGE_JS: &str = r#"
       ev = new globalThis.Event(type, { bubbles: true });
     }
     el.dispatchEvent(ev);
-    return { dispatched: true, defaultPrevented: ev.defaultPrevented };
+    return _jsonStringify({ dispatched: true, defaultPrevented: ev.defaultPrevented });
   };
 
-  globalThis.__papz_refresh_meta(true);
-})();
+  refreshMeta(true);
+  return { refreshMeta, dispatchNative, onWsEvent };
+}
 "#;

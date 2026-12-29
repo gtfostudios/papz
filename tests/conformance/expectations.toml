@@ -1,0 +1,26 @@
+# Desktop Standards Conformance Expectation Thresholds for `papz --browser builtin`
+# Patterned after Ladybird's expectation baselines and Servo's WPT scorecards:
+# CI fails immediately on ANY regression below these verified floor thresholds.
+# When compliance improves, ratchet these baselines upward.
+
+[html5lib_tokenizer_and_encoding]
+# All upstream html5lib tokenizer `.test` JSON cases and encoding `.dat` cases must parse with 0 panics.
+require_zero_panics = true
+min_tokenizer_cases = 5000
+min_encoding_cases = 50
+
+[hpack_rfc7541]
+# Every upstream `http2jp/hpack-test-case` story (nghttp2, go, python, haskell, node) must pass 100%.
+min_pass_pct = 100.0
+
+[public_suffix_list]
+# Official Mozilla `publicsuffix/list` `tests/test_psl.txt` against full `public_suffix_list.dat`.
+min_pass_pct = 100.0
+
+[wpt_url]
+# WPT `url/resources/urltestdata.json` HTTP/HTTPS host match baseline (ratchet upward as URL quirks close).
+min_http_pass_pct = 70.0
+
+[wpt_mimesniff]
+# WPT `mimesniff/mime-types/resources/mime-types.json` zero-panic & core format baseline.
+require_zero_panics = true

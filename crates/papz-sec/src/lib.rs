@@ -100,13 +100,15 @@ pub fn atomic_write_file(target: &Path, bytes: &[u8], private_mode: bool) -> io:
     Ok(())
 }
 
-/// Strips ASCII control characters (except `\n` and `\t`) and Unicode bidi override codepoints
-/// (Trojan-Source / prompt-injection defense), truncating cleanly on a UTF-8 char boundary.
+/// Strips ASCII control characters (except `\n` and `\t`), Unicode bidi override codepoints,
+/// Unicode Tag block ASCII-smuggling codepoints (`U+E0000..=U+E007F`), and zero-width invisible
+/// formatters (Trojan-Source / OWASP LLM01 prompt-injection defense), truncating cleanly on a
+/// UTF-8 char boundary.
 #[must_use]
 pub fn scrub_untrusted_text(input: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(input.len().min(max_bytes));
     for ch in input.chars() {
-        if is_bidi_override(ch) || (ch.is_control() && ch != '\n' && ch != '\t') {
+        if is_invisible_injection_char(ch) || (ch.is_control() && ch != '\n' && ch != '\t') {
             continue;
         }
         if out.len() + ch.len_utf8() > max_bytes {
@@ -117,10 +119,22 @@ pub fn scrub_untrusted_text(input: &str, max_bytes: usize) -> String {
     out
 }
 
-const fn is_bidi_override(ch: char) -> bool {
+const fn is_invisible_injection_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        // BiDi overrides & isolates (Trojan Source)
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+            // Unicode Tag block (U+E0000..=U+E007F — invisible LLM ASCII smuggling)
+            | '\u{E0000}'..='\u{E007F}'
+            // Zero-width formatters, BOM, soft hyphen, invisible math operators
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FEFF}'
+            | '\u{00AD}'
     )
 }
 

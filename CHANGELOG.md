@@ -4,6 +4,24 @@ All notable changes to `papz` are documented here.
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Web Platform Security Model for `--browser builtin` (`papz-wire`, `papz-builtin`, `config.rs`):** Added zero-dep `#![forbid(unsafe_code)]` Public Suffix List eTLD+1 and schemeful same-site matching (`psl.rs`), WHATWG Fetch SOP/CORS enforcement (preflight `OPTIONS`, `Origin`, `Sec-Fetch-*`, opaque `no-cors` responses; opt-out via `--disable-web-security` / `[security] enforce_cors = false`), W3C CSP Level 3 (`default-src`, `script-src`, `style-src`, `connect-src`, `img-src`, nonces, SHA-256/384/512 hashes), Subresource Integrity (pure-Rust FIPS 180-4 SHA-256/384/512), Referrer-Policy (`strict-origin-when-cross-origin` default), Mixed Content blocking, and opt-in per-tab origin state isolation (`--isolate-origins` / `[security] isolate_origins`).
+- **Full WHATWG Legacy Encodings (`papz-dom`):** Enabled `encoding_rs` behind default-on Cargo feature `full-encodings`, covering Shift_JIS, GBK, Big5, EUC-KR, ISO-8859-*, and KOI8-R alongside the zero-copy UTF-8 fast path.
+- **Maximum-Effort Conformance, Security, Property & Fuzz Test Suite (`crates/papz/tests/`, `fuzz/`, `scripts/`):** Added unconditional built-in security tests (`security_builtin.rs`), OWASP LLM01 / `ASI01` indirect prompt-injection tests (`ai_prompt_injection.rs`), strict `png` crate + `/usr/bin/qpdf --check` media/PDF validation (`conformance_media_pdf.rs`), `proptest` parser & R2Z2 incremental-relayout bit-exactness tests (`proptest_parsers.rs`), upstream SHA-pinned conformance corpora runner (`conformance_corpora.rs`, `tests/conformance/expectations.toml`, `scripts/fetch-test-corpora.sh`, `scripts/desktop-test-all.sh`) covering `27,255` vectors (`http2jp/hpack-test-case` `20,187/20,187`, Mozilla PSL `77/77`, `html5lib-tests` `6,820` tokenizer + `82` encoding, WPT URL & MIME), and 6 `libFuzzer` targets under `fuzz/`.
+
+### Changed
+- **HTTP/1.1, HTTP/2, Caching, HTML5, CSS, Fonts & PDF Compliance (`papz-wire`, `papz-dom`, `papz-style`, `papz-paint`):** Added HTTP/1.1 `1xx` loops, `204`/`304` bodyless short-circuiting, `CL+TE`/duplicate-`CL`/`obs-fold`/256-header/chunk-CRLF smuggling rejection, cross-origin and `https` to `http` redirect credential stripping, RFC 9111 `Vary` and `ETag`/`304` revalidation, RFC 9842 same-origin/secure-context shared-dictionary guard, HTTP/2 flood caps (`CONTINUATION <= 8`, control `<= 128`, total `<= 4096`) and strict `WINDOW_UPDATE` overflow `FLOW_CONTROL_ERROR`, `<svg>`/`<math>` foreign-content parsing and `<noscript>`/`<xmp>`/`<noembed>`/`<noframes>`/`<iframe>` rawtext mXSS guards, expanded HTML entities + WHATWG C1 map, `:is()`/`:where()` selectors, `calc()` `*`/`/` precedence with 16-level recursion cap, TrueType composite component (`64`) and edge (`8192`) ceilings, and PDF 1.7 `/Encoding /WinAnsiEncoding` with octal escaping.
+
+### Security
+- **Sealed QuickJS-ng Host Bridge (`papz-builtin`):** Moved all native `__papz_*` callbacks inside a private bootstrap IIFE closure with snapshotted JS intrinsics so zero `__papz_*` globals are exposed on `globalThis`.
+- **RFC 6265bis Cookie Jar & IPv6 SSRF Hardening (`papz-wire`, `papz-net`):** Enforced cookie `Domain=` ownership, PSL boundaries, `__Host-`/`__Secure-` prefixes, `SameSite` context rules, segment-aware `Path` matching, `Secure` overwrite protection, and `Expires` parsing; blocked IPv4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), Teredo (`2001::/32`), and discard (`100::/64`) IPv6 SSRF bypasses.
+- **Linux `Landlock` ABI v6 & Expanded `seccomp-bpf` (`sandbox.rs`):** Upgraded Landlock rulesets to ABI v6 (`LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL`) and expanded `seccomp-bpf` to deny `io_uring_setup/enter/register`, `process_vm_readv/writev`, `memfd_create`, and `TIOCSTI`.
+- **Upgraded OWASP LLM01 / Agentic `ASI01` Shield (`papz-sec`, `papz-dom`, `papz-style`):** Tightened hidden-node detection (`opacity <= 0.05`, `font-size <= 1px`, alpha-composited `< 1.25:1` contrast closing `color: transparent` and low-alpha `rgba`, `transform`, negative `z-index`, `<=2x2` overflow clip, hidden `<input>`, excessive off-visual `aria-label`, WAI-ARIA 1.3 root `aria-hidden` guard) and stripped Unicode Tag block (`U+E0000..U+E007F`), zero-width characters, and soft hyphens from snapshots.
+
+---
+
 ## [0.2.2] (2026-12-29)
 
 ### Added

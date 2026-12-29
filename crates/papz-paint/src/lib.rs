@@ -1368,8 +1368,7 @@ pub fn render_selectable_pdf(
         "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.0} {h:.0}] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
     )
     .into_bytes();
-    let obj4 =
-        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_vec();
+    let obj4 = b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n".to_vec();
     let obj5 = format!(
         "5 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj\n",
         stream.len()
@@ -1379,7 +1378,7 @@ pub fn render_selectable_pdf(
         .into_bytes();
 
     let mut pdf = Vec::with_capacity(512 + stream.len());
-    pdf.extend_from_slice(b"%PDF-1.7\n");
+    pdf.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
     let mut offsets = Vec::with_capacity(6);
     for obj in [&obj1, &obj2, &obj3, &obj4, &obj5, &obj6] {
         offsets.push(pdf.len());
@@ -1407,10 +1406,54 @@ fn escape_pdf_literal(s: &str) -> String {
             ')' => out.push_str("\\)"),
             '\\' => out.push_str("\\\\"),
             c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
-            _ => out.push('?'),
+            // Encode WinAnsiEncoding (Windows-1252) codepoints as standard PDF octal escapes.
+            c => {
+                if let Some(b) = unicode_to_winansi(c) {
+                    out.push_str(&format!("\\{b:03o}"));
+                } else {
+                    out.push('?');
+                }
+            }
         }
     }
     out
+}
+
+const fn unicode_to_winansi(ch: char) -> Option<u8> {
+    let cp = ch as u32;
+    if cp >= 0xA0 && cp <= 0xFF {
+        return Some(cp as u8);
+    }
+    match ch {
+        '\u{20AC}' => Some(0x80), // €
+        '\u{201A}' => Some(0x82),
+        '\u{0192}' => Some(0x83),
+        '\u{201E}' => Some(0x84),
+        '\u{2026}' => Some(0x85), // …
+        '\u{2020}' => Some(0x86),
+        '\u{2021}' => Some(0x87),
+        '\u{02C6}' => Some(0x88),
+        '\u{2030}' => Some(0x89),
+        '\u{0160}' => Some(0x8A),
+        '\u{2039}' => Some(0x8B),
+        '\u{0152}' => Some(0x8C),
+        '\u{017D}' => Some(0x8E),
+        '\u{2018}' => Some(0x91), // ‘
+        '\u{2019}' => Some(0x92), // ’
+        '\u{201C}' => Some(0x93), // “
+        '\u{201D}' => Some(0x94), // ”
+        '\u{2022}' => Some(0x95), // •
+        '\u{2013}' => Some(0x96), // –
+        '\u{2014}' => Some(0x97), // —
+        '\u{02DC}' => Some(0x98),
+        '\u{2122}' => Some(0x99), // ™
+        '\u{0161}' => Some(0x9A),
+        '\u{203A}' => Some(0x9B),
+        '\u{0153}' => Some(0x9C),
+        '\u{017E}' => Some(0x9E),
+        '\u{0178}' => Some(0x9F),
+        _ => None,
+    }
 }
 
 const fn glyph_5x7(ch: char) -> [u8; 7] {

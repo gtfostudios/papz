@@ -42,3 +42,5 @@ toml = "1"
 papz-dom = { path = "../papz-dom" }
 papz-layout = { path = "../papz-layout" }
 papz-style = { path = "../papz-style" }
+png = "0.17"
+proptest = "1"

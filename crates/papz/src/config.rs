@@ -102,6 +102,14 @@ pub struct CliArgs {
     #[arg(long)]
     pub include_hidden: bool,
 
+    /// Disable Same-Origin Policy / CORS checks in `--browser builtin` (equivalent to `[security] enforce_cors = false`).
+    #[arg(long)]
+    pub disable_web_security: bool,
+
+    /// Isolate tabs by origin in `--browser builtin` (per-origin cookie jars, HTTP caches, and strict worker isolation).
+    #[arg(long)]
+    pub isolate_origins: bool,
+
     /// Optional CLI QA subcommand (omit to run the MCP stdio server).
     #[command(subcommand)]
     pub command: Option<crate::qa::QaCommand>,
@@ -221,6 +229,9 @@ pub struct TomlSecuritySection {
     pub allow_tcp_ports: Vec<u16>,
     #[serde(default = "default_true")]
     pub filter_hidden_prompt_injection: bool,
+    #[serde(default = "default_true")]
+    pub enforce_cors: bool,
+    pub isolate_origins: bool,
     pub code_mode_max_output_bytes: Option<usize>,
 }
 
@@ -236,6 +247,8 @@ impl Default for TomlSecuritySection {
             sandbox: default_sandbox_str(),
             allow_tcp_ports: Vec::new(),
             filter_hidden_prompt_injection: true,
+            enforce_cors: true,
+            isolate_origins: false,
             code_mode_max_output_bytes: None,
         }
     }
@@ -298,6 +311,8 @@ pub struct ResolvedConfig {
     pub sandbox: SandboxMode,
     pub allow_tcp_ports: Vec<u16>,
     pub filter_hidden_prompt_injection: bool,
+    pub enforce_cors: bool,
+    pub isolate_origins: bool,
     pub builtin: BuiltinSettings,
 }
 
@@ -345,6 +360,8 @@ impl Default for ResolvedConfig {
             sandbox: SandboxMode::Auto,
             allow_tcp_ports: Vec::new(),
             filter_hidden_prompt_injection: true,
+            enforce_cors: true,
+            isolate_origins: false,
             builtin: BuiltinSettings::default(),
         }
     }
@@ -460,6 +477,8 @@ impl ResolvedConfig {
             allow_tcp_ports: raw.security.allow_tcp_ports.clone(),
             filter_hidden_prompt_injection: !args.include_hidden
                 && raw.security.filter_hidden_prompt_injection,
+            enforce_cors: !args.disable_web_security && raw.security.enforce_cors,
+            isolate_origins: args.isolate_origins || raw.security.isolate_origins,
             ..base_defaults
         };
         if !raw.browser.args.is_empty() {
@@ -1268,6 +1287,8 @@ block_private_networks = true
             storage_state: None,
             no_sandbox: false,
             include_hidden: false,
+            disable_web_security: false,
+            isolate_origins: false,
             command: None,
         };
         let cfg = ResolvedConfig::from_cli(&cli).expect("parse toml config");

@@ -113,10 +113,16 @@ mod linux_impl {
     const NET_BIND_TCP: u64 = 1 << 0;
     const NET_CONNECT_TCP: u64 = 1 << 1;
 
+    // Landlock ABI v6 (Linux 6.12+): IPC scoping blocks connecting to abstract Unix domain sockets
+    // and signaling processes outside the sandboxed Landlock domain.
+    const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+    const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
+
     #[repr(C)]
     struct LandlockRulesetAttr {
         handled_access_fs: u64,
         handled_access_net: u64,
+        scoped: u64,
     }
 
     #[repr(C, packed)]
@@ -216,17 +222,26 @@ mod linux_impl {
             0
         };
 
+        let scoped = if abi >= 6 {
+            LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL
+        } else {
+            0
+        };
+
         let attr = LandlockRulesetAttr {
             handled_access_fs: handled_fs,
             handled_access_net: handled_net,
+            scoped,
         };
-        let attr_size = if abi >= 4 {
+        let attr_size = if abi >= 6 {
             std::mem::size_of::<LandlockRulesetAttr>()
+        } else if abi >= 4 {
+            16
         } else {
-            std::mem::size_of::<u64>()
+            8
         };
 
-        // SAFETY: `attr` is valid stack memory of `attr_size` bytes (`8` or `16`).
+        // SAFETY: `attr` is valid stack memory of `attr_size` bytes (`8`, `16`, or `24`).
         let ruleset_fd = unsafe {
             libc::syscall(
                 SYS_LANDLOCK_CREATE_RULESET,
@@ -384,20 +399,36 @@ mod linux_impl {
         #[cfg(target_arch = "x86_64")]
         const NR_MPROTECT: u32 = 10;
         #[cfg(target_arch = "x86_64")]
+        const NR_IOCTL: u32 = 16;
+        #[cfg(target_arch = "x86_64")]
         const NR_EXECVE: u32 = 59;
         #[cfg(target_arch = "x86_64")]
         const NR_PTRACE: u32 = 101;
+        #[cfg(target_arch = "x86_64")]
+        const NR_PROCESS_VM_READV: u32 = 310;
+        #[cfg(target_arch = "x86_64")]
+        const NR_PROCESS_VM_WRITEV: u32 = 311;
+        #[cfg(target_arch = "x86_64")]
+        const NR_MEMFD_CREATE: u32 = 319;
         #[cfg(target_arch = "x86_64")]
         const NR_BPF: u32 = 321;
         #[cfg(target_arch = "x86_64")]
         const NR_EXECVEAT: u32 = 322;
         #[cfg(target_arch = "x86_64")]
         const NR_USERFAULTFD: u32 = 323;
+        #[cfg(target_arch = "x86_64")]
+        const NR_IO_URING_SETUP: u32 = 425;
+        #[cfg(target_arch = "x86_64")]
+        const NR_IO_URING_ENTER: u32 = 426;
+        #[cfg(target_arch = "x86_64")]
+        const NR_IO_URING_REGISTER: u32 = 427;
 
         #[cfg(target_arch = "aarch64")]
         const EXPECTED_ARCH: u32 = 0xC000_00B7; // AUDIT_ARCH_AARCH64
         #[cfg(target_arch = "aarch64")]
         const SYS_SECCOMP_NR: libc::c_long = 277;
+        #[cfg(target_arch = "aarch64")]
+        const NR_IOCTL: u32 = 29;
         #[cfg(target_arch = "aarch64")]
         const NR_PTRACE: u32 = 117;
         #[cfg(target_arch = "aarch64")]
@@ -407,11 +438,23 @@ mod linux_impl {
         #[cfg(target_arch = "aarch64")]
         const NR_MPROTECT: u32 = 226;
         #[cfg(target_arch = "aarch64")]
+        const NR_PROCESS_VM_READV: u32 = 270;
+        #[cfg(target_arch = "aarch64")]
+        const NR_PROCESS_VM_WRITEV: u32 = 271;
+        #[cfg(target_arch = "aarch64")]
+        const NR_MEMFD_CREATE: u32 = 279;
+        #[cfg(target_arch = "aarch64")]
         const NR_BPF: u32 = 280;
         #[cfg(target_arch = "aarch64")]
         const NR_EXECVEAT: u32 = 281;
         #[cfg(target_arch = "aarch64")]
         const NR_USERFAULTFD: u32 = 282;
+        #[cfg(target_arch = "aarch64")]
+        const NR_IO_URING_SETUP: u32 = 425;
+        #[cfg(target_arch = "aarch64")]
+        const NR_IO_URING_ENTER: u32 = 426;
+        #[cfg(target_arch = "aarch64")]
+        const NR_IO_URING_REGISTER: u32 = 427;
 
         const LD_ABS_W: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
         const JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
@@ -423,8 +466,17 @@ mod linux_impl {
         const PROT_WRITE_U32: u32 = libc::PROT_WRITE as u32;
         const PROT_EXEC_U32: u32 = libc::PROT_EXEC as u32;
         const MAP_ANON_U32: u32 = libc::MAP_ANONYMOUS as u32;
+        const TIOCSTI_CMD: u32 = 0x5412;
 
-        let filter: [SockFilter; 21] = [
+        // Build classic BPF filter with exact jump offsets to `idx_allow` (28) and `idx_deny` (29):
+        //   0..2:   verify native AUDIT_ARCH
+        //   3..17:  inspect syscall nr (11 unconditional denies, mprotect, mmap, ioctl, default allow)
+        //   18..19: mprotect -> deny PROT_EXEC
+        //   20..24: mmap -> deny RWX or anonymous PROT_EXEC
+        //   25..27: ioctl -> deny TIOCSTI terminal keystroke injection
+        //   28:     RET ALLOW
+        //   29:     RET EPERM
+        let filter: [SockFilter; 30] = [
             // 0..2: Reject non-native syscall ABI (blocks 32-bit `int 0x80` compat bypass).
             SockFilter {
                 code: LD_ABS_W,
@@ -444,7 +496,7 @@ mod linux_impl {
                 jf: 0,
                 k: SECCOMP_RET_ERRNO_EPERM,
             },
-            // 3..11: Inspect syscall number (`seccomp_data.nr` at offset 0).
+            // 3..17: Inspect syscall number (`seccomp_data.nr` at offset 0).
             SockFilter {
                 code: LD_ABS_W,
                 jt: 0,
@@ -453,109 +505,164 @@ mod linux_impl {
             },
             SockFilter {
                 code: JEQ_K,
-                jt: 15,
+                jt: 24,
                 jf: 0,
                 k: NR_EXECVE,
-            },
+            }, // 4 -> 29
+            SockFilter {
+                code: JEQ_K,
+                jt: 23,
+                jf: 0,
+                k: NR_EXECVEAT,
+            }, // 5 -> 29
+            SockFilter {
+                code: JEQ_K,
+                jt: 22,
+                jf: 0,
+                k: NR_PTRACE,
+            }, // 6 -> 29
+            SockFilter {
+                code: JEQ_K,
+                jt: 21,
+                jf: 0,
+                k: NR_BPF,
+            }, // 7 -> 29
+            SockFilter {
+                code: JEQ_K,
+                jt: 20,
+                jf: 0,
+                k: NR_USERFAULTFD,
+            }, // 8 -> 29
+            SockFilter {
+                code: JEQ_K,
+                jt: 19,
+                jf: 0,
+                k: NR_IO_URING_SETUP,
+            }, // 9 -> 29
+            SockFilter {
+                code: JEQ_K,
+                jt: 18,
+                jf: 0,
+                k: NR_IO_URING_ENTER,
+            }, // 10 -> 29
+            SockFilter {
+                code: JEQ_K,
+                jt: 17,
+                jf: 0,
+                k: NR_IO_URING_REGISTER,
+            }, // 11 -> 29
+            SockFilter {
+                code: JEQ_K,
+                jt: 16,
+                jf: 0,
+                k: NR_PROCESS_VM_READV,
+            }, // 12 -> 29
+            SockFilter {
+                code: JEQ_K,
+                jt: 15,
+                jf: 0,
+                k: NR_PROCESS_VM_WRITEV,
+            }, // 13 -> 29
             SockFilter {
                 code: JEQ_K,
                 jt: 14,
                 jf: 0,
-                k: NR_EXECVEAT,
-            },
-            SockFilter {
-                code: JEQ_K,
-                jt: 13,
-                jf: 0,
-                k: NR_PTRACE,
-            },
-            SockFilter {
-                code: JEQ_K,
-                jt: 12,
-                jf: 0,
-                k: NR_BPF,
-            },
-            SockFilter {
-                code: JEQ_K,
-                jt: 11,
-                jf: 0,
-                k: NR_USERFAULTFD,
-            },
+                k: NR_MEMFD_CREATE,
+            }, // 14 -> 29
             SockFilter {
                 code: JEQ_K,
                 jt: 2,
                 jf: 0,
                 k: NR_MPROTECT,
-            },
+            }, // 15 -> 18
             SockFilter {
                 code: JEQ_K,
                 jt: 3,
                 jf: 0,
                 k: NR_MMAP,
-            },
+            }, // 16 -> 20
             SockFilter {
-                code: RET_K,
-                jt: 0,
-                jf: 0,
-                k: SECCOMP_RET_ALLOW,
-            },
-            // 12..13 (`mprotect`): Deny any `PROT_EXEC` transition (`W -> X` shellcode/JIT block).
+                code: JEQ_K,
+                jt: 7,
+                jf: 10,
+                k: NR_IOCTL,
+            }, // 17 -> 25 (t) / 28 (f)
+            // 18..19 (`mprotect`): Deny any `PROT_EXEC` transition (`W -> X` shellcode/JIT block).
             SockFilter {
                 code: LD_ABS_W,
                 jt: 0,
                 jf: 0,
                 k: 32,
-            },
+            }, // 18: arg2 (prot)
+            SockFilter {
+                code: JSET_K,
+                jt: 9,
+                jf: 8,
+                k: PROT_EXEC_U32,
+            }, // 19 -> 29 (t) / 28 (f)
+            // 20..24 (`mmap`): Deny `PROT_WRITE | PROT_EXEC` (`RWX`) or anonymous `PROT_EXEC`.
+            SockFilter {
+                code: LD_ABS_W,
+                jt: 0,
+                jf: 0,
+                k: 32,
+            }, // 20: arg2 (prot)
+            SockFilter {
+                code: JSET_K,
+                jt: 0,
+                jf: 6,
+                k: PROT_EXEC_U32,
+            }, // 21 -> 22 (t) / 28 (f)
             SockFilter {
                 code: JSET_K,
                 jt: 6,
-                jf: 5,
-                k: PROT_EXEC_U32,
-            },
-            // 14..18 (`mmap`): Deny `PROT_WRITE | PROT_EXEC` (`RWX`) or anonymous `PROT_EXEC`.
-            SockFilter {
-                code: LD_ABS_W,
-                jt: 0,
-                jf: 0,
-                k: 32,
-            },
-            SockFilter {
-                code: JSET_K,
-                jt: 0,
-                jf: 3,
-                k: PROT_EXEC_U32,
-            },
-            SockFilter {
-                code: JSET_K,
-                jt: 3,
                 jf: 0,
                 k: PROT_WRITE_U32,
-            },
+            }, // 22 -> 29 (t) / 23 (f)
             SockFilter {
                 code: LD_ABS_W,
                 jt: 0,
                 jf: 0,
                 k: 40,
-            },
+            }, // 23: arg3 (flags)
             SockFilter {
                 code: JSET_K,
-                jt: 1,
-                jf: 0,
+                jt: 4,
+                jf: 3,
                 k: MAP_ANON_U32,
-            },
-            // 19..20: Allow / Deny terminals.
+            }, // 24 -> 29 (t) / 28 (f)
+            // 25..27 (`ioctl`): Deny `TIOCSTI` terminal keystroke injection (`arg1` at offset 24).
+            SockFilter {
+                code: LD_ABS_W,
+                jt: 0,
+                jf: 0,
+                k: 24,
+            }, // 25: arg1 (request)
+            SockFilter {
+                code: JEQ_K,
+                jt: 2,
+                jf: 1,
+                k: TIOCSTI_CMD,
+            }, // 26 -> 29 (t) / 28 (f)
             SockFilter {
                 code: RET_K,
                 jt: 0,
                 jf: 0,
                 k: SECCOMP_RET_ALLOW,
-            },
+            }, // 27: fallback allow
+            // 28..29: Allow / Deny terminals.
+            SockFilter {
+                code: RET_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            }, // 28
             SockFilter {
                 code: RET_K,
                 jt: 0,
                 jf: 0,
                 k: SECCOMP_RET_ERRNO_EPERM,
-            },
+            }, // 29
         ];
 
         let prog = SockFprog {
@@ -564,7 +671,7 @@ mod linux_impl {
         };
 
         // Prefer `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog)` so all threads sync.
-        // SAFETY: `prog` points to a valid 21-instruction classic BPF filter on the stack.
+        // SAFETY: `prog` points to a valid 30-instruction classic BPF filter on the stack.
         let rc = unsafe { libc::syscall(SYS_SECCOMP_NR, 1usize, 1usize, std::ptr::addr_of!(prog)) };
         if rc == 0 {
             return true;
@@ -639,11 +746,30 @@ mod tests {
                 let _ = libc::munmap(rw, 4096);
             }
 
-            // 3. `execve` (`/bin/true`) MUST fail with `EPERM`!
+            // 3. `execve` (`/bin/true`), `io_uring_setup`, and `memfd_create` MUST fail with `EPERM`!
             let spawn_res = Command::new("/bin/true").status();
             assert!(
                 spawn_res.is_err(),
                 "execve must be blocked inside builtin sandbox"
+            );
+            // SAFETY: Probing `io_uring_setup` (nr 425) expecting seccomp `EPERM`.
+            let uring_rc =
+                unsafe { libc::syscall(425, 1u32, std::ptr::null_mut::<libc::c_void>()) };
+            assert_eq!(uring_rc, -1, "io_uring_setup must be blocked by seccomp");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM)
+            );
+            let memfd_name = std::ffi::CString::new("probe").expect("cstr");
+            // SAFETY: Probing `memfd_create` expecting seccomp `EPERM`.
+            #[cfg(target_arch = "x86_64")]
+            let memfd_rc = unsafe { libc::syscall(319, memfd_name.as_ptr(), 0u32) };
+            #[cfg(target_arch = "aarch64")]
+            let memfd_rc = unsafe { libc::syscall(279, memfd_name.as_ptr(), 0u32) };
+            assert_eq!(memfd_rc, -1, "memfd_create must be blocked by seccomp");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM)
             );
 
             // 4. If Landlock is enabled on this kernel and `~/.ssh` exists, reading `~/.ssh` MUST fail!

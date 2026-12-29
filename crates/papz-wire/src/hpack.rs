@@ -316,6 +316,12 @@ impl Decoder {
         self.evict();
     }
 
+    pub fn set_max_table_size(&mut self, max_size: usize) {
+        self.protocol_max_size = max_size;
+        self.max_size = self.max_size.min(max_size);
+        self.evict();
+    }
+
     fn evict(&mut self) {
         while self.dynamic_size > self.max_size {
             if let Some((n, v)) = self.dynamic.pop_back() {

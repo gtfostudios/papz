@@ -48,9 +48,11 @@ allow_domains = []            # e.g. ["example.com", "*.example.com", "localhost
 allow_file_urls = false
 allow_unrestricted_file_access = false
 block_private_networks = false # set true on public-facing fetch/scrape agents
-sandbox = "auto"               # "auto" (Linux Landlock + W^X seccomp-bpf), "strict", or "off" (--no-sandbox)
+sandbox = "auto"               # "auto" (Linux Landlock ABI v1-v6 + W^X seccomp-bpf), "strict", or "off" (--no-sandbox)
 allow_tcp_ports = []           # optional outbound TCP port allowlist when Landlock ABI v4+ is active (e.g. [80, 443])
-filter_hidden_prompt_injection = true # strip opacity:0, font-size:0, zero-area clips, offscreen & <1.15:1 contrast traps
+filter_hidden_prompt_injection = true # strip invisible, offscreen, occluded, Unicode-tag & low-contrast (<1.25:1) traps
+enforce_cors = true            # enforce WHATWG Fetch SOP/CORS & preflight on builtin fetch() (--disable-web-security disables)
+isolate_origins = false        # opt-in per-origin tab isolation in builtin (--isolate-origins)
 
 [qa]
 base_url = "http://localhost:3000"

@@ -29,6 +29,9 @@ const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 0x6;
 
 const DEFAULT_MAX_FRAME_SIZE: usize = 16_384;
 const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
+const MAX_CONTINUATION_FRAMES: usize = 8;
+const MAX_CONTROL_FRAMES_PER_REQ: usize = 128;
+const MAX_TOTAL_FRAMES_PER_REQ: usize = 4_096;
 const MAX_FLOW_WINDOW: i64 = 0x7fff_ffff;
 const DEFAULT_FLOW_WINDOW: i64 = 65_535;
 const WINDOW_UPDATE_THRESHOLD: u32 = 32_768;
@@ -255,6 +258,9 @@ where
         let mut payload_buf = Vec::with_capacity(DEFAULT_MAX_FRAME_SIZE);
         let mut header_block = Vec::new();
         let mut awaiting_continuation = false;
+        let mut continuation_frames = 0usize;
+        let mut control_frames = 0usize;
+        let mut total_frames = 0usize;
         let mut header_end_stream = false;
         let mut status_opt: Option<u16> = None;
         let mut resp_headers: Vec<(String, String)> = Vec::new();
@@ -262,6 +268,12 @@ where
         let mut unacked_stream_recv = 0u32;
 
         loop {
+            total_frames += 1;
+            if total_frames > MAX_TOTAL_FRAMES_PER_REQ {
+                return Err(WireError::Protocol(
+                    "HTTP/2 frame flood cap exceeded".into(),
+                ));
+            }
             let fh = read_frame_header(&mut self.stream).await?;
             if fh.length > DEFAULT_MAX_FRAME_SIZE {
                 return Err(WireError::Protocol(
@@ -363,6 +375,10 @@ where
                     }
                 }
                 FRAME_PING => {
+                    control_frames += 1;
+                    if control_frames > MAX_CONTROL_FRAMES_PER_REQ {
+                        return Err(WireError::Protocol("HTTP/2 control frame flood".into()));
+                    }
                     if fh.stream_id != 0 || fh.length != 8 {
                         return Err(WireError::Protocol("HTTP/2 invalid PING".into()));
                     }
@@ -373,6 +389,10 @@ where
                     }
                 }
                 FRAME_WINDOW_UPDATE => {
+                    control_frames += 1;
+                    if control_frames > MAX_CONTROL_FRAMES_PER_REQ {
+                        return Err(WireError::Protocol("HTTP/2 control frame flood".into()));
+                    }
                     if fh.length != 4 {
                         return Err(WireError::Protocol(
                             "HTTP/2 invalid WINDOW_UPDATE length".into(),
@@ -390,11 +410,21 @@ where
                         ));
                     }
                     if fh.stream_id == 0 {
-                        self.conn_send_window =
-                            (self.conn_send_window + i64::from(inc)).min(MAX_FLOW_WINDOW);
+                        let next = self.conn_send_window + i64::from(inc);
+                        if next > MAX_FLOW_WINDOW {
+                            return Err(WireError::Protocol(
+                                "HTTP/2 FLOW_CONTROL_ERROR: connection window overflow".into(),
+                            ));
+                        }
+                        self.conn_send_window = next;
                     } else if fh.stream_id == stream_id {
-                        stream_send_window =
-                            (stream_send_window + i64::from(inc)).min(MAX_FLOW_WINDOW);
+                        let next = stream_send_window + i64::from(inc);
+                        if next > MAX_FLOW_WINDOW {
+                            return Err(WireError::Protocol(
+                                "HTTP/2 FLOW_CONTROL_ERROR: stream window overflow".into(),
+                            ));
+                        }
+                        stream_send_window = next;
                     }
                     if has_body && body_offset < body_slice.len() {
                         let mut more = Vec::new();
@@ -440,6 +470,10 @@ where
                     }
                 }
                 FRAME_RST_STREAM => {
+                    control_frames += 1;
+                    if control_frames > MAX_CONTROL_FRAMES_PER_REQ {
+                        return Err(WireError::Protocol("HTTP/2 RST_STREAM flood".into()));
+                    }
                     if fh.stream_id == 0 || fh.length != 4 {
                         return Err(WireError::Protocol("HTTP/2 invalid RST_STREAM".into()));
                     }
@@ -480,6 +514,7 @@ where
                             }
                         } else {
                             awaiting_continuation = true;
+                            continuation_frames = 0;
                         }
                     }
                 }
@@ -488,6 +523,12 @@ where
                         return Err(WireError::Protocol("HTTP/2 unexpected CONTINUATION".into()));
                     }
                     if fh.stream_id == stream_id {
+                        continuation_frames += 1;
+                        if continuation_frames > MAX_CONTINUATION_FRAMES {
+                            return Err(WireError::Protocol(
+                                "HTTP/2 CONTINUATION frame flood cap exceeded".into(),
+                            ));
+                        }
                         if header_block.len().saturating_add(payload_buf.len())
                             > MAX_HEADER_BLOCK_BYTES
                         {
@@ -662,24 +703,56 @@ fn decode_response_headers(
 ) -> Result<Option<DecodedH2Head>, WireError> {
     let pairs = dec.decode_block(block)?;
     let mut status_code = 0u16;
+    let mut seen_regular_header = false;
     let mut headers = Vec::new();
     for (k, v) in pairs {
         let name = String::from_utf8(k)
             .map_err(|_| WireError::Protocol("non-UTF-8 HTTP/2 header name".into()))?;
         let val = String::from_utf8(v)
             .map_err(|_| WireError::Protocol("non-UTF-8 HTTP/2 header value".into()))?;
-        if name
-            .bytes()
-            .any(|b| matches!(b, b'\r' | b'\n' | b'\0') || b.is_ascii_uppercase())
+        if name.is_empty()
+            || name.bytes().any(|b| {
+                matches!(b, b'\r' | b'\n' | b'\0' | b' ' | b'\t') || b.is_ascii_uppercase()
+            })
             || val.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
         {
             return Err(WireError::Protocol("invalid HTTP/2 header byte".into()));
         }
-        if name == ":status" {
-            status_code = val
-                .parse::<u16>()
-                .map_err(|_| WireError::Protocol(format!("invalid :status {val}")))?;
-        } else if !name.starts_with(':') {
+        if name.starts_with(':') {
+            if seen_regular_header {
+                return Err(WireError::Protocol(
+                    "HTTP/2 pseudo-header after regular header".into(),
+                ));
+            }
+            if name == ":status" {
+                if status_code != 0 {
+                    return Err(WireError::Protocol(
+                        "HTTP/2 duplicate :status pseudo-header".into(),
+                    ));
+                }
+                if val.len() != 3 || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(WireError::Protocol(format!("invalid :status {val}")));
+                }
+                status_code = val
+                    .parse::<u16>()
+                    .map_err(|_| WireError::Protocol(format!("invalid :status {val}")))?;
+            } else {
+                return Err(WireError::Protocol(format!(
+                    "HTTP/2 unexpected response pseudo-header {name}"
+                )));
+            }
+        } else {
+            seen_regular_header = true;
+            // RFC 9113 §8.2.2 forbids connection-specific headers in HTTP/2 responses.
+            if matches!(
+                name.as_str(),
+                "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+            ) || (name == "te" && !val.eq_ignore_ascii_case("trailers"))
+            {
+                return Err(WireError::Protocol(format!(
+                    "HTTP/2 forbidden connection-specific header '{name}'"
+                )));
+            }
             headers.push((name, val));
         }
     }

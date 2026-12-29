@@ -81,6 +81,7 @@ impl BrowserProcess {
                 cache_ram_bytes: cfg.builtin.http_cache_ram_mib * 1024 * 1024,
                 block_private_networks: cfg.block_private_networks,
                 block_ads_and_trackers: cfg.builtin.block_ads_and_trackers,
+                enforce_cors: cfg.enforce_cors,
             };
             let b_cfg = papz_builtin::BuiltinConfig {
                 viewport_width: cfg.viewport.width,
@@ -91,6 +92,7 @@ impl BrowserProcess {
                 js_timeout: Duration::from_millis(cfg.builtin.js_timeout_ms),
                 idle_park_after_secs: cfg.builtin.park_idle_tab_secs,
                 filter_hidden_prompt_injection: cfg.filter_hidden_prompt_injection,
+                isolate_origins: cfg.isolate_origins,
                 storage_snapshot_path: cfg.builtin.storage_snapshot_path.clone(),
                 wire: wire_cfg,
             };

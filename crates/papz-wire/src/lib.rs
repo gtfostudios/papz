@@ -10,6 +10,8 @@
 
 pub mod h2;
 pub mod hpack;
+pub mod psl;
+pub mod security_headers;
 
 use base64::Engine as _;
 use bytes::BytesMut;
@@ -38,6 +40,8 @@ use tokio_rustls::{client::TlsStream, TlsConnector};
 
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADER_COUNT: usize = 256;
+const MAX_COOKIE_BYTES: usize = 4_096;
 const MAX_CACHE_ENTRY_BYTES: usize = 512 * 1024;
 const DNS_SHARD_COUNT: usize = 16;
 const DNS_TTL: Duration = Duration::from_secs(60);
@@ -794,9 +798,16 @@ pub struct StoredCookie {
     pub same_site: String,
 }
 
+#[derive(Debug, Clone)]
+struct CookieEntry {
+    cookie: StoredCookie,
+    host_only: bool,
+    expires_epoch_secs: Option<i64>,
+}
+
 #[derive(Debug, Default)]
 pub struct CookieJar {
-    cookies: Mutex<Vec<StoredCookie>>,
+    cookies: Mutex<Vec<CookieEntry>>,
 }
 
 impl CookieJar {
@@ -810,17 +821,33 @@ impl CookieJar {
         if cookie.path.is_empty() {
             cookie.path = "/".to_string();
         }
+        if cookie.same_site.is_empty() {
+            cookie.same_site = "Lax".to_string();
+        }
+        self.upsert_entry(CookieEntry {
+            cookie,
+            host_only: false,
+            expires_epoch_secs: None,
+        });
+    }
+
+    fn upsert_entry(&self, entry: CookieEntry) {
         if let Ok(mut guard) = self.cookies.lock() {
-            if let Some(existing) = guard.iter_mut().find(|c| {
-                c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path
+            if let Some(existing) = guard.iter_mut().find(|e| {
+                e.cookie.name == entry.cookie.name
+                    && e.cookie.domain == entry.cookie.domain
+                    && e.cookie.path == entry.cookie.path
             }) {
-                *existing = cookie;
+                *existing = entry;
             } else if guard.len() < 2_048 {
-                guard.push(cookie);
+                guard.push(entry);
             }
         }
     }
 
+    /// Parses and validates a `Set-Cookie` response header strictly per RFC 6265bis:
+    /// enforces `Domain=` ownership & Public Suffix List boundaries, `__Host-`/`__Secure-` prefixes,
+    /// `Secure` origin overwrite protection, `SameSite` normalization, `Expires`/`Max-Age`, and size caps.
     pub fn ingest_set_cookie(&self, url: &ParsedUrl, header_val: &str) {
         let mut parts = header_val.split(';');
         let Some(first) = parts.next() else {
@@ -830,82 +857,246 @@ impl CookieJar {
             return;
         };
         let name = name_raw.trim();
-        if name.is_empty() {
+        let value = val_raw.trim();
+        if name.is_empty()
+            || name.len().saturating_add(value.len()) > MAX_COOKIE_BYTES
+            || name
+                .bytes()
+                .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b';' | b','))
+            || value.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
             return;
         }
-        let mut cookie = StoredCookie {
-            name: name.to_string(),
-            value: val_raw.trim().to_string(),
-            domain: url.host.clone(),
-            path: "/".to_string(),
-            secure: false,
-            http_only: false,
-            same_site: "Lax".to_string(),
-        };
-        let mut expired = false;
+
+        let is_https = url.scheme.eq_ignore_ascii_case("https");
+        let url_host = url.host.trim_end_matches('.').to_ascii_lowercase();
+        let mut domain = url_host.clone();
+        let mut host_only = true;
+        let mut has_domain_attr = false;
+        let mut path = default_cookie_path(&url.path_and_query);
+        let mut has_path_attr = false;
+        let mut secure = false;
+        let mut http_only = false;
+        let mut same_site = "Lax".to_string();
+        let mut max_age_secs: Option<i64> = None;
+        let mut expires_epoch: Option<i64> = None;
+
         for attr in parts {
             let trimmed = attr.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
             if trimmed.eq_ignore_ascii_case("secure") {
-                cookie.secure = true;
+                secure = true;
             } else if trimmed.eq_ignore_ascii_case("httponly") {
-                cookie.http_only = true;
+                http_only = true;
             } else if let Some((k, v)) = trimmed.split_once('=') {
                 let k_lc = k.trim().to_ascii_lowercase();
                 let v_trim = v.trim();
                 match k_lc.as_str() {
                     "domain" if !v_trim.is_empty() => {
-                        cookie.domain = v_trim.trim_start_matches('.').to_ascii_lowercase();
+                        has_domain_attr = true;
+                        domain = v_trim
+                            .trim_start_matches('.')
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase();
+                        host_only = false;
                     }
                     "path" if v_trim.starts_with('/') => {
-                        cookie.path = v_trim.to_string();
+                        has_path_attr = true;
+                        path = v_trim.to_string();
                     }
                     "samesite" => {
-                        cookie.same_site = v_trim.to_string();
+                        if v_trim.eq_ignore_ascii_case("strict") {
+                            same_site = "Strict".to_string();
+                        } else if v_trim.eq_ignore_ascii_case("none") {
+                            same_site = "None".to_string();
+                        } else if v_trim.eq_ignore_ascii_case("lax") {
+                            same_site = "Lax".to_string();
+                        }
                     }
-                    "max-age" if v_trim.parse::<i64>().is_ok_and(|n| n <= 0) => {
-                        expired = true;
+                    "max-age" => {
+                        if let Ok(n) = v_trim.parse::<i64>() {
+                            max_age_secs = Some(n);
+                        }
+                    }
+                    "expires" => {
+                        if let Some(ts) = parse_http_date_epoch(v_trim) {
+                            expires_epoch = Some(ts);
+                        }
                     }
                     _ => {}
                 }
             }
         }
-        if expired {
-            self.delete(&cookie.name, Some(&cookie.domain), Some(&cookie.path));
-        } else {
-            self.upsert(cookie);
+
+        // 1. Reject `Secure` cookies from non-HTTPS origins and `SameSite=None` without `Secure`.
+        if secure && !is_https {
+            return;
         }
+        if same_site == "None" && !secure {
+            return;
+        }
+
+        // 2. Enforce `__Secure-` and `__Host-` cookie name prefixes (RFC 6265bis §4.1.3).
+        if name.starts_with("__Secure-") && (!secure || !is_https) {
+            return;
+        }
+        if name.starts_with("__Host-")
+            && (!secure || !is_https || has_domain_attr || !has_path_attr || path != "/")
+        {
+            return;
+        }
+
+        // 3. Enforce `Domain=` ownership & Public Suffix List boundary (prevents cookie tossing).
+        if has_domain_attr {
+            if domain.is_empty() || psl::is_public_suffix(&domain) {
+                return;
+            }
+            // IP literals cannot set a broader Domain attribute; only exact host match allowed.
+            let is_ip = url_host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok();
+            if is_ip {
+                if domain != url_host {
+                    return;
+                }
+                host_only = true;
+            } else if !domain_matches(&url_host, &domain) {
+                return;
+            }
+        }
+
+        // 4. Prevent cleartext HTTP from overwriting an existing `Secure` cookie (RFC 6265bis §5.7).
+        if !is_https {
+            if let Ok(guard) = self.cookies.lock() {
+                let shadows_secure = guard.iter().any(|e| {
+                    e.cookie.secure
+                        && e.cookie.name == name
+                        && (domain_matches(&url_host, &e.cookie.domain)
+                            || domain_matches(&e.cookie.domain, &domain))
+                        && cookie_path_matches(&path, &e.cookie.path)
+                });
+                if shadows_secure {
+                    return;
+                }
+            }
+        }
+
+        // 5. Compute expiration (`Max-Age` takes precedence over `Expires` per RFC 6265 §5.3).
+        let now_epoch = unix_now_secs();
+        let final_expires = if let Some(ma) = max_age_secs {
+            if ma <= 0 {
+                self.delete(name, Some(&domain), Some(&path));
+                return;
+            }
+            Some(now_epoch.saturating_add(ma))
+        } else if let Some(exp) = expires_epoch {
+            if exp <= now_epoch {
+                self.delete(name, Some(&domain), Some(&path));
+                return;
+            }
+            Some(exp)
+        } else {
+            None
+        };
+
+        self.upsert_entry(CookieEntry {
+            cookie: StoredCookie {
+                name: name.to_string(),
+                value: value.to_string(),
+                domain,
+                path,
+                secure,
+                http_only,
+                same_site,
+            },
+            host_only,
+            expires_epoch_secs: final_expires,
+        });
     }
 
     #[must_use]
     pub fn cookie_header_for(&self, url: &ParsedUrl) -> Option<String> {
-        let guard = self.cookies.lock().ok()?;
-        let is_https = url.scheme == "https";
+        self.cookie_header_for_context(url, Some(url), true, true)
+    }
+
+    /// Builds the `Cookie` request header enforcing `Secure`, `host-only` vs `domain-match`,
+    /// RFC 6265 §5.1.4 segment-aware `Path` matching, expiration, and `SameSite` policy.
+    #[must_use]
+    pub fn cookie_header_for_context(
+        &self,
+        url: &ParsedUrl,
+        initiator: Option<&ParsedUrl>,
+        is_top_level_nav: bool,
+        is_safe_method: bool,
+    ) -> Option<String> {
+        let mut guard = self.cookies.lock().ok()?;
+        let now_epoch = unix_now_secs();
+        guard.retain(|e| e.expires_epoch_secs.is_none_or(|exp| exp > now_epoch));
+
+        let is_https = url.scheme.eq_ignore_ascii_case("https");
         let path_only = url.path_and_query.split('?').next().unwrap_or("/");
-        let mut pairs = Vec::new();
-        for c in guard.iter() {
+        let same_site_req = match initiator {
+            None => true,
+            Some(init) => {
+                psl::is_schemeful_same_site(&init.scheme, &init.host, &url.scheme, &url.host)
+            }
+        };
+
+        let mut matched: Vec<&StoredCookie> = Vec::new();
+        for entry in guard.iter() {
+            let c = &entry.cookie;
             if c.secure && !is_https {
                 continue;
             }
-            if !domain_matches(&url.host, &c.domain) || !path_only.starts_with(&c.path) {
+            let host_ok = if entry.host_only {
+                url.host.eq_ignore_ascii_case(&c.domain)
+            } else {
+                domain_matches(&url.host, &c.domain)
+            };
+            if !host_ok || !cookie_path_matches(path_only, &c.path) {
                 continue;
             }
-            pairs.push(format!("{}={}", c.name, c.value));
+            let ss_ok = match c.same_site.as_str() {
+                "Strict" => same_site_req,
+                "None" => c.secure && is_https,
+                _ => same_site_req || (is_top_level_nav && is_safe_method),
+            };
+            if !ss_ok {
+                continue;
+            }
+            matched.push(c);
         }
-        if pairs.is_empty() {
+        // RFC 6265 §5.4: longer cookie paths sort first.
+        matched.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
+        if matched.is_empty() {
             None
         } else {
-            Some(pairs.join("; "))
+            Some(
+                matched
+                    .into_iter()
+                    .map(|c| format!("{}={}", c.name, c.value))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
         }
     }
 
     #[must_use]
     pub fn list_all(&self) -> Vec<StoredCookie> {
-        self.cookies.lock().map(|g| g.clone()).unwrap_or_default()
+        self.cookies
+            .lock()
+            .map(|g| g.iter().map(|e| e.cookie.clone()).collect())
+            .unwrap_or_default()
     }
 
     pub fn delete(&self, name: &str, domain: Option<&str>, path: Option<&str>) {
         if let Ok(mut guard) = self.cookies.lock() {
-            guard.retain(|c| {
+            guard.retain(|e| {
+                let c = &e.cookie;
                 if c.name != name {
                     return true;
                 }
@@ -929,6 +1120,114 @@ impl CookieJar {
             guard.clear();
         }
     }
+}
+
+fn default_cookie_path(path_and_query: &str) -> String {
+    let p = path_and_query.split('?').next().unwrap_or("/");
+    if !p.starts_with('/') || p == "/" {
+        return "/".to_string();
+    }
+    match p.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(idx) => p[..idx].to_string(),
+    }
+}
+
+/// RFC 6265 §5.1.4 segment-aware path matching (`/app` matches `/app` and `/app/x`, NOT `/apple`).
+#[must_use]
+pub fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if req_path == cookie_path {
+        return true;
+    }
+    if req_path.starts_with(cookie_path) {
+        if cookie_path.ends_with('/') {
+            return true;
+        }
+        if req_path.as_bytes().get(cookie_path.len()) == Some(&b'/') {
+            return true;
+        }
+    }
+    false
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Minimal RFC 6265 §5.1.1 / IMF-fixdate HTTP `Expires` timestamp parser (UTC epoch seconds).
+fn parse_http_date_epoch(raw: &str) -> Option<i64> {
+    let tokens: Vec<&str> = raw
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != ':')
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut day: Option<u32> = None;
+    let mut month: Option<u32> = None;
+    let mut year: Option<i64> = None;
+    let mut time: Option<(u32, u32, u32)> = None;
+
+    for tok in tokens {
+        if time.is_none() && tok.contains(':') {
+            let mut hms = tok.split(':');
+            if let (Some(h), Some(m), Some(s)) = (
+                hms.next().and_then(|v| v.parse::<u32>().ok()),
+                hms.next().and_then(|v| v.parse::<u32>().ok()),
+                hms.next().and_then(|v| v.parse::<u32>().ok()),
+            ) {
+                if h <= 23 && m <= 59 && s <= 59 {
+                    time = Some((h, m, s));
+                    continue;
+                }
+            }
+        }
+        if month.is_none() && tok.len() >= 3 && tok.bytes().all(|b| b.is_ascii_alphabetic()) {
+            month = match tok[..3].to_ascii_lowercase().as_str() {
+                "jan" => Some(1),
+                "feb" => Some(2),
+                "mar" => Some(3),
+                "apr" => Some(4),
+                "may" => Some(5),
+                "jun" => Some(6),
+                "jul" => Some(7),
+                "aug" => Some(8),
+                "sep" => Some(9),
+                "oct" => Some(10),
+                "nov" => Some(11),
+                "dec" => Some(12),
+                _ => None,
+            };
+            if month.is_some() {
+                continue;
+            }
+        }
+        if tok.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = tok.parse::<i64>() {
+                if tok.len() == 4 && (1601..=9999).contains(&n) && year.is_none() {
+                    year = Some(n);
+                } else if day.is_none() && (1..=31).contains(&n) {
+                    day = Some(n as u32);
+                } else if year.is_none() && (0..=99).contains(&n) {
+                    year = Some(if n >= 70 { 1900 + n } else { 2000 + n });
+                }
+            }
+        }
+    }
+
+    let (y, m, d, (hh, mm, ss)) = (year?, month?, day?, time?);
+    if y < 1970 {
+        return Some(0);
+    }
+    // Howard Hinnant civil-from-days inverse (`days_from_civil`) — exact Gregorian UTC epoch.
+    let y_adj = y - i64::from(m <= 2);
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400);
+    let mp = i64::from(m) + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + i64::from(hh) * 3_600 + i64::from(mm) * 60 + i64::from(ss))
 }
 
 fn domain_matches(host: &str, cookie_domain: &str) -> bool {
@@ -974,9 +1273,12 @@ pub struct WireResponse {
 struct CachedHttpEntry {
     response: WireResponse,
     expires_at: Instant,
+    vary_headers: Vec<(String, String)>,
+    etag: Option<String>,
 }
 
-/// Bounded RFC 9111 GET response cache (`max_bytes` ceiling, skips `Set-Cookie`/`private`/`no-store`).
+/// Bounded RFC 9111 GET response cache (`max_bytes` ceiling, honors `Vary`, `ETag`,
+/// skips `Set-Cookie`/`private`/`no-store`).
 #[derive(Debug)]
 pub struct HttpCache {
     max_bytes: usize,
@@ -994,24 +1296,62 @@ impl HttpCache {
 
     #[must_use]
     pub fn get(&self, url: &str) -> Option<WireResponse> {
+        self.get_for_headers(url, &[])
+    }
+
+    /// Returns a fresh cached response matching any stored `Vary` header constraints.
+    #[must_use]
+    pub fn get_for_headers(
+        &self,
+        url: &str,
+        req_headers: &[(String, String)],
+    ) -> Option<WireResponse> {
         if self.max_bytes == 0 {
             return None;
         }
-        let mut guard = self.state.lock().ok()?;
-        if let Some(entry) = guard.1.get(url) {
-            if Instant::now() < entry.expires_at {
-                let mut hit = entry.response.clone();
-                hit.from_cache = true;
-                return Some(hit);
-            }
-            let sz = entry.response.body.len();
-            guard.1.remove(url);
-            guard.0 = guard.0.saturating_sub(sz);
+        let guard = self.state.lock().ok()?;
+        let entry = guard.1.get(url)?;
+        if Instant::now() >= entry.expires_at {
+            return None;
         }
-        None
+        if !vary_matches(&entry.vary_headers, req_headers) {
+            return None;
+        }
+        let mut hit = entry.response.clone();
+        hit.from_cache = true;
+        Some(hit)
+    }
+
+    /// Returns a stale cached entry's `(ETag, cached_response)` for conditional `If-None-Match`
+    /// (`304 Not Modified`) revalidation.
+    #[must_use]
+    pub fn stale_etag_entry(
+        &self,
+        url: &str,
+        req_headers: &[(String, String)],
+    ) -> Option<(String, WireResponse)> {
+        if self.max_bytes == 0 {
+            return None;
+        }
+        let guard = self.state.lock().ok()?;
+        let entry = guard.1.get(url)?;
+        if !vary_matches(&entry.vary_headers, req_headers) {
+            return None;
+        }
+        let etag = entry.etag.as_ref()?.clone();
+        Some((etag, entry.response.clone()))
     }
 
     pub fn put(&self, url: &str, resp: &WireResponse) {
+        self.put_with_req_headers(url, resp, &[]);
+    }
+
+    pub fn put_with_req_headers(
+        &self,
+        url: &str,
+        resp: &WireResponse,
+        req_headers: &[(String, String)],
+    ) {
         if self.max_bytes == 0
             || resp.status != 200
             || resp.body.len() > MAX_CACHE_ENTRY_BYTES
@@ -1020,17 +1360,37 @@ impl HttpCache {
             return;
         }
         let mut max_age_secs: Option<u64> = None;
+        let mut etag: Option<String> = None;
+        let mut vary_names: Vec<String> = Vec::new();
         for (k, v) in &resp.headers {
             if k.eq_ignore_ascii_case("set-cookie")
                 || (k.eq_ignore_ascii_case("pragma") && v.to_ascii_lowercase().contains("no-cache"))
-                || (k.eq_ignore_ascii_case("vary") && v.trim() == "*")
             {
                 return;
             }
+            if k.eq_ignore_ascii_case("vary") {
+                for field in v.split(',') {
+                    let f = field.trim().to_ascii_lowercase();
+                    if f == "*" {
+                        return;
+                    }
+                    if !f.is_empty() && !vary_names.contains(&f) {
+                        vary_names.push(f);
+                    }
+                }
+            }
+            if k.eq_ignore_ascii_case("etag") && !v.trim().is_empty() {
+                etag = Some(v.trim().to_string());
+            }
             if k.eq_ignore_ascii_case("cache-control") {
                 let lc = v.to_ascii_lowercase();
-                if lc.contains("no-store") || lc.contains("no-cache") || lc.contains("private") {
+                if lc.contains("no-store") || lc.contains("private") {
                     return;
+                }
+                if lc.contains("no-cache") {
+                    // Store with 0s freshness only if we have an ETag for conditional revalidation.
+                    max_age_secs = Some(0);
+                    continue;
                 }
                 for part in lc.split(',') {
                     if let Some(num) = part.trim().strip_prefix("max-age=") {
@@ -1041,10 +1401,27 @@ impl HttpCache {
                 }
             }
         }
-        let Some(ttl) = max_age_secs.filter(|&s| s > 0) else {
-            return;
+        let ttl = match max_age_secs {
+            Some(s) if s > 0 => s,
+            Some(0) if etag.is_some() => 0,
+            None if etag.is_some() => 0,
+            _ => return,
         };
+        let vary_headers: Vec<(String, String)> = vary_names
+            .into_iter()
+            .map(|name| {
+                let val = req_headers
+                    .iter()
+                    .find(|(rk, _)| rk.eq_ignore_ascii_case(&name))
+                    .map(|(_, rv)| rv.trim().to_string())
+                    .unwrap_or_default();
+                (name, val)
+            })
+            .collect();
         if let Ok(mut guard) = self.state.lock() {
+            if let Some(prev) = guard.1.remove(url) {
+                guard.0 = guard.0.saturating_sub(prev.response.body.len());
+            }
             while guard.0 + resp.body.len() > self.max_bytes && !guard.1.is_empty() {
                 let Some(evict_key) = guard.1.keys().next().cloned() else {
                     break;
@@ -1059,10 +1436,26 @@ impl HttpCache {
                 CachedHttpEntry {
                     response: resp.clone(),
                     expires_at: Instant::now() + Duration::from_secs(ttl.min(86_400)),
+                    vary_headers,
+                    etag,
                 },
             );
         }
     }
+}
+
+fn vary_matches(vary_headers: &[(String, String)], req_headers: &[(String, String)]) -> bool {
+    for (name, stored_val) in vary_headers {
+        let cur_val = req_headers
+            .iter()
+            .find(|(rk, _)| rk.eq_ignore_ascii_case(name))
+            .map(|(_, rv)| rv.trim())
+            .unwrap_or("");
+        if cur_val != stored_val {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -1127,6 +1520,7 @@ pub struct WireClientConfig {
     pub cache_ram_bytes: usize,
     pub block_private_networks: bool,
     pub block_ads_and_trackers: bool,
+    pub enforce_cors: bool,
 }
 
 impl Default for WireClientConfig {
@@ -1137,6 +1531,30 @@ impl Default for WireClientConfig {
             cache_ram_bytes: 16 * 1024 * 1024,
             block_private_networks: false,
             block_ads_and_trackers: true,
+            enforce_cors: true,
+        }
+    }
+}
+
+/// Optional security context for page-initiated `fetch()` / subresource loads (SOP, CORS,
+/// `SameSite` cookies, `Sec-Fetch-*`, and `Referrer-Policy`).
+#[derive(Debug, Clone)]
+pub struct WireFetchContext {
+    pub initiator_url: Option<String>,
+    pub mode: security_headers::FetchMode,
+    pub credentials: security_headers::FetchCredentials,
+    pub dest: String,
+    pub referrer_policy: security_headers::ReferrerPolicy,
+}
+
+impl Default for WireFetchContext {
+    fn default() -> Self {
+        Self {
+            initiator_url: None,
+            mode: security_headers::FetchMode::Navigate,
+            credentials: security_headers::FetchCredentials::Include,
+            dest: "document".to_string(),
+            referrer_policy: security_headers::ReferrerPolicy::default(),
         }
     }
 }
@@ -1402,6 +1820,55 @@ impl WireClient {
         is_subresource: bool,
         timeout: Duration,
     ) -> Result<WireResponse, WireError> {
+        let ctx = WireFetchContext {
+            initiator_url: None,
+            mode: if is_subresource {
+                security_headers::FetchMode::NoCors
+            } else {
+                security_headers::FetchMode::Navigate
+            },
+            credentials: security_headers::FetchCredentials::Include,
+            dest: if is_subresource {
+                "empty".to_string()
+            } else {
+                "document".to_string()
+            },
+            referrer_policy: security_headers::ReferrerPolicy::default(),
+        };
+        self.fetch_with_context(
+            method,
+            url,
+            extra_headers,
+            body,
+            is_subresource,
+            &ctx,
+            timeout,
+        )
+        .await
+    }
+
+    #[must_use]
+    pub const fn enforce_cors(&self) -> bool {
+        self.cfg.enforce_cors
+    }
+
+    /// Context-aware WHATWG Fetch transport enforcing SOP/CORS, preflight `OPTIONS`,
+    /// opaque `no-cors` responses, `Sec-Fetch-*` metadata, `Referrer-Policy`, `SameSite` cookies,
+    /// cross-origin redirect credential stripping, and connect-time SSRF protection.
+    ///
+    /// # Errors
+    /// Returns [`WireError`] on invalid URL, CORS denial, blocked domain/IP, protocol violation, or timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_with_context(
+        &self,
+        method: &str,
+        url: &str,
+        extra_headers: &[(String, String)],
+        body: Option<&[u8]>,
+        is_subresource: bool,
+        fetch_ctx: &WireFetchContext,
+        timeout: Duration,
+    ) -> Result<WireResponse, WireError> {
         let started = Instant::now();
         let trimmed = url.trim();
         if trimmed.eq_ignore_ascii_case("about:blank") {
@@ -1460,7 +1927,14 @@ impl WireClient {
 
         tokio::time::timeout(
             timeout,
-            self.fetch_http_inner(method, trimmed, extra_headers, body, is_subresource),
+            self.fetch_http_inner(
+                method,
+                trimmed,
+                extra_headers,
+                body,
+                is_subresource,
+                fetch_ctx,
+            ),
         )
         .await
         .map_err(|_| {
@@ -1471,6 +1945,7 @@ impl WireClient {
         })?
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn fetch_http_inner(
         &self,
         initial_method: &str,
@@ -1478,12 +1953,25 @@ impl WireClient {
         extra_headers: &[(String, String)],
         initial_body: Option<&[u8]>,
         is_subresource: bool,
+        fetch_ctx: &WireFetchContext,
     ) -> Result<WireResponse, WireError> {
         let mut current_url = initial_url.to_string();
         let mut current_method = initial_method.to_ascii_uppercase();
         let mut current_body = initial_body;
+        let mut hop_headers: Vec<(String, String)> = extra_headers.to_vec();
 
-        for _hop in 0..=MAX_REDIRECT_HOPS {
+        let initiator_parsed = fetch_ctx
+            .initiator_url
+            .as_deref()
+            .and_then(|u| ParsedUrl::parse_http(u).ok());
+        // Opaque origins (`data:`, `about:blank`, sandboxed contexts) serialize as `"null"`.
+        let initiator_origin: Option<String> = fetch_ctx.initiator_url.as_deref().map(|raw| {
+            ParsedUrl::parse_http(raw)
+                .map(|p| p.origin())
+                .unwrap_or_else(|_| "null".to_string())
+        });
+
+        for hop in 0..=MAX_REDIRECT_HOPS {
             let hop_start = Instant::now();
             let parsed = ParsedUrl::parse_http(&current_url)?;
             if is_subresource
@@ -1493,11 +1981,137 @@ impl WireClient {
                 return Err(WireError::BlockedDomain(parsed.host));
             }
 
-            let has_auth = extra_headers
+            let is_cross_origin = initiator_origin
+                .as_deref()
+                .is_some_and(|orig| orig != parsed.origin());
+
+            // 0. Enforce WHATWG Fetch `same-origin` mode & CORS preflight when enabled.
+            if self.cfg.enforce_cors && is_cross_origin {
+                if fetch_ctx.mode == security_headers::FetchMode::SameOrigin {
+                    return Err(WireError::Protocol(format!(
+                        "CORS error: mode 'same-origin' blocked cross-origin request to {}",
+                        parsed.origin()
+                    )));
+                }
+                if fetch_ctx.mode == security_headers::FetchMode::Cors
+                    && !security_headers::is_cors_safelisted_request(&current_method, &hop_headers)
+                {
+                    let req_origin = initiator_origin.as_deref().unwrap_or("null");
+                    let unsafe_hdrs = security_headers::cors_unsafe_request_headers(&hop_headers);
+                    let mut pre_hdrs = vec![
+                        ("Origin".to_string(), req_origin.to_string()),
+                        (
+                            "Access-Control-Request-Method".to_string(),
+                            current_method.clone(),
+                        ),
+                        (
+                            "Sec-Fetch-Site".to_string(),
+                            security_headers::compute_sec_fetch_site(
+                                initiator_parsed.as_ref(),
+                                &parsed,
+                            )
+                            .to_string(),
+                        ),
+                        ("Sec-Fetch-Mode".to_string(), "cors".to_string()),
+                        ("Sec-Fetch-Dest".to_string(), "empty".to_string()),
+                    ];
+                    if !unsafe_hdrs.is_empty() {
+                        pre_hdrs.push((
+                            "Access-Control-Request-Headers".to_string(),
+                            unsafe_hdrs.join(", "),
+                        ));
+                    }
+                    let pre_ctx = WireFetchContext {
+                        initiator_url: None,
+                        mode: security_headers::FetchMode::Navigate,
+                        credentials: security_headers::FetchCredentials::Omit,
+                        dest: "empty".to_string(),
+                        referrer_policy: security_headers::ReferrerPolicy::NoReferrer,
+                    };
+                    let pre_resp = Box::pin(self.fetch_http_inner(
+                        "OPTIONS",
+                        &current_url,
+                        &pre_hdrs,
+                        None,
+                        true,
+                        &pre_ctx,
+                    ))
+                    .await?;
+                    let include_creds =
+                        fetch_ctx.credentials == security_headers::FetchCredentials::Include;
+                    security_headers::validate_cors_preflight(
+                        pre_resp.status,
+                        req_origin,
+                        include_creds,
+                        &current_method,
+                        &unsafe_hdrs,
+                        &pre_resp.headers,
+                    )
+                    .map_err(WireError::Protocol)?;
+                }
+            }
+
+            // Build per-hop request headers with `Origin`, `Referer`, and W3C `Sec-Fetch-*`.
+            let mut req_headers = hop_headers.clone();
+            let has_header = |hdrs: &[(String, String)], name: &str| {
+                hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+            };
+            if let Some(ref orig) = initiator_origin {
+                if (is_cross_origin || !matches!(current_method.as_str(), "GET" | "HEAD"))
+                    && !has_header(&req_headers, "origin")
+                {
+                    req_headers.push(("Origin".to_string(), orig.clone()));
+                }
+            }
+            if !has_header(&req_headers, "sec-fetch-site") {
+                req_headers.push((
+                    "Sec-Fetch-Site".to_string(),
+                    security_headers::compute_sec_fetch_site(initiator_parsed.as_ref(), &parsed)
+                        .to_string(),
+                ));
+                req_headers.push((
+                    "Sec-Fetch-Mode".to_string(),
+                    fetch_ctx.mode.as_header_value().to_string(),
+                ));
+                req_headers.push(("Sec-Fetch-Dest".to_string(), fetch_ctx.dest.clone()));
+            }
+            if let Some(ref init_p) = initiator_parsed {
+                if !has_header(&req_headers, "referer") {
+                    if let Some(referer) =
+                        fetch_ctx.referrer_policy.compute_referer(init_p, &parsed)
+                    {
+                        req_headers.push(("Referer".to_string(), referer));
+                    }
+                }
+            }
+
+            let send_cookies = match fetch_ctx.credentials {
+                security_headers::FetchCredentials::Omit => false,
+                security_headers::FetchCredentials::SameOrigin => !is_cross_origin,
+                security_headers::FetchCredentials::Include => true,
+            };
+            let is_top_level_nav = fetch_ctx.mode == security_headers::FetchMode::Navigate;
+            let is_safe_method = matches!(current_method.as_str(), "GET" | "HEAD" | "OPTIONS");
+            let cookie_hdr_opt = if send_cookies {
+                self.cookies.cookie_header_for_context(
+                    &parsed,
+                    initiator_parsed.as_ref(),
+                    is_top_level_nav,
+                    is_safe_method,
+                )
+            } else {
+                None
+            };
+
+            let has_auth = req_headers
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+            let mut reval_cached: Option<WireResponse> = None;
             if current_method == "GET" && !has_auth {
-                if let Some(hit) = self.cache.get(&parsed.as_url_string()) {
+                if let Some(hit) = self
+                    .cache
+                    .get_for_headers(&parsed.as_url_string(), &req_headers)
+                {
                     self.record_exchange(WireExchangeRecord {
                         method: current_method,
                         url: hit.final_url.clone(),
@@ -1512,9 +2126,26 @@ impl WireClient {
                     });
                     return Ok(hit);
                 }
+                if !has_header(&req_headers, "if-none-match") {
+                    if let Some((etag, stale_resp)) = self
+                        .cache
+                        .stale_etag_entry(&parsed.as_url_string(), &req_headers)
+                    {
+                        req_headers.push(("If-None-Match".to_string(), etag));
+                        reval_cached = Some(stale_resp);
+                    }
+                }
             }
 
-            let matched_dict = self.shared_dicts.match_for(&parsed);
+            // RFC 9842: Only offer shared dictionaries on secure, same-origin requests.
+            let matched_dict = if (parsed.scheme == "https"
+                || security_headers::is_loopback_host(&parsed.host))
+                && !is_cross_origin
+            {
+                self.shared_dicts.match_for(&parsed)
+            } else {
+                None
+            };
             let accept_enc = if matched_dict.is_some() {
                 "dcz, dcb, zstd, br, gzip, deflate"
             } else {
@@ -1538,8 +2169,9 @@ impl WireClient {
                         &parsed,
                         accept_enc,
                         matched_dict.as_ref().map(|(h, _)| h.as_str()),
-                        extra_headers,
+                        &req_headers,
                         current_body,
+                        cookie_hdr_opt.as_deref(),
                     );
                     let h2_refs: Vec<(&str, &str)> = h2_hdr_pairs
                         .iter()
@@ -1595,8 +2227,9 @@ impl WireClient {
                                 &parsed,
                                 accept_enc,
                                 matched_dict.as_ref().map(|(h, _)| h.as_str()),
-                                extra_headers,
+                                &req_headers,
                                 current_body,
+                                cookie_hdr_opt.as_deref(),
                             );
                             let h2_refs: Vec<(&str, &str)> = h2_hdr_pairs
                                 .iter()
@@ -1625,8 +2258,9 @@ impl WireClient {
                                 &parsed,
                                 accept_enc,
                                 matched_dict.as_ref().map(|(h, _)| h.as_str()),
-                                extra_headers,
+                                &req_headers,
                                 current_body,
+                                cookie_hdr_opt.as_deref(),
                             );
                             tls.write_all(&req_bytes)
                                 .await
@@ -1645,8 +2279,9 @@ impl WireClient {
                             &parsed,
                             accept_enc,
                             matched_dict.as_ref().map(|(h, _)| h.as_str()),
-                            extra_headers,
+                            &req_headers,
                             current_body,
+                            cookie_hdr_opt.as_deref(),
                         );
                         stream
                             .write_all(&req_bytes)
@@ -1669,7 +2304,7 @@ impl WireClient {
             let mut content_encoding = String::new();
             let mut use_as_dict_match: Option<String> = None;
             for (k, v) in &headers {
-                if k.eq_ignore_ascii_case("set-cookie") {
+                if k.eq_ignore_ascii_case("set-cookie") && send_cookies {
                     self.cookies.ingest_set_cookie(&parsed, v);
                 } else if k.eq_ignore_ascii_case("location") && location.is_none() {
                     location = Some(v.clone());
@@ -1686,14 +2321,84 @@ impl WireClient {
                 }
             }
 
+            if status == 304 {
+                if let Some(mut cached) = reval_cached {
+                    cached.from_cache = true;
+                    self.cache
+                        .put_with_req_headers(&cached.final_url, &cached, &req_headers);
+                    return Ok(cached);
+                }
+            }
+
             if matches!(status, 301..=303 | 307..=308) {
                 if let Some(loc) = location {
-                    current_url = resolve_url(&parsed.as_url_string(), &loc);
+                    // For CORS cross-origin redirects, validate CORS on the redirect response too.
+                    if self.cfg.enforce_cors
+                        && is_cross_origin
+                        && fetch_ctx.mode == security_headers::FetchMode::Cors
+                    {
+                        let req_origin = initiator_origin.as_deref().unwrap_or("null");
+                        let include_creds =
+                            fetch_ctx.credentials == security_headers::FetchCredentials::Include;
+                        security_headers::validate_cors_response(
+                            req_origin,
+                            include_creds,
+                            &headers,
+                        )
+                        .map_err(WireError::Protocol)?;
+                    }
+                    let next_url = resolve_url(&parsed.as_url_string(), &loc);
+                    // WHATWG Fetch §4.4: strip sensitive credentials on cross-origin redirect
+                    // or `https` -> `http` scheme downgrade.
+                    if let Ok(next_parsed) = ParsedUrl::parse_http(&next_url) {
+                        let cross_origin_hop = next_parsed.origin() != parsed.origin();
+                        let downgrade = parsed.scheme == "https" && next_parsed.scheme == "http";
+                        if cross_origin_hop || downgrade {
+                            hop_headers.retain(|(k, _)| {
+                                !k.eq_ignore_ascii_case("authorization")
+                                    && !k.eq_ignore_ascii_case("proxy-authorization")
+                                    && !k.eq_ignore_ascii_case("cookie")
+                                    && !(downgrade && k.eq_ignore_ascii_case("referer"))
+                            });
+                        }
+                    }
+                    let _ = hop;
+                    current_url = next_url;
                     if matches!(status, 301..=303) && current_method != "HEAD" {
                         current_method = "GET".to_string();
                         current_body = None;
                     }
                     continue;
+                }
+            }
+
+            // 3b. Enforce CORS response validation & opaque `no-cors` responses (WHATWG Fetch).
+            if self.cfg.enforce_cors && is_cross_origin {
+                match fetch_ctx.mode {
+                    security_headers::FetchMode::Cors => {
+                        let req_origin = initiator_origin.as_deref().unwrap_or("null");
+                        let include_creds =
+                            fetch_ctx.credentials == security_headers::FetchCredentials::Include;
+                        security_headers::validate_cors_response(
+                            req_origin,
+                            include_creds,
+                            &headers,
+                        )
+                        .map_err(WireError::Protocol)?;
+                    }
+                    security_headers::FetchMode::NoCors if fetch_ctx.dest == "fetch" => {
+                        return Ok(WireResponse {
+                            final_url: parsed.as_url_string(),
+                            status: 0,
+                            status_text: String::new(),
+                            content_type: String::new(),
+                            headers: Vec::new(),
+                            body: Vec::new(),
+                            from_cache: false,
+                            protocol,
+                        });
+                    }
+                    _ => {}
                 }
             }
 
@@ -1714,10 +2419,16 @@ impl WireClient {
                 content_type = sniff_mime_type(&decoded_body, &content_type, nosniff).to_string();
             }
 
+            // RFC 9842 §2.1: Shared dictionaries require a secure, same-origin context.
             if let Some(prefix) = use_as_dict_match {
-                let _ = self
-                    .shared_dicts
-                    .register(&parsed.origin(), &prefix, &decoded_body);
+                if !is_cross_origin
+                    && (parsed.scheme == "https"
+                        || security_headers::is_loopback_host(&parsed.host))
+                {
+                    let _ = self
+                        .shared_dicts
+                        .register(&parsed.origin(), &prefix, &decoded_body);
+                }
             }
 
             let final_url_str = parsed.as_url_string();
@@ -1745,7 +2456,8 @@ impl WireClient {
                 protocol,
             };
             if current_method == "GET" && !has_auth {
-                self.cache.put(&resp.final_url, &resp);
+                self.cache
+                    .put_with_req_headers(&resp.final_url, &resp, &req_headers);
             }
             return Ok(resp);
         }
@@ -1753,6 +2465,7 @@ impl WireClient {
         Err(WireError::TooManyRedirects)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_h2_headers(
         &self,
         method: &str,
@@ -1761,6 +2474,7 @@ impl WireClient {
         avail_dict: Option<&str>,
         extra_headers: &[(String, String)],
         body: Option<&[u8]>,
+        cookie_hdr_opt: Option<&str>,
     ) -> Vec<(String, String)> {
         let mut hdrs = vec![
             (":method".to_string(), method.to_string()),
@@ -1777,11 +2491,11 @@ impl WireClient {
         if let Some(ad) = avail_dict {
             hdrs.push(("available-dictionary".to_string(), ad.to_string()));
         }
-        if let Some(cookie_hdr) = self.cookies.cookie_header_for(url) {
-            hdrs.push(("cookie".to_string(), cookie_hdr));
+        if let Some(cookie_hdr) = cookie_hdr_opt {
+            hdrs.push(("cookie".to_string(), cookie_hdr.to_string()));
         }
         for (k, v) in extra_headers {
-            if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
+            if is_valid_http_header_name(k) && is_valid_http_header_value(v) {
                 hdrs.push((k.to_ascii_lowercase(), v.clone()));
             }
         }
@@ -1791,6 +2505,7 @@ impl WireClient {
         hdrs
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn serialize_http1_request(
         &self,
         method: &str,
@@ -1799,6 +2514,7 @@ impl WireClient {
         avail_dict: Option<&str>,
         extra_headers: &[(String, String)],
         body: Option<&[u8]>,
+        cookie_hdr_opt: Option<&str>,
     ) -> Vec<u8> {
         let host_hdr = url.authority();
         let mut buf = Vec::with_capacity(512 + body.map_or(0, <[u8]>::len));
@@ -1812,11 +2528,11 @@ impl WireClient {
         if let Some(ad) = avail_dict {
             buf.extend_from_slice(format!("Available-Dictionary: {ad}\r\n").as_bytes());
         }
-        if let Some(cookie_hdr) = self.cookies.cookie_header_for(url) {
+        if let Some(cookie_hdr) = cookie_hdr_opt {
             buf.extend_from_slice(format!("Cookie: {cookie_hdr}\r\n").as_bytes());
         }
         for (k, v) in extra_headers {
-            if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
+            if is_valid_http_header_name(k) && is_valid_http_header_value(v) {
                 buf.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
             }
         }
@@ -1828,6 +2544,21 @@ impl WireClient {
         }
         buf
     }
+}
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                    | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+            )
+        })
+}
+
+fn is_valid_http_header_value(val: &str) -> bool {
+    !val.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
 }
 
 fn extract_use_as_dict_prefix(header_val: &str) -> Option<String> {
@@ -1905,62 +2636,126 @@ async fn read_http1_response<R: AsyncRead + Unpin>(
 ) -> Result<(u16, String, Vec<(String, String)>, Vec<u8>), WireError> {
     let mut raw = Vec::with_capacity(8 * 1024);
     let mut tmp = [0u8; 8 * 1024];
-    let header_end;
-    loop {
-        let n = reader
-            .read(&mut tmp)
-            .await
-            .map_err(|e| WireError::Io(e.to_string()))?;
-        if n == 0 {
-            return Err(WireError::Protocol(
-                "unexpected EOF reading HTTP headers".into(),
-            ));
-        }
-        raw.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = find_double_crlf(&raw) {
-            header_end = pos;
-            break;
-        }
-        if raw.len() > MAX_HEADER_BYTES {
-            return Err(WireError::Protocol(
-                "HTTP headers exceeded 64 KiB cap".into(),
-            ));
-        }
-    }
 
-    let head_str = String::from_utf8_lossy(&raw[..header_end]);
-    let mut lines = head_str.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| WireError::Protocol("missing HTTP status line".into()))?;
-    let mut status_parts = status_line.splitn(3, ' ');
-    let _http_ver = status_parts.next();
-    let status: u16 = status_parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| WireError::Protocol(format!("invalid HTTP status: {status_line}")))?;
-    let status_text = status_parts.next().unwrap_or("").to_string();
+    // 1. Loop past any RFC 9110 `1xx` informational headers (100 Continue, 103 Early Hints).
+    let (status, status_text, headers, content_length, chunked, body_start) = {
+        let mut info_count = 0usize;
+        loop {
+            let header_end = loop {
+                if let Some(pos) = find_double_crlf(&raw) {
+                    break pos;
+                }
+                if raw.len() > MAX_HEADER_BYTES {
+                    return Err(WireError::Protocol(
+                        "HTTP headers exceeded 64 KiB cap".into(),
+                    ));
+                }
+                let n = reader
+                    .read(&mut tmp)
+                    .await
+                    .map_err(|e| WireError::Io(e.to_string()))?;
+                if n == 0 {
+                    return Err(WireError::Protocol(
+                        "unexpected EOF reading HTTP headers".into(),
+                    ));
+                }
+                raw.extend_from_slice(&tmp[..n]);
+            };
 
-    let mut headers = Vec::new();
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
-            if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<usize>().ok();
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
+            let head_str = String::from_utf8_lossy(&raw[..header_end]);
+            let mut lines = head_str.split("\r\n");
+            let status_line = lines
+                .next()
+                .ok_or_else(|| WireError::Protocol("missing HTTP status line".into()))?;
+            let mut status_parts = status_line.splitn(3, ' ');
+            let http_ver = status_parts.next().unwrap_or("");
+            if !http_ver.starts_with("HTTP/1.") {
+                return Err(WireError::Protocol(format!(
+                    "invalid HTTP/1.x status line: {status_line}"
+                )));
             }
-            headers.push((key, val));
-        }
-    }
+            let status: u16 = status_parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| {
+                    WireError::Protocol(format!("invalid HTTP status: {status_line}"))
+                })?;
+            let status_text = status_parts.next().unwrap_or("").to_string();
 
-    let body_start = header_end + 4;
+            if (100..=199).contains(&status) && status != 101 {
+                info_count += 1;
+                if info_count > 8 {
+                    return Err(WireError::Protocol("too many 1xx responses".into()));
+                }
+                raw.drain(..header_end + 4);
+                continue;
+            }
+
+            let mut headers = Vec::new();
+            let mut content_length: Option<usize> = None;
+            let mut chunked = false;
+            for line in lines {
+                if line.starts_with(' ') || line.starts_with('\t') {
+                    return Err(WireError::Protocol(
+                        "RFC 9112 forbids obs-fold header continuation".into(),
+                    ));
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    // Reject whitespace before colon (RFC 9112 §5.1 request/response smuggling guard).
+                    if k.is_empty() || k.bytes().any(|b| b == b' ' || b == b'\t' || b == b'\0') {
+                        return Err(WireError::Protocol("invalid HTTP/1.1 header name".into()));
+                    }
+                    if headers.len() >= MAX_HEADER_COUNT {
+                        return Err(WireError::Protocol(
+                            "HTTP/1.1 header count exceeded 256 cap".into(),
+                        ));
+                    }
+                    let key = k.to_string();
+                    let val = v.trim().to_string();
+                    if key.eq_ignore_ascii_case("content-length") {
+                        let parsed_cl = val.parse::<usize>().map_err(|_| {
+                            WireError::Protocol(format!("invalid Content-Length: {val}"))
+                        })?;
+                        if let Some(prev) = content_length {
+                            if prev != parsed_cl {
+                                return Err(WireError::Protocol(
+                                    "conflicting duplicate Content-Length headers".into(),
+                                ));
+                            }
+                        }
+                        content_length = Some(parsed_cl);
+                    } else if key.eq_ignore_ascii_case("transfer-encoding")
+                        && val.to_ascii_lowercase().contains("chunked")
+                    {
+                        chunked = true;
+                    }
+                    headers.push((key, val));
+                } else if !line.is_empty() {
+                    return Err(WireError::Protocol("malformed HTTP/1.1 header line".into()));
+                }
+            }
+            if chunked && content_length.is_some() {
+                return Err(WireError::Protocol(
+                    "RFC 9112 smuggling guard: response has both Transfer-Encoding and Content-Length"
+                        .into(),
+                ));
+            }
+            break (
+                status,
+                status_text,
+                headers,
+                content_length,
+                chunked,
+                header_end + 4,
+            );
+        }
+    };
+
     let mut body_buf = raw[body_start..].to_vec();
+    // RFC 9110 §6.4.1: `204 No Content` and `304 Not Modified` responses MUST NOT contain a body.
+    if status == 204 || status == 304 {
+        return Ok((status, status_text, headers, Vec::new()));
+    }
     if let Some(cl) = content_length {
         if cl > max_body_bytes {
             return Err(WireError::ResponseTooLarge(max_body_bytes));
@@ -2013,23 +2808,40 @@ fn decode_chunked(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, WireError> 
     let mut pos = 0;
     while pos < input.len() {
         let Some(rel_end) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
+            return Err(WireError::Protocol(
+                "unterminated HTTP/1.1 chunk size line".into(),
+            ));
         };
         let size_line = String::from_utf8_lossy(&input[pos..pos + rel_end]);
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(WireError::Protocol("invalid chunk size".into()));
+        }
         let chunk_len = usize::from_str_radix(size_hex, 16)
             .map_err(|_| WireError::Protocol("invalid chunk size".into()))?;
         pos += rel_end + 2;
         if chunk_len == 0 {
-            break;
+            return Ok(out);
         }
-        if out.len().saturating_add(chunk_len) > max_bytes || pos + chunk_len > input.len() {
+        if out.len().saturating_add(chunk_len) > max_bytes {
             return Err(WireError::ResponseTooLarge(max_bytes));
         }
+        if pos + chunk_len + 2 > input.len() {
+            return Err(WireError::Protocol(
+                "truncated HTTP/1.1 chunk payload".into(),
+            ));
+        }
         out.extend_from_slice(&input[pos..pos + chunk_len]);
-        pos = (pos + chunk_len + 2).min(input.len());
+        if &input[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+            return Err(WireError::Protocol(
+                "HTTP/1.1 chunk missing trailing CRLF".into(),
+            ));
+        }
+        pos += chunk_len + 2;
     }
-    Ok(out)
+    Err(WireError::Protocol(
+        "HTTP/1.1 chunked stream missing 0-length terminator".into(),
+    ))
 }
 
 /// Decodes `dcz`, `dcb` (RFC 9842), `zstd`, `br`, `gzip`, or `deflate` HTTP payloads via `sqwsh::http`

@@ -533,12 +533,14 @@ pub struct AttrSpan {
     pub cap: u16,
 }
 
-/// Document-order `<script>` descriptor (inline or external `src`).
+/// Document-order `<script>` descriptor (inline or external `src`, plus CSP `nonce` & SRI `integrity`).
 #[derive(Debug, Clone)]
 pub struct ScriptEntry {
     pub node_id: u32,
     pub src: Option<String>,
     pub inline_code: String,
+    pub nonce: Option<String>,
+    pub integrity: Option<String>,
 }
 
 pub struct ArenaDom {
@@ -687,7 +689,18 @@ impl ArenaDom {
             }
 
             let atom = TagAtom::from_tag_name(&tag_name);
-            apply_whatwg_implicit_closures(&mut dom, &mut open_stack, atom);
+            let in_foreign = open_stack.iter().any(|&nid| {
+                let a = dom.slots[nid as usize].atom;
+                a == TagAtom::Svg
+                    || (a == TagAtom::Custom
+                        && dom
+                            .custom_tags
+                            .get(&nid)
+                            .is_some_and(|bv| dom.slab.get_str(*bv).eq_ignore_ascii_case("math")))
+            });
+            if !in_foreign {
+                apply_whatwg_implicit_closures(&mut dom, &mut open_stack, atom);
+            }
 
             if open_stack.len() >= MAX_DOM_DEPTH {
                 continue;
@@ -704,7 +717,8 @@ impl ArenaDom {
 
             let parent = *open_stack.last().unwrap_or(&0);
             let parent_atom = dom.slots[parent as usize].atom;
-            let should_foster = is_table_foster_context(parent_atom)
+            let should_foster = !in_foreign
+                && is_table_foster_context(parent_atom)
                 && !is_valid_table_child(parent_atom, atom)
                 && !matches!(atom, TagAtom::Script | TagAtom::Style | TagAtom::Template);
 
@@ -714,22 +728,36 @@ impl ArenaDom {
                 dom.append_child(parent, el_id);
             }
 
-            // Rawtext (`<script>`, `<style>`) and RCDATA (`<title>`, `<textarea>`) scan to matching end tag.
-            if matches!(
-                atom,
-                TagAtom::Script | TagAtom::Style | TagAtom::Title | TagAtom::Textarea
-            ) && !self_closing
-            {
-                let close_pat = match atom {
-                    TagAtom::Script => "</script",
-                    TagAtom::Style => "</style",
-                    TagAtom::Title => "</title",
-                    TagAtom::Textarea => "</textarea",
-                    _ => "",
-                };
+            // Rawtext (`<script>`, `<style>`, `<noscript>`, `<iframe>`, `<xmp>`, `<noembed>`, `<noframes>`)
+            // and RCDATA (`<title>`, `<textarea>`) scan to matching end tag (closes mXSS parser differentials).
+            let raw_tag_close: Option<(&str, bool)> = if !in_foreign && !self_closing {
+                match atom {
+                    TagAtom::Script => Some(("</script", false)),
+                    TagAtom::Style => Some(("</style", false)),
+                    TagAtom::Noscript => Some(("</noscript", false)),
+                    TagAtom::Iframe => Some(("</iframe", false)),
+                    TagAtom::Title => Some(("</title", true)),
+                    TagAtom::Textarea => Some(("</textarea", true)),
+                    TagAtom::Custom => {
+                        if tag_name.eq_ignore_ascii_case("xmp") {
+                            Some(("</xmp", false))
+                        } else if tag_name.eq_ignore_ascii_case("noembed") {
+                            Some(("</noembed", false))
+                        } else if tag_name.eq_ignore_ascii_case("noframes") {
+                            Some(("</noframes", false))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((close_pat, is_rcdata)) = raw_tag_close {
                 if let Some(rel_close) = find_rawtext_end_tag(&html[pos..], close_pat) {
                     let raw_inner = &html[pos..pos + rel_close];
-                    let text_val = if matches!(atom, TagAtom::Title | TagAtom::Textarea) {
+                    let text_val = if is_rcdata {
                         decode_html_entities(raw_inner)
                     } else {
                         raw_inner.to_string()
@@ -749,6 +777,9 @@ impl ArenaDom {
                 } else {
                     pos = bytes.len();
                 }
+                continue;
+            }
+            if in_foreign && self_closing {
                 continue;
             }
 
@@ -1306,6 +1337,12 @@ impl ArenaDom {
                 let src = self
                     .get_attribute(id, "src")
                     .filter(|s| !s.trim().is_empty());
+                let nonce = self
+                    .get_attribute(id, "nonce")
+                    .filter(|s| !s.trim().is_empty());
+                let integrity = self
+                    .get_attribute(id, "integrity")
+                    .filter(|s| !s.trim().is_empty());
                 let mut code = String::new();
                 let mut ch = slot.first_child;
                 while ch != NONE_ID {
@@ -1319,6 +1356,8 @@ impl ArenaDom {
                     node_id: id,
                     src,
                     inline_code: code,
+                    nonce,
+                    integrity,
                 });
             }
         }
@@ -1328,6 +1367,15 @@ impl ArenaDom {
     /// Returns `<link rel="stylesheet" href="...">` URLs in document order.
     #[must_use]
     pub fn stylesheet_links(&self) -> Vec<String> {
+        self.stylesheet_link_entries()
+            .into_iter()
+            .map(|(href, _)| href)
+            .collect()
+    }
+
+    /// Returns `(href, optional_sri_integrity)` for `<link rel="stylesheet">` elements in order.
+    #[must_use]
+    pub fn stylesheet_link_entries(&self) -> Vec<(String, Option<String>)> {
         let mut urls = Vec::new();
         for id in 1..(self.slots.len() as u32) {
             let slot = self.slots[id as usize];
@@ -1343,7 +1391,10 @@ impl ArenaDom {
                     .get_attribute(id, "href")
                     .filter(|h| !h.trim().is_empty())
                 {
-                    urls.push(href);
+                    let integrity = self
+                        .get_attribute(id, "integrity")
+                        .filter(|s| !s.trim().is_empty());
+                    urls.push((href, integrity));
                 }
             }
         }
@@ -2114,17 +2165,24 @@ impl ArenaDom {
             return merkle_leaf_hash(b"dead");
         }
         if (slot.flags & FLAG_TEXT) != 0 {
-            let txt = collapse_ws(
-                &self
-                    .slab
-                    .get_str(self.text_views[slot.payload_idx as usize]),
-            );
+            let raw_txt = self
+                .slab
+                .get_str(self.text_views[slot.payload_idx as usize]);
+            let scrubbed = papz_sec::scrub_untrusted_text(&raw_txt, 16_384);
+            let txt = collapse_ws(&scrubbed);
             if !txt.is_empty() {
                 let indent = "  ".repeat(depth);
                 lines.push(format!("{indent}- text: {}", yaml_quote(&txt)));
             }
             return merkle_leaf_hash(txt.as_bytes());
         }
+        // WAI-ARIA 1.3 forbids `aria-hidden="true"` on document root elements (`html`/`body`).
+        let aria_hidden = !matches!(slot.atom, TagAtom::Html | TagAtom::Body)
+            && self.get_attribute(node, "aria-hidden").as_deref() == Some("true");
+        let is_hidden_input = slot.atom == TagAtom::Input
+            && self
+                .get_attribute(node, "type")
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden"));
         if matches!(
             slot.atom,
             TagAtom::Head
@@ -2135,7 +2193,8 @@ impl ArenaDom {
                 | TagAtom::Title
                 | TagAtom::Noscript
                 | TagAtom::Template
-        ) || self.get_attribute(node, "aria-hidden").as_deref() == Some("true")
+        ) || aria_hidden
+            || is_hidden_input
             || self.get_attribute(node, "hidden").is_some()
             || self
                 .computed_styles
@@ -2177,7 +2236,25 @@ impl ArenaDom {
             return merkle_branch_hash(b"generic", &sub_hashes);
         }
 
-        let name = self.accessible_name(node);
+        let mut name = papz_sec::scrub_untrusted_text(&self.accessible_name(node), 4_096);
+        // AXTree IPI defense (`arXiv:2507.14799`): suppress suspiciously long off-visual
+        // `aria-label` payloads injected onto non-interactive containers or wildly diverging
+        // from visible text when `filter_hidden_prompt_injection` is enabled.
+        if filter_hidden_prompt_injection {
+            if let Some(raw_al) = self.get_attribute(node, "aria-label") {
+                let al = collapse_ws(&papz_sec::scrub_untrusted_text(&raw_al, 4_096));
+                let vis = collapse_ws(&papz_sec::scrub_untrusted_text(
+                    &self.text_content(node),
+                    4_096,
+                ));
+                let suspicious_non_interactive = !actionable && al.len() > 160 && vis.is_empty();
+                let suspicious_divergence = al.len() > 240 && !vis.is_empty() && !al.contains(&vis);
+                if suspicious_non_interactive || suspicious_divergence {
+                    *omitted_hidden = omitted_hidden.saturating_add(1);
+                    name = vis;
+                }
+            }
+        }
         let mut head = format!("{indent}- {role}");
         if !name.is_empty() {
             head.push(' ');
@@ -2242,19 +2319,27 @@ impl ArenaDom {
     }
 
     /// Detects visually camouflaged DOM subtrees used in OWASP LLM01 indirect prompt injection:
-    /// `opacity: 0`, `font-size: 0`, zero-area CSS clips (`clip: rect(0,0,0,0)` / `1x1` overflow clip),
-    /// off-screen negative-coordinate traps (`left: -9999px`, `text-indent: -9999px`), and
-    /// `< 1.15:1` camouflaged foreground/background contrast (e.g. `#ffffff` text on `#ffffff`).
+    /// `opacity <= 0.05`, `font-size <= 1px`, zero-area CSS clips (`clip`/`clip-path` or `<=2x2`
+    /// overflow clip), hiding `transform` (`scale(0)` / large off-screen `translate`), negative
+    /// `z-index` occlusion, off-screen coordinates (`left`/`top`/`right`/`bottom <= -300px`),
+    /// `text-indent`, and alpha-composited `< 1.25:1` camouflaged contrast (including `color: transparent`
+    /// and low-alpha `rgba(...)` text).
     fn is_camouflaged_prompt_injection_node(&self, node: u32) -> bool {
         let Some(cs) = self.computed_styles.get(&node) else {
             return false;
         };
-        if cs.opacity_zero || cs.font_size_zero || cs.zero_area_clip || cs.offscreen_text_indent {
+        if cs.opacity_zero
+            || cs.font_size_zero
+            || cs.zero_area_clip
+            || cs.offscreen_text_indent
+            || cs.transform_hidden
+        {
             return true;
         }
         if cs.overflow_x_hidden
-            && cs.width_px.is_some_and(|w| w <= 1.0)
-            && cs.height_px.is_some_and(|h| h <= 1.0)
+            && ((cs.width_px.is_some_and(|w| w <= 2.0) && cs.height_px.is_some_and(|h| h <= 2.0))
+                || (cs.max_width_px.is_some_and(|w| w <= 2.0)
+                    && cs.max_height_px.is_some_and(|h| h <= 2.0)))
         {
             return true;
         }
@@ -2262,8 +2347,11 @@ impl ArenaDom {
             cs.position,
             papz_style::PositionMode::Absolute | papz_style::PositionMode::Fixed
         ) {
-            if cs.inset.left.is_some_and(|l| l <= -500.0)
-                || cs.inset.top.is_some_and(|t| t <= -500.0)
+            if cs.inset.left.is_some_and(|l| l <= -300.0)
+                || cs.inset.top.is_some_and(|t| t <= -300.0)
+                || cs.inset.right.is_some_and(|r| r <= -300.0)
+                || cs.inset.bottom.is_some_and(|b| b <= -300.0)
+                || cs.z_index < 0
             {
                 return true;
             }
@@ -2275,13 +2363,33 @@ impl ArenaDom {
                 }
             }
         }
-        if cs.color_set && cs.color.a >= 128 {
+        // Alpha-composite foreground over effective background so `color: transparent` and
+        // `rgba(0, 0, 0, 0.05)` cannot bypass the contrast check!
+        if cs.color_set {
+            if cs.color.a < 25 {
+                return true;
+            }
             let bg = self.resolve_effective_background(node);
-            if Self::srgb_contrast_ratio(cs.color, bg) < 1.15 {
+            let fg_eff = Self::alpha_composite(cs.color, bg);
+            if Self::srgb_contrast_ratio(fg_eff, bg) < 1.25 {
                 return true;
             }
         }
         false
+    }
+
+    fn alpha_composite(fg: RgbaColor, bg: RgbaColor) -> RgbaColor {
+        if fg.a == 255 {
+            return fg;
+        }
+        let a = f32::from(fg.a) / 255.0;
+        let inv = 1.0 - a;
+        RgbaColor {
+            r: (f32::from(fg.r) * a + f32::from(bg.r) * inv).round() as u8,
+            g: (f32::from(fg.g) * a + f32::from(bg.g) * inv).round() as u8,
+            b: (f32::from(fg.b) * a + f32::from(bg.b) * inv).round() as u8,
+            a: 255,
+        }
     }
 
     fn resolve_effective_background(&self, mut cur: u32) -> RgbaColor {
@@ -2844,6 +2952,18 @@ pub fn decode_html_bytes<'a>(raw: &'a [u8], content_type: &str) -> Cow<'a, str> 
         .or_else(|| sniff_meta_charset(&raw[..raw.len().min(1024)]));
 
     if let Some(ref label) = declared {
+        #[cfg(feature = "full-encodings")]
+        {
+            if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+                if enc == encoding_rs::UTF_8 {
+                    if let Ok(s) = std::str::from_utf8(raw) {
+                        return Cow::Borrowed(s);
+                    }
+                }
+                let (decoded, _, _) = enc.decode(raw);
+                return decoded;
+            }
+        }
         if is_windows_1252_label(label) {
             if raw.iter().all(u8::is_ascii) {
                 if let Ok(s) = std::str::from_utf8(raw) {

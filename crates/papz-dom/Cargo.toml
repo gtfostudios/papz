@@ -7,7 +7,12 @@ repository.workspace = true
 publish = false
 description = "#![forbid(unsafe_code)] 16-byte German ByteView strings, 32-byte u32 Arena DOM with generational handles, SoA side tables, SWAR HTML5 parser, selector engine, and BLAKE3 Merkle ARIA distiller"
 
+[features]
+default = ["full-encodings"]
+full-encodings = ["dep:encoding_rs"]
+
 [dependencies]
+encoding_rs = { version = "0.8", optional = true }
 papz-layout = { path = "../papz-layout" }
 papz-math = { path = "../papz-math" }
 papz-sec = { path = "../papz-sec" }
