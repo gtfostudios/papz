@@ -1,0 +1,12 @@
+[package]
+name = "papz-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "#![forbid(unsafe_code)] Taffy Block/Flexbox/Grid over u32 Arena, PLDI 2025 Spineless dirty-root min-heap, clean-room SFNT font metrics, and 64-byte image dimension probing for papz"
+
+[dependencies]
+papz-style = { path = "../papz-style" }
+taffy = { version = "0.17", default-features = false, features = ["std", "block_layout", "flexbox", "flexbox_balance", "grid", "content_size", "calc"] }

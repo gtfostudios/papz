@@ -1,0 +1,15 @@
+[package]
+name = "papz-sec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "#![forbid(unsafe_code)] constant-time equality, BLAKE3 Merkle subtree hashing, atomic file swaps, and control-character scrubbing for papz"
+
+[dependencies]
+blake3 = "1"
+subtle = "2"
+
+[dev-dependencies]
+tempfile = "3"

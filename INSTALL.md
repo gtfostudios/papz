@@ -2,11 +2,15 @@
 
 `papz` compiles to a single native binary with zero Node.js or Python runtime dependencies.
 
+[README](README.md) | [Configuration](CONFIGURATION.md) | [Benchmarks](BENCHMARKS.md) | [Testing](TESTING.md) | [Compatibility](COMPATIBILITY.md) | [Standards](docs/standards/STANDARDS_MATRIX.md) | [Built-In Engine](docs/architecture/BUILTIN_ENGINE.md) | [Security](SECURITY.md)
+
 ## Prerequisites
 
 - **Rust toolchain:** 1.80+ (`cargo`, `rustc`)
-- **At least one browser binary:** Chromium, Google Chrome, `chrome-headless-shell`, Microsoft Edge, Firefox, WebKit (`WebKitWebDriver` / `safaridriver`), or Servo (`servoshell`)
-- **Optional:** `ffmpeg` on `PATH` for `.mp4`/`.webm` screencast video recording; a C compiler (`cc`) only if building the default embedded `quickjs` feature
+- **Browser engine:**
+  - `v0.1.1`: At least one external browser binary (Chromium, Google Chrome, `chrome-headless-shell`, Microsoft Edge, Firefox, WebKit `WebKitWebDriver`/`safaridriver`, or Servo `servoshell`), or a paired Chrome tab via `papz relay`.
+  - `v0.2.0` (`--browser builtin`): Zero external browser binary required for headless browsing, ES2023 scripts, ARIA snapshots, layout/a11y audits, screenshots, and vector PDFs.
+- **Optional:** `ffmpeg` on `PATH` for `.mp4`/`.webm` screencast video recording; a C compiler (`cc`) only when building the default embedded `quickjs` feature.
 
 ## Quick Install
 
@@ -21,7 +25,7 @@ bash install.sh
 ## Cargo Build Profiles
 
 ```bash
-# Default build: all 4 browser engines + QuickJS-ng script sandbox + extension relay (~6 to 7 MB)
+# Default build: all browser backends + QuickJS-ng script sandbox + extension relay (~6.8 to 7.6 MB)
 cargo build --release
 
 # Pure-Rust build: no C compiler needed (omits QuickJS-ng and relay)
@@ -39,7 +43,7 @@ papz doctor --json
 papz doctor --browser firefox
 ```
 
-If your browser lives in a non-standard path, pass `--executable-path /path/to/browser` or set it in `papz.config.json` (see [config/papz.example.json](config/papz.example.json)).
+If an external browser lives in a non-standard path, pass `--chromium /path/to/browser` (or `--firefox`, `--webkit`, `--servo`) or configure `executable_path` in `papz.toml` (see [CONFIGURATION.md](CONFIGURATION.md) and [config/papz.example.toml](config/papz.example.toml)).
 
 ## Configuring MCP Clients
 
@@ -61,7 +65,7 @@ Add `papz` to your client's `mcp_config.json`:
 
 To enable sandboxed multi-step ES2023 scripts (`browser_run_code` and `browser_api_search`) alongside the classic tools, include `script` in `--caps`.
 
-For a **2-tool Code Mode** profile (~450 tokens upfront instead of ~4.5k to 10.5k tokens), pass `--mode code` (or set `PAPZ_MODE=code`, `"mode": "code"` in `papz.config.json`, or `--caps code-only`):
+For a **2-tool Code Mode** profile (~381 tokens upfront instead of ~5.5k to 10.7k tokens), pass `--mode code` (or set `PAPZ_MODE=code`, `mode = "code"` in `papz.toml`, or `--caps code-only`):
 
 ```json
 {

@@ -1,0 +1,14 @@
+[package]
+name = "papz-dom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "#![forbid(unsafe_code)] 16-byte German ByteView strings, 32-byte u32 Arena DOM with generational handles, SoA side tables, SWAR HTML5 parser, selector engine, and BLAKE3 Merkle ARIA distiller"
+
+[dependencies]
+papz-layout = { path = "../papz-layout" }
+papz-math = { path = "../papz-math" }
+papz-sec = { path = "../papz-sec" }
+papz-style = { path = "../papz-style" }

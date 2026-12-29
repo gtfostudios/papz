@@ -4,43 +4,39 @@ All notable changes to `papz` are documented here.
 
 ---
 
-## [Unreleased]
+## [0.2.0] (2026-12-29)
 
 ### Added
-- **Opt-in 2-Tool Code Mode Profile (`--mode code` / `--caps code-only` / `PAPZ_MODE=code`):** Exposes only `browser_api_search` and `browser_run_code` in `tools/list` (1,523 bytes vs. 42,907 bytes for the full 87-tool catalog, a 96.5% Turn-1 schema reduction), while preserving full Classic `@playwright/mcp` compatibility as the default (`--mode classic`).
-- **On-Demand API Discovery (`browser_api_search`, `script` capability):** Read-only static catalog search over all 24 `page.*` sandbox methods with keyword and category filtering (`navigation`, `inspect`, `input`, `audit`, `tabs`, `network`) and `--read-only` awareness.
-- **Expanded QuickJS-ng `page.*` Runtime (12 -> 24 async methods):** Added `page.snapshotDiff`, `page.auditA11y`, `page.auditLayout`, `page.annotate`, `page.waitFor`, `page.pressKey`, `page.selectOption`, `page.resize`, `page.tabs`, `page.consoleMessages`, `page.networkRequests`, and `page.close`, backed by shared Rust audit and annotation engines so full multi-viewport QA sweeps execute in 1 MCP round-trip.
-- **Live Integration Suite (`tests/code_mode_integration.rs`):** Verifies the 2-tool `tools/list` payload cap, `browser_api_search` filtering, single-turn 15-step Chromium QA sweep, 8 KB spillback truncation, and untrusted-page exception framing.
+- **In-Process Zero-Copy Rust Headless Browser (`--browser builtin`, `BrowserKind::Builtin`):** Compiled a clean-room, demand-driven 3-stage headless browser directly into `papz` across 9 `#![forbid(unsafe_code)]` workspace crates (`papz-math`, `papz-net`, `papz-sec`, `papz-wire`, `papz-dom`, `papz-style`, `papz-layout`, `papz-paint`, `papz-builtin`). Auto-selects `builtin` when no external browser binary is installed on the host.
+  - **Stage 1 (`papz-wire`, `papz-dom`, `papz-builtin`):** Pooled HTTP/1.1 + TLS 1.3 (`rustls` `aws-lc-rs`) ALPN `h2` (clean-room RFC 9113 HTTP/2 + RFC 7541 HPACK), 16-shard wire DNS cache, zero-dep IDNA2008 Punycode, RFC 6265 cookies, bounded RFC 9111 HTTP cache, `sqwsh` `zstd`/`br`/`gzip` + RFC 9842 `dcz`/`dcb` shared-dictionary decompression, pluggable `StorageBackend` (`InMemoryStorageBackend` + persistent `FsstDiskCacheBackend`), 16-byte German Strings (`ByteView`), 32-byte `NodeSlot` `u32` Arena DOM with generational handles and WHATWG rawtext/RCDATA/optional-tag/table-foster-parenting quirks, BLAKE3 Merkle ARIA YAML snapshot distiller, and a persistent per-tab QuickJS-ng worker thread with lazy DOM reflection, bubbling `EventTarget`, `MutationObserver`, external `<link rel="stylesheet">` and `<script src>` loading, in-page `fetch()`, and SSRF-validated `tokio-tungstenite` `WebSocket`s.
+  - **Stage 2 (`papz-style`, `papz-layout`):** Scoped CSS specificity sorter, `--var` custom properties, `@media` evaluator, stack `AncestorBloom` selector filter (`>`, `+`, `~`, `:nth-child`), clean-room SFNT (`head`/`hhea`/`hmtx`/`cmap`) typography metrics, 64-byte PNG/GIF/WebP/JPEG header dimension probing (`0` RGBA decode RAM), and `taffy 0.17` Block/Flexbox/Grid over `u32` Arena slots invalidated by a PLDI 2025 *Spineless Traversal* depth-ordered dirty min-heap.
+  - **Stage 3 (`papz-paint`):** On-demand `64x64` dirty-tile RGBA framebuffer with SWAR row-hash deduplication, Set-of-Mark (`browser_annotate`) overlays, `sqwsh` zlib lossless PNG encoding, `8x8` structural SSIM diffing, WCAG 2.1 contrast math, and selectable vector PDF 1.7 (`BT`/`Tf`/`Td`/`Tj`/`ET`) output.
+- **Opt-In 2-Tool Code Mode Profile (`--mode code` / `--caps code-only` / `PAPZ_MODE=code`):** Exposes only `browser_api_search` and `browser_run_code` in `tools/list` (`1,523` bytes vs. `42,907` bytes for the full 87-tool catalog, a `96.5%` Turn-1 schema reduction) backed by 24 async `page.*` methods.
+- **Offline HTML5/CSS/Taffy Conformance & Built-In Integration Suites (`tests/html5_conformance.rs`, `tests/builtin_integration.rs`):** Deterministic offline conformance vectors plus live standalone Classic MCP and `--mode code` integration tests requiring zero external browser binaries.
+- **Benchmarks (`BENCHMARKS.md`, `TESTING.md`):** Measured `2.31 ms` MCP cold start (`4.45 MiB` idle `Pss`), `2.38 ms` cold navigation + ARIA snapshot (`8.14 MiB Pss`, **27x less physical RAM** and **119x faster** than headless Chromium), `3.58 ms` PNG screenshot (`8.45 MiB Pss`), and **`17.41 MiB Pss` combined across 16 parallel active tabs** (`48.16 ms` total).
+
+### Changed
+- **TOML v1.1 Configuration (`papz.toml`, `papz-qa.toml`, `toml = "1"`):** Migrated `papz` and QA project configuration files from JSON to validated TOML v1.1 ([CONFIGURATION.md](CONFIGURATION.md), [config/papz.example.toml](config/papz.example.toml)), while keeping strict RFC 8259 JSON for MCP/CDP/WebDriver wire protocols.
+- **Unified Multi-Engine Tool & QA Dispatch (`crates/papz`):** Migrated `find`, `verify`, `mouse`, `keyboard`, `snapshot`, `console`, `network` (including HAR 1.2 export), and `qa.rs` onto `Arc<dyn BrowserEngine>` with native zero-JSON snapshot and bounding-box fast paths.
+- **Dual Licensing (`MIT OR Apache-2.0`):** Dual-licensed `papz` under `MIT OR Apache-2.0` ([LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE)) across `Cargo.toml`, `packaging/nfpm.yaml`, and documentation.
 
 ### Security
-- **MAESTRO Code Mode Hardening (`src/security.rs`, `src/script.rs`, `src/tools/script.rs`):** Enforced a default 8 KB output cap (`maxBytes`, default `8192`) on `browser_run_code` with safe `outputDir` JSON spillback so large script returns cannot blow up agent context, and added `wrap_untrusted_page_error()` to strip control characters, cap length, and wrap page-originated or script-thrown exceptions in `[UNTRUSTED_PAGE_EXCEPTION ...]` markers to mitigate exception-mediated prompt injection.
+- **Connect-Time DNS-Rebinding SSRF Defense (`papz-net`, `papz-wire`):** Canonicalizes IPv4-mapped IPv6 (`::ffff:...`) and validates all resolved socket addresses (including cached 16-shard DNS entries and `ws://`/`wss://` WebSocket upgrades) at connect time when `block_private_networks` is enabled.
+- **MAESTRO Code Mode Hardening (`security.rs`, `script.rs`, `tools/script.rs`):** Enforced a default `8 KiB` output cap (`maxBytes`) on `browser_run_code` with safe `outputDir` JSON spillback, plus `wrap_untrusted_page_error()` control/bidi scrubbing and `[UNTRUSTED_PAGE_EXCEPTION ...]` framing.
 
 ## [0.1.1] (2026-12-26)
 
 ### Added
-- **Startup `storageState` & Sandbox Env Parity (mirrors `microsoft/playwright-mcp#1923` & `#1862`):** Added `browser.contextOptions.storageState`, `--storage-state`, `PAPZ_STORAGE_STATE` / `PLAYWRIGHT_MCP_STORAGE_STATE` startup hydration (sandboxed via `resolve_safe_read_path` with `Page.addScriptToEvaluateOnNewDocument` origin `localStorage` replay), plus `--no-sandbox` / `PLAYWRIGHT_MCP_SANDBOX=false` launch-arg parity.
+- **Startup `storageState` & Sandbox Env Parity (mirrors `microsoft/playwright-mcp#1923` & `#1862`):** Added `browser.contextOptions.storageState`, `--storage-state`, `PAPZ_STORAGE_STATE` / `PLAYWRIGHT_MCP_STORAGE_STATE` startup hydration, plus `--no-sandbox` / `PLAYWRIGHT_MCP_SANDBOX=false` launch-arg parity.
 
 ### Security
-- **Dangling Symlink Sandbox Escape (`src/security.rs`, mirrors `microsoft/playwright#44825` / `#44828` in `playwright-mcp v0.0.88`):** Updated `canonicalize_with_tail` to inspect `symlink_metadata` and resolve symlink targets (including dangling symlinks and symlinked directories) with a 40-hop fail-closed cycle guard before checking allowed roots and sensitive-file denylists. Added `security::tests::blocks_dangling_symlinks_escaping_sandbox`.
-- **RustSec Advisory Audit (`rustsec/advisory-db` @ `bc59f0e1a`):** Verified `cargo audit` across all 102 dependencies (`0` vulnerabilities, `0` warnings).
+- **Dangling Symlink Sandbox Escape (`security.rs`, mirrors `microsoft/playwright#44825` / `#44828`):** Updated `canonicalize_with_tail` to resolve symlink targets (including dangling symlinks and symlinked directories) with a 40-hop fail-closed cycle guard before checking allowed roots and sensitive-file denylists.
+- **RustSec Advisory Audit (`rustsec/advisory-db` @ `bc59f0e1a`):** Verified `cargo audit` across all dependencies (`0` vulnerabilities, `0` warnings).
 
 ## [0.1.0] (2026-12-25)
 
 Initial pre-1.0 release.
 
 ### Added
-- **Native Rust MCP browser automation server (`papz`):** Single 6 to 7 MB binary with zero Node.js runtime, drop-in compatible with `@playwright/mcp` JSON configs and `--caps` flags, delivering 5.7 ms cold starts and ~8 MB idle driver RAM.
-- **Four native browser engine backends (`--browser chromium|firefox|webkit|servo`):**
-  - Chromium, Chrome, and Edge via direct Chrome DevTools Protocol (CDP), including cross-origin iframes (OOPIF), open Shadow DOM clicks, and renderer crash recovery.
-  - Firefox via direct W3C WebDriver BiDi (no `geckodriver`).
-  - WebKit / Safari (`WebKitWebDriver`, `WPEWebDriver`, macOS `safaridriver`) and Rust-native Servo (`servoshell`) via pure-Tokio W3C WebDriver HTTP/1.1.
-- **86 MCP tools across 9 capability groups:**
-  - Core navigation, tabs, input, ARIA snapshots with token-saving `diff: true` and `maxChars`, console/network logs, cookies/localStorage/sessionStorage, PDF export, request routing, W3C HAR 1.2 export, coordinate mouse vision tools, element/text assertions, Chrome/Perfetto tracing, optional `ffmpeg` screencast video with chapters and click indicators, and headless Set-of-Mark visual annotations (`browser_annotate`).
-  - Built-in WCAG 2.1 AA contrast and ARIA audits (`browser_audit_a11y`) and responsive overflow/clipping/tap-target checks (`browser_audit_layout`).
-- **Authenticated loopback relay and MV3 Chrome extension (`papz relay`, `papz pair`, `--relay`, `extension/`):**
-  - One-time 8-character Crockford Base32 pairing codes (10-minute TTL, 5-attempt lockout), CSWSH `Origin` validation, constant-time Bearer auth, `0600` atomic state persistence, and per-tab Read-Only locks enforced on both sides.
-- **Sandboxed QuickJS-ng multi-step script engine (`browser_run_code`, `--caps script`):**
-  - Embedded ES2023 async `page.*` runner with 32 MiB heap cap, 512 KiB stack cap, bytecode interrupt timeouts, persistent host-side `state` mirror, and zero host filesystem or network APIs.
-- **7 standalone headless QA CLI commands:** `doctor`, `shot`, `a11y`, `visual-regression`, `responsive-audit`, `relay`, `pair`.
-- **Security and modular builds:** Fail-closed `--read-only` and `--allow-domains` guardrails, canonical symlink and credential-denylist filesystem sandboxing, URL scheme allowlisting, and optional Cargo features (`default = ["quickjs", "relay"]`; `--no-default-features` builds pure Rust without a C compiler).
-- **Documentation and packaging:** MIT License, commented `config/papz.example.json`, `install.sh`, `BENCHMARKS.md`, `COMPATIBILITY.md`, `INSTALL.md`, `SECURITY.md`, and `TODO.md`.
+- **Native Rust MCP browser automation server (`papz`):** Drop-in compatible with `@playwright/mcp` configs and `--caps` flags, driving Chromium (direct CDP), Firefox (direct W3C WebDriver BiDi), WebKit (`WebKitWebDriver`/`safaridriver`), and Servo (`servoshell`).
+- **86 MCP tools + 7 standalone QA CLI commands + Authenticated MV3 Chrome Extension Relay (`papz relay`, `papz pair`, `extension/`).**

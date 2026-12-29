@@ -1,0 +1,56 @@
+# papz TOML v1.1 example configuration
+# Copy to ./papz.toml, ~/.config/papz/config.toml, or pass --config /path/to/papz.toml
+
+mode = "classic"              # "classic" (87 MCP tools) or "code" (2-tool QuickJS-ng profile)
+capabilities = [
+    "storage",
+    "pdf",
+    "network",
+    "vision",
+    "testing",
+    "devtools",
+    "script",
+]
+output_dir = "/tmp/papz"
+save_trace = false
+
+[browser]
+# "builtin" (in-process zero-copy Rust browser, v0.2 target default),
+# or external: "chromium", "firefox", "webkit", "servo"
+engine = "builtin"
+headless = true
+viewport = {
+    width = 1280,
+    height = 900,
+    device_scale_factor = 1.0,
+}
+navigation_timeout_ms = 30_000
+action_timeout_ms = 10_000
+
+[builtin]
+# Demand-driven stage limits for the in-process Rust browser engine (v0.2)
+arena_cap_mib = 64
+js_heap_cap_mib = 32
+js_stack_cap_kib = 512
+js_timeout_ms = 15_000
+http_cache_ram_mib = 16
+http_max_response_bytes = 16_777_216
+block_ads_and_trackers = true
+enable_http2 = true
+enable_shared_dictionaries = true  # RFC 9842 dcz / dcb
+
+[security]
+read_only = false
+read_only_allow_eval = false
+allow_domains = []            # e.g. ["example.com", "*.example.com", "localhost"]
+allow_file_urls = false
+allow_unrestricted_file_access = false
+block_private_networks = false # set true on public-facing fetch/scrape agents
+
+[qa]
+base_url = "http://localhost:3000"
+routes = [
+    "/",
+    "/login",
+]
+concurrency = 4

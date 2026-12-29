@@ -1,0 +1,1053 @@
+//! In-process demand-driven zero-copy Rust browser engine (`papz-builtin`).
+//!
+//! - Stage 1 (Always-on): `papz-wire` HTTP/1.1 + ALPN HTTP/2 + `sqwsh` `dcz`/`dcb`/`zstd`/`br`
+//!   + `papz-dom` `u32` Arena & 16B `ByteView` + persistent per-tab QuickJS-ng (`rquickjs`) worker
+//!     with `fetch()` & `WebSocket` + zero-JSON native ARIA YAML snapshots.
+//! - Stage 2 (On-demand): CSS specificity/custom-var/`@media` cascade + `TaffyArenaTree`
+//!   Block/Flexbox/Grid + SFNT typography metrics + 64-byte image header probes (`0` RGBA buffers).
+//! - Stage 3 (On-demand): `64x64` dirty-tile RGBA PNG rasterizer & selectable vector PDF 1.7 emitter.
+
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "quickjs")]
+mod js_worker;
+
+use anyhow::{anyhow, Result};
+#[cfg(feature = "quickjs")]
+use js_worker::TabJsWorker;
+use papz_dom::{ArenaDom, TagAtom, NONE_ID};
+use papz_layout::probe_image_dimensions;
+use papz_paint::{render_selectable_pdf, PaintCommand, TileFramebuffer};
+use papz_style::RgbaColor;
+use papz_wire::{resolve_url, StoredCookie, WireClient, WireClientConfig, WireExchangeRecord};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct BuiltinConfig {
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub max_dom_nodes: u32,
+    pub js_heap_cap_bytes: usize,
+    pub js_stack_cap_bytes: usize,
+    pub js_timeout: Duration,
+    pub wire: WireClientConfig,
+}
+
+impl Default for BuiltinConfig {
+    fn default() -> Self {
+        Self {
+            viewport_width: 1280,
+            viewport_height: 900,
+            max_dom_nodes: 500_000,
+            js_heap_cap_bytes: 32 * 1024 * 1024,
+            js_stack_cap_bytes: 512 * 1024,
+            js_timeout: Duration::from_secs(15),
+            wire: WireClientConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct JsEvalResult {
+    pub value: Option<Value>,
+    pub undefined: bool,
+    pub description: Option<String>,
+    pub exception: Option<String>,
+    pub console_logs: Vec<(String, String)>,
+}
+
+pub(crate) struct TabDocState {
+    pub(crate) url: String,
+    pub(crate) title: String,
+    pub(crate) viewport_w: u32,
+    pub(crate) viewport_h: u32,
+    pub(crate) layout_dirty: bool,
+    pub(crate) focused_node: Option<u32>,
+    pub(crate) history: Vec<String>,
+    pub(crate) history_idx: usize,
+    pub(crate) offline: bool,
+    pub(crate) dom: ArenaDom,
+    pub(crate) console_logs: Vec<(String, String)>,
+}
+
+impl TabDocState {
+    fn new(width: u32, height: u32, max_nodes: u32) -> Self {
+        Self {
+            url: "about:blank".to_string(),
+            title: String::new(),
+            viewport_w: width,
+            viewport_h: height,
+            layout_dirty: true,
+            focused_node: None,
+            history: vec!["about:blank".to_string()],
+            history_idx: 0,
+            offline: false,
+            dom: ArenaDom::parse_html(
+                "<!doctype html><html><head></head><body></body></html>",
+                max_nodes,
+            ),
+            console_logs: Vec::new(),
+        }
+    }
+
+    pub(crate) fn ensure_layout(&mut self) {
+        if self.layout_dirty {
+            self.dom.compute_layout(self.viewport_w, self.viewport_h);
+            self.layout_dirty = false;
+        }
+    }
+}
+
+struct BuiltinTab {
+    doc: Arc<Mutex<TabDocState>>,
+    #[cfg(feature = "quickjs")]
+    js_worker: Mutex<Option<TabJsWorker>>,
+}
+
+impl BuiltinTab {
+    fn new(width: u32, height: u32, max_nodes: u32) -> Self {
+        Self {
+            doc: Arc::new(Mutex::new(TabDocState::new(width, height, max_nodes))),
+            #[cfg(feature = "quickjs")]
+            js_worker: Mutex::new(None),
+        }
+    }
+
+    #[cfg(feature = "quickjs")]
+    fn reset_js_worker(&self) {
+        if let Ok(mut w) = self.js_worker.lock() {
+            *w = None;
+        }
+    }
+}
+
+pub struct BuiltinBrowser {
+    cfg: BuiltinConfig,
+    wire: Arc<WireClient>,
+    tabs: Mutex<HashMap<String, Arc<BuiltinTab>>>,
+    next_tab_id: AtomicU64,
+}
+
+impl BuiltinBrowser {
+    #[must_use]
+    pub fn new(cfg: BuiltinConfig) -> Self {
+        let wire = Arc::new(WireClient::new(cfg.wire.clone()));
+        Self {
+            cfg,
+            wire,
+            tabs: Mutex::new(HashMap::new()),
+            next_tab_id: AtomicU64::new(1),
+        }
+    }
+
+    #[must_use]
+    pub fn wire_client(&self) -> &Arc<WireClient> {
+        &self.wire
+    }
+
+    /// Drains recorded wire HTTP/data/cache exchanges since last poll for `TabState::network`.
+    #[must_use]
+    pub fn drain_network_exchanges(&self) -> Vec<WireExchangeRecord> {
+        self.wire.drain_exchanges()
+    }
+
+    /// Drains accumulated `console.{log,info,warn,error}` & uncaught JS error entries for `tab_id`.
+    #[must_use]
+    pub fn drain_console_logs(&self, tab_id: &str) -> Vec<(String, String)> {
+        let Some(tab) = self.get_tab(tab_id) else {
+            return Vec::new();
+        };
+        let Ok(mut doc) = tab.doc.lock() else {
+            return Vec::new();
+        };
+        std::mem::take(&mut doc.console_logs)
+    }
+
+    #[must_use]
+    pub fn version_string(&self) -> String {
+        format!("papz-builtin/{}", env!("CARGO_PKG_VERSION"))
+    }
+
+    pub fn create_tab(&self, width: u32, height: u32) -> String {
+        let id = format!(
+            "builtin-tab-{}",
+            self.next_tab_id.fetch_add(1, Ordering::Relaxed)
+        );
+        let w = if width > 0 {
+            width
+        } else {
+            self.cfg.viewport_width
+        };
+        let h = if height > 0 {
+            height
+        } else {
+            self.cfg.viewport_height
+        };
+        if let Ok(mut guard) = self.tabs.lock() {
+            guard.insert(
+                id.clone(),
+                Arc::new(BuiltinTab::new(w, h, self.cfg.max_dom_nodes)),
+            );
+        }
+        id
+    }
+
+    pub fn close_tab(&self, tab_id: &str) {
+        if let Ok(mut guard) = self.tabs.lock() {
+            guard.remove(tab_id);
+        }
+    }
+
+    pub fn ensure_tab_exists(&self, tab_id: &str) {
+        if let Ok(mut guard) = self.tabs.lock() {
+            guard.entry(tab_id.to_string()).or_insert_with(|| {
+                Arc::new(BuiltinTab::new(
+                    self.cfg.viewport_width,
+                    self.cfg.viewport_height,
+                    self.cfg.max_dom_nodes,
+                ))
+            });
+        }
+    }
+
+    fn get_tab(&self, tab_id: &str) -> Option<Arc<BuiltinTab>> {
+        self.ensure_tab_exists(tab_id);
+        self.tabs.lock().ok()?.get(tab_id).cloned()
+    }
+
+    pub fn set_viewport(&self, tab_id: &str, width: u32, height: u32) {
+        if let Some(tab) = self.get_tab(tab_id) {
+            if let Ok(mut doc) = tab.doc.lock() {
+                doc.viewport_w = width.clamp(64, 16_384);
+                doc.viewport_h = height.clamp(64, 16_384);
+                doc.layout_dirty = true;
+            }
+        }
+    }
+
+    pub fn set_media_emulation(
+        &self,
+        tab_id: &str,
+        is_print: Option<bool>,
+        dark_mode: Option<bool>,
+        reduced_motion: Option<bool>,
+    ) {
+        if let Some(tab) = self.get_tab(tab_id) {
+            if let Ok(mut doc) = tab.doc.lock() {
+                if let Some(p) = is_print {
+                    doc.dom.media.is_print = p;
+                }
+                if let Some(d) = dark_mode {
+                    doc.dom.media.dark_mode = d;
+                }
+                if let Some(r) = reduced_motion {
+                    doc.dom.media.reduced_motion = r;
+                }
+                doc.layout_dirty = true;
+            }
+        }
+    }
+
+    pub fn set_offline(&self, tab_id: &str, offline: bool) {
+        if let Some(tab) = self.get_tab(tab_id) {
+            if let Ok(mut doc) = tab.doc.lock() {
+                doc.offline = offline;
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn tab_metadata(&self, tab_id: &str) -> (String, String) {
+        let Some(tab) = self.get_tab(tab_id) else {
+            return ("about:blank".into(), String::new());
+        };
+        let Ok(doc) = tab.doc.lock() else {
+            return ("about:blank".into(), String::new());
+        };
+        (doc.url.clone(), doc.title.clone())
+    }
+
+    /// Stage-1 navigation: fetches document over `papz-wire`, builds `u32` Arena DOM,
+    /// loads `<link rel="stylesheet">` & 64-byte `<img>` header dimensions, resets the tab's
+    /// persistent QuickJS-ng worker, and runs `<script src>` + inline `<script>` in document order.
+    pub async fn navigate(
+        &self,
+        tab_id: &str,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<Option<String>> {
+        let tab = self
+            .get_tab(tab_id)
+            .ok_or_else(|| anyhow!("tab not found"))?;
+        let is_offline = tab.doc.lock().map(|d| d.offline).unwrap_or(false);
+        if is_offline && !url.starts_with("about:") && !url.starts_with("data:") {
+            return Ok(Some("net::ERR_INTERNET_DISCONNECTED".to_string()));
+        }
+
+        let resp = match self.wire.fetch("GET", url, &[], None, false, timeout).await {
+            Ok(r) => r,
+            Err(e) => return Ok(Some(e.to_string())),
+        };
+        let final_url = resp.final_url.clone();
+        let html = String::from_utf8_lossy(&resp.body);
+        let mut dom = ArenaDom::parse_html(&html, self.cfg.max_dom_nodes);
+
+        // 1. Fetch external `<link rel="stylesheet" href="...">` (bounded to 16 sheets).
+        let css_links = dom.stylesheet_links();
+        let sub_timeout = timeout.min(Duration::from_secs(5));
+        for href in css_links.into_iter().take(16) {
+            let css_url = resolve_url(&final_url, &href);
+            if let Ok(css_resp) = self
+                .wire
+                .fetch("GET", &css_url, &[], None, true, sub_timeout)
+                .await
+            {
+                if (200..300).contains(&css_resp.status) {
+                    dom.external_stylesheets
+                        .push(String::from_utf8_lossy(&css_resp.body).into_owned());
+                }
+            }
+        }
+
+        // 2. Probe 64-byte image headers (`Range: bytes=0-511`) for `<img>` lacking explicit dims (`0` RGBA RAM).
+        let img_sources = dom.image_sources();
+        let range_hdr = [("Range".to_string(), "bytes=0-511".to_string())];
+        for (img_id, src) in img_sources.into_iter().take(32) {
+            let img_url = resolve_url(&final_url, &src);
+            if let Ok(img_resp) = self
+                .wire
+                .fetch("GET", &img_url, &range_hdr, None, true, sub_timeout)
+                .await
+            {
+                if let Some((iw, ih)) = probe_image_dimensions(&img_resp.body) {
+                    dom.intrinsic_dimensions
+                        .insert(img_id, (iw as f32, ih as f32));
+                }
+            }
+        }
+
+        // 3. Collect ordered `<script>` descriptors (fetching external `<script src>` in order).
+        let script_entries = dom.ordered_scripts();
+        let mut scripts_to_run: Vec<String> = Vec::with_capacity(script_entries.len());
+        for entry in script_entries.into_iter().take(32) {
+            if let Some(src) = entry.src {
+                let script_url = resolve_url(&final_url, &src);
+                if let Ok(s_resp) = self
+                    .wire
+                    .fetch("GET", &script_url, &[], None, true, sub_timeout)
+                    .await
+                {
+                    if (200..300).contains(&s_resp.status) {
+                        let code = String::from_utf8_lossy(&s_resp.body).into_owned();
+                        if !code.trim().is_empty() {
+                            scripts_to_run.push(code);
+                        }
+                    }
+                }
+            } else if !entry.inline_code.trim().is_empty() {
+                scripts_to_run.push(entry.inline_code);
+            }
+        }
+
+        let title = dom.document_title();
+        #[cfg(feature = "quickjs")]
+        tab.reset_js_worker();
+
+        {
+            let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
+            let prev_media = doc.dom.media;
+            doc.url = final_url.clone();
+            doc.title = title;
+            dom.media = prev_media;
+            doc.dom = dom;
+            doc.layout_dirty = true;
+            doc.focused_node = None;
+            if doc.history.get(doc.history_idx).map(String::as_str) != Some(final_url.as_str()) {
+                let keep = doc.history_idx + 1;
+                doc.history.truncate(keep);
+                doc.history.push(final_url);
+                doc.history_idx = doc.history.len() - 1;
+            }
+        }
+
+        for script in scripts_to_run {
+            let _ = self.evaluate_js(tab_id, &script, self.cfg.js_timeout).await;
+        }
+        let _ = self
+            .dispatch_dom_event_if_worker_active(tab_id, 0, "DOMContentLoaded", "{}")
+            .await;
+        let _ = self
+            .dispatch_dom_event_if_worker_active(tab_id, 0, "load", "{}")
+            .await;
+        Ok(None)
+    }
+
+    pub async fn navigate_back(&self, tab_id: &str, timeout: Duration) -> Result<bool> {
+        let Some(tab) = self.get_tab(tab_id) else {
+            return Ok(false);
+        };
+        let target_url = {
+            let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
+            if doc.history_idx == 0 {
+                return Ok(false);
+            }
+            doc.history_idx -= 1;
+            doc.history[doc.history_idx].clone()
+        };
+        let _ = self.navigate(tab_id, &target_url, timeout).await?;
+        Ok(true)
+    }
+
+    pub async fn navigate_forward(&self, tab_id: &str, timeout: Duration) -> Result<bool> {
+        let Some(tab) = self.get_tab(tab_id) else {
+            return Ok(false);
+        };
+        let target_url = {
+            let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
+            if doc.history_idx + 1 >= doc.history.len() {
+                return Ok(false);
+            }
+            doc.history_idx += 1;
+            doc.history[doc.history_idx].clone()
+        };
+        let _ = self.navigate(tab_id, &target_url, timeout).await?;
+        Ok(true)
+    }
+
+    pub async fn reload(&self, tab_id: &str, timeout: Duration) -> Result<()> {
+        let (url, _) = self.tab_metadata(tab_id);
+        let _ = self.navigate(tab_id, &url, timeout).await?;
+        Ok(())
+    }
+
+    /// Direct zero-JSON Stage-1 ARIA YAML snapshot + BLAKE3 Merkle subtree computation.
+    pub fn snapshot_yaml(
+        &self,
+        tab_id: &str,
+        target: Option<&str>,
+        max_depth: Option<usize>,
+        boxes: bool,
+        preserve_refs: bool,
+    ) -> Result<String> {
+        let tab = self
+            .get_tab(tab_id)
+            .ok_or_else(|| anyhow!("tab not found"))?;
+        let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
+        if boxes || doc.layout_dirty {
+            doc.ensure_layout();
+        }
+        let (yaml, _merkle) = doc
+            .dom
+            .build_aria_snapshot_yaml(target, max_depth, preserve_refs)
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(yaml)
+    }
+
+    /// Stage-2 on-demand bounding-box resolution (`0` JS eval, `0` JSON round-trip).
+    pub fn actionable_box(
+        &self,
+        tab_id: &str,
+        target: &str,
+        require_enabled: bool,
+    ) -> Result<(f64, f64, f64, f64)> {
+        let tab = self
+            .get_tab(tab_id)
+            .ok_or_else(|| anyhow!("tab not found"))?;
+        let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
+        doc.ensure_layout();
+        let nid = doc.dom.resolve_ref_or_selector(target).ok_or_else(|| {
+            anyhow!("Element '{target}' not found. Take a fresh browser_snapshot to refresh refs.")
+        })?;
+        if require_enabled
+            && (doc.dom.get_attribute(nid, "disabled").is_some()
+                || doc.dom.get_attribute(nid, "aria-disabled").as_deref() == Some("true"))
+        {
+            return Err(anyhow!("Element '{target}' is disabled"));
+        }
+        let rect = doc.dom.layout_boxes.get(&nid).copied().unwrap_or_default();
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return Err(anyhow!(
+                "Element '{target}' is hidden or has zero bounding box"
+            ));
+        }
+        Ok((
+            f64::from(rect.x),
+            f64::from(rect.y),
+            f64::from(rect.width),
+            f64::from(rect.height),
+        ))
+    }
+
+    /// Hit-tests `(x, y)` against Stage-2 `layout_boxes`, focuses the deepest hit element,
+    /// toggles checkboxes/radios, dispatches bubbling `click` into the persistent QuickJS worker
+    /// (firing `addEventListener('click')` and `onclick`), and follows `<a href>` unless prevented.
+    pub async fn click_at(&self, tab_id: &str, x: f64, y: f64, timeout: Duration) -> Result<()> {
+        let Some(tab) = self.get_tab(tab_id) else {
+            return Ok(());
+        };
+        let mut hit_node: Option<u32> = None;
+        let mut has_inline_onclick = false;
+        let mut link_href: Option<String> = None;
+
+        {
+            let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
+            doc.ensure_layout();
+            let px = x as f32;
+            let py = y as f32;
+            for id in 1..(doc.dom.slots.len() as u32) {
+                if (doc.dom.slots[id as usize].atom != TagAtom::Text)
+                    && doc.dom.layout_boxes.get(&id).is_some_and(|r| {
+                        r.width > 0.0 && r.height > 0.0 && r.contains_point(px, py)
+                    })
+                {
+                    hit_node = Some(id);
+                }
+            }
+            if let Some(nid) = hit_node {
+                doc.focused_node = Some(nid);
+                if doc.dom.slots[nid as usize].atom == TagAtom::Input {
+                    let ty = doc
+                        .dom
+                        .get_attribute(nid, "type")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if ty == "checkbox" {
+                        let prev = doc.dom.checked_states.get(&nid).copied().unwrap_or(false);
+                        doc.dom.checked_states.insert(nid, !prev);
+                    } else if ty == "radio" {
+                        doc.dom.checked_states.insert(nid, true);
+                    }
+                }
+                has_inline_onclick = doc.dom.get_attribute(nid, "onclick").is_some();
+                let mut cur = nid;
+                while cur != 0 && cur != NONE_ID {
+                    if doc.dom.slots[cur as usize].atom == TagAtom::A {
+                        if let Some(href) = doc.dom.get_attribute(cur, "href") {
+                            link_href = Some(resolve_url(&doc.url, &href));
+                            break;
+                        }
+                    }
+                    cur = doc.dom.slots[cur as usize].parent;
+                }
+            }
+        }
+
+        let mut default_prevented = false;
+        if let Some(nid) = hit_node {
+            let detail = json!({ "x": x, "y": y }).to_string();
+            if has_inline_onclick {
+                default_prevented = self
+                    .dispatch_dom_event_ensuring_worker(tab_id, nid, "click", &detail, timeout)
+                    .await
+                    .unwrap_or(false);
+            } else if let Some(dp) = self
+                .dispatch_dom_event_if_worker_active(tab_id, nid, "click", &detail)
+                .await
+            {
+                default_prevented = dp;
+            }
+        }
+
+        if !default_prevented {
+            if let Some(next_url) = link_href {
+                if let Some(js_code) = next_url.strip_prefix("javascript:") {
+                    let _ = self.evaluate_js(tab_id, js_code, timeout).await;
+                } else if !next_url.starts_with('#') {
+                    let _ = self.navigate(tab_id, &next_url, timeout).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn insert_text(&self, tab_id: &str, text: &str) -> Result<()> {
+        let Some(tab) = self.get_tab(tab_id) else {
+            return Ok(());
+        };
+        let focused = {
+            let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
+            if let Some(nid) = doc.focused_node {
+                let updated = {
+                    let entry = doc.dom.form_values.entry(nid).or_default();
+                    entry.push_str(text);
+                    entry.clone()
+                };
+                doc.dom.set_attribute(nid, "value", &updated);
+                doc.layout_dirty = true;
+            }
+            doc.focused_node
+        };
+        if let Some(nid) = focused {
+            let _ = self
+                .dispatch_dom_event_if_worker_active(tab_id, nid, "input", "{}")
+                .await;
+            let _ = self
+                .dispatch_dom_event_if_worker_active(tab_id, nid, "change", "{}")
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn dispatch_key_name(&self, tab_id: &str, key: &str) -> Result<()> {
+        let Some(tab) = self.get_tab(tab_id) else {
+            return Ok(());
+        };
+        let focused = {
+            let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
+            if key == "Backspace" {
+                if let Some(nid) = doc.focused_node {
+                    if let Some(val) = doc.dom.form_values.get_mut(&nid) {
+                        val.pop();
+                        let cloned = val.clone();
+                        doc.dom.set_attribute(nid, "value", &cloned);
+                    }
+                }
+            }
+            doc.focused_node
+        };
+        if let Some(nid) = focused {
+            let detail = json!({ "key": key }).to_string();
+            let _ = self
+                .dispatch_dom_event_if_worker_active(tab_id, nid, "keydown", &detail)
+                .await;
+            let _ = self
+                .dispatch_dom_event_if_worker_active(tab_id, nid, "keyup", &detail)
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Stage-3 on-demand PNG screenshot capture (`0` pixel RAM allocated until called).
+    pub fn capture_png(&self, tab_id: &str) -> Result<Vec<u8>> {
+        let (commands, vw, vh) = self.collect_paint_commands(tab_id)?;
+        let mut fb = TileFramebuffer::new(vw, vh, RgbaColor::WHITE);
+        for cmd in &commands {
+            if let Some(fill) = cmd.fill {
+                fb.fill_rect(cmd.rect, fill);
+            }
+            if let Some((bw, bc)) = cmd.border {
+                fb.stroke_rect(cmd.rect, bw, bc);
+            }
+            if let Some((ref txt, tc, _size)) = cmd.text {
+                fb.draw_text_line(cmd.rect.x + 4.0, cmd.rect.y + 6.0, txt, tc, 1);
+            }
+        }
+        Ok(fb.encode_png())
+    }
+
+    /// Stage-3 on-demand selectable vector PDF 1.7 generation.
+    pub fn print_to_pdf(&self, tab_id: &str) -> Result<Vec<u8>> {
+        let (commands, _, _) = self.collect_paint_commands(tab_id)?;
+        let (_, title) = self.tab_metadata(tab_id);
+        Ok(render_selectable_pdf(&title, &commands, 612.0, 792.0))
+    }
+
+    pub fn collect_paint_commands(&self, tab_id: &str) -> Result<(Vec<PaintCommand>, u32, u32)> {
+        let tab = self
+            .get_tab(tab_id)
+            .ok_or_else(|| anyhow!("tab not found"))?;
+        let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
+        doc.ensure_layout();
+        let mut cmds = Vec::new();
+        for id in 1..(doc.dom.slots.len() as u32) {
+            let Some(&rect) = doc.dom.layout_boxes.get(&id) else {
+                continue;
+            };
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                continue;
+            }
+            let st = doc
+                .dom
+                .computed_styles
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
+            let fill = (st.background.a > 0).then_some(st.background);
+            let border = st.border_color.map(|c| (st.border_width_px.max(1.0), c));
+            let direct_text = direct_element_text(&doc.dom, id);
+            let text =
+                (!direct_text.is_empty()).then_some((direct_text, st.color, st.font_size_px));
+            if fill.is_some() || border.is_some() || text.is_some() {
+                cmds.push(PaintCommand {
+                    rect,
+                    fill,
+                    border,
+                    text,
+                });
+            }
+        }
+        Ok((cmds, doc.viewport_w, doc.viewport_h))
+    }
+
+    #[must_use]
+    pub fn list_cookies_json(&self) -> Vec<Value> {
+        self.wire
+            .cookies
+            .list_all()
+            .into_iter()
+            .map(|c| {
+                json!({
+                    "name": c.name,
+                    "value": c.value,
+                    "domain": c.domain,
+                    "path": c.path,
+                    "secure": c.secure,
+                    "httpOnly": c.http_only,
+                    "sameSite": c.same_site,
+                    "expires": -1
+                })
+            })
+            .collect()
+    }
+
+    pub fn set_cookie_json(&self, tab_id: &str, cookie: &Value) -> bool {
+        let Some(name) = cookie
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let value = cookie.get("value").and_then(Value::as_str).unwrap_or("");
+        let fallback_domain = self
+            .tab_metadata(tab_id)
+            .0
+            .split("://")
+            .nth(1)
+            .and_then(|s| s.split(['/', ':']).next())
+            .unwrap_or("localhost")
+            .to_string();
+        let domain = cookie
+            .get("domain")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&fallback_domain)
+            .to_string();
+        let path = cookie
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("/")
+            .to_string();
+        self.wire.cookies.upsert(StoredCookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain,
+            path,
+            secure: cookie
+                .get("secure")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            http_only: cookie
+                .get("httpOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            same_site: cookie
+                .get("sameSite")
+                .and_then(Value::as_str)
+                .unwrap_or("Lax")
+                .to_string(),
+        });
+        true
+    }
+
+    pub fn delete_cookies(&self, name: &str, domain: Option<&str>, path: Option<&str>) {
+        self.wire.cookies.delete(name, domain, path);
+    }
+
+    pub fn clear_cookies(&self) {
+        self.wire.cookies.clear();
+    }
+
+    /// Evaluates JavaScript inside the tab's persistent QuickJS-ng worker (`window.*` globals,
+    /// closures, `addEventListener`, `MutationObserver`, `fetch()`, and `WebSocket`s survive across turns).
+    pub async fn evaluate_js(
+        &self,
+        tab_id: &str,
+        expression: &str,
+        timeout: Duration,
+    ) -> Result<JsEvalResult> {
+        #[cfg(feature = "quickjs")]
+        {
+            let tab = self
+                .get_tab(tab_id)
+                .ok_or_else(|| anyhow!("tab not found"))?;
+            let worker = self.ensure_js_worker(&tab)?;
+            worker.eval(expression, timeout).await
+        }
+        #[cfg(not(feature = "quickjs"))]
+        {
+            let _ = (tab_id, expression, timeout);
+            Err(anyhow!(
+                "papz was built without the 'quickjs' feature; JavaScript evaluation is unavailable"
+            ))
+        }
+    }
+
+    #[cfg(feature = "quickjs")]
+    fn ensure_js_worker(&self, tab: &Arc<BuiltinTab>) -> Result<TabJsWorker> {
+        let mut guard = tab
+            .js_worker
+            .lock()
+            .map_err(|_| anyhow!("js worker lock poisoned"))?;
+        if guard.is_none() {
+            let worker = TabJsWorker::spawn(
+                Arc::clone(&tab.doc),
+                Arc::clone(&self.wire),
+                self.cfg.js_heap_cap_bytes,
+                self.cfg.js_stack_cap_bytes,
+                self.cfg.js_timeout,
+            )?;
+            *guard = Some(worker);
+        }
+        guard
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| anyhow!("js worker missing"))
+    }
+
+    async fn dispatch_dom_event_ensuring_worker(
+        &self,
+        tab_id: &str,
+        node_id: u32,
+        event_type: &str,
+        detail_json: &str,
+        timeout: Duration,
+    ) -> Result<bool> {
+        #[cfg(feature = "quickjs")]
+        {
+            let tab = self
+                .get_tab(tab_id)
+                .ok_or_else(|| anyhow!("tab not found"))?;
+            let worker = self.ensure_js_worker(&tab)?;
+            let (dp, _) = worker
+                .dispatch_dom_event(node_id, event_type, detail_json, timeout)
+                .await?;
+            Ok(dp)
+        }
+        #[cfg(not(feature = "quickjs"))]
+        {
+            let _ = (tab_id, node_id, event_type, detail_json, timeout);
+            Ok(false)
+        }
+    }
+
+    async fn dispatch_dom_event_if_worker_active(
+        &self,
+        tab_id: &str,
+        node_id: u32,
+        event_type: &str,
+        detail_json: &str,
+    ) -> Option<bool> {
+        #[cfg(feature = "quickjs")]
+        {
+            let tab = self.get_tab(tab_id)?;
+            let worker = tab.js_worker.lock().ok()?.as_ref().cloned()?;
+            worker
+                .dispatch_dom_event(node_id, event_type, detail_json, self.cfg.js_timeout)
+                .await
+                .ok()
+                .map(|(dp, _)| dp)
+        }
+        #[cfg(not(feature = "quickjs"))]
+        {
+            let _ = (tab_id, node_id, event_type, detail_json);
+            None
+        }
+    }
+}
+
+fn direct_element_text(dom: &ArenaDom, node: u32) -> String {
+    let mut parts = Vec::new();
+    let mut ch = dom.slots[node as usize].first_child;
+    while ch != NONE_ID {
+        if dom.slots[ch as usize].atom == TagAtom::Text {
+            let idx = dom.slots[ch as usize].payload_idx as usize;
+            if let Some(view) = dom.text_views.get(idx) {
+                let s = dom.slab.get_str(*view);
+                let trimmed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !trimmed.is_empty() {
+                    parts.push(trimmed);
+                }
+            }
+        }
+        ch = dom.slots[ch as usize].next_sibling;
+    }
+    if parts.is_empty() {
+        if let Some(val) = dom.form_values.get(&node) {
+            return val.clone();
+        }
+    }
+    parts.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn builtin_browser_navigates_persists_listeners_fetches_subresources_and_websockets() {
+        // 1. Spin up a real local HTTP + WebSocket server for external CSS, external JS, JSON fetch(), and WS echo.
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("http bind");
+        let http_port = http_listener.local_addr().expect("addr").port();
+
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("ws bind");
+        let ws_port = ws_listener.local_addr().expect("ws addr").port();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = http_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let (ct, body) = match path {
+                        "/app.css" => (
+                            "text/css",
+                            ".secret { display: none; } #grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }".to_string(),
+                        ),
+                        "/app.js" => (
+                            "application/javascript",
+                            format!(
+                                r#"
+                                window.__clicks = 0;
+                                document.getElementById('status').textContent = 'BootedFromExternalJS';
+                                document.getElementById('act').addEventListener('click', (ev) => {{
+                                    ev.preventDefault();
+                                    window.__clicks += 1;
+                                    const badge = document.createElement('span');
+                                    badge.id = 'dyn-badge';
+                                    badge.textContent = 'ListenerClicks=' + window.__clicks;
+                                    document.querySelector('main').appendChild(badge);
+                                }});
+                                window.__wsUrl = 'ws://127.0.0.1:{ws_port}/echo';
+                                "#
+                            ),
+                        ),
+                        "/api/profile" => (
+                            "application/json",
+                            r#"{"user":"Ada","plan":"pro"}"#.to_string(),
+                        ),
+                        _ => (
+                            "text/html; charset=utf-8",
+                            r#"<!doctype html><html><head><title>Builtin Live Suite</title>
+                            <link rel="stylesheet" href="/app.css">
+                            </head><body><main>
+                            <h1>Fast Builtin</h1>
+                            <p id="status">Loading</p>
+                            <p class="secret">MustStayHidden</p>
+                            <div id="grid"><div>A</div><div>B</div></div>
+                            <button id="act">Run</button>
+                            </main><script src="/app.js"></script></body></html>"#
+                                .to_string(),
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        tokio::spawn(async move {
+            if let Ok((sock, _)) = ws_listener.accept().await {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await {
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if msg.is_text() {
+                            let reply = format!("echo:{}", msg.to_text().unwrap_or(""));
+                            let _ = ws
+                                .send(tokio_tungstenite::tungstenite::Message::Text(reply))
+                                .await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let browser = BuiltinBrowser::new(BuiltinConfig::default());
+        let tab = browser.create_tab(1280, 800);
+        let page_url = format!("http://127.0.0.1:{http_port}/");
+
+        let err = browser
+            .navigate(&tab, &page_url, Duration::from_secs(5))
+            .await
+            .expect("nav");
+        assert!(err.is_none());
+        assert_eq!(browser.tab_metadata(&tab).1, "Builtin Live Suite");
+
+        // External CSS `.secret { display: none }` + external JS `/app.js` applied!
+        let yaml1 = browser
+            .snapshot_yaml(&tab, None, None, false, false)
+            .expect("snap1");
+        assert!(yaml1.contains("BootedFromExternalJS"));
+        assert!(!yaml1.contains("MustStayHidden"));
+
+        // Click fires persistent `addEventListener('click')` closure + `document.createElement` + `appendChild`!
+        let (bx, by, bw, bh) = browser.actionable_box(&tab, "#act", true).expect("box");
+        browser
+            .click_at(&tab, bx + bw * 0.5, by + bh * 0.5, Duration::from_secs(5))
+            .await
+            .expect("click 1");
+        browser
+            .click_at(&tab, bx + bw * 0.5, by + bh * 0.5, Duration::from_secs(5))
+            .await
+            .expect("click 2");
+
+        let yaml2 = browser
+            .snapshot_yaml(&tab, None, None, false, false)
+            .expect("snap2");
+        assert!(yaml2.contains("ListenerClicks=2"));
+
+        // Test in-page `await fetch('/api/profile')`!
+        let fetch_res = browser
+            .evaluate_js(
+                &tab,
+                "(async () => { const r = await fetch('/api/profile'); const j = await r.json(); return j.user + ':' + j.plan; })()",
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("fetch eval");
+        assert_eq!(fetch_res.value, Some(json!("Ada:pro")));
+
+        // Test real in-page `new WebSocket(...)` round-trip!
+        let _ = browser
+            .evaluate_js(
+                &tab,
+                r#"(() => {
+                    window.__wsMsg = 'pending';
+                    const ws = new WebSocket(window.__wsUrl);
+                    ws.onopen = () => ws.send('hello-builtin');
+                    ws.onmessage = (e) => { window.__wsMsg = e.data; ws.close(); };
+                    window.__wsRef = ws;
+                })()"#,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("ws open");
+        // Allow async loopback handshake + echo frame to arrive and pump into QuickJS.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let ws_val = browser
+            .evaluate_js(&tab, "window.__wsMsg", Duration::from_secs(5))
+            .await
+            .expect("ws read");
+        assert_eq!(ws_val.value, Some(json!("echo:hello-builtin")));
+
+        // Verify network telemetry captured HTML, CSS, JS, and fetch()!
+        let net = browser.drain_network_exchanges();
+        assert!(net.len() >= 4);
+
+        let png = browser.capture_png(&tab).expect("png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let pdf = browser.print_to_pdf(&tab).expect("pdf");
+        assert!(pdf.starts_with(b"%PDF-1.7"));
+    }
+}

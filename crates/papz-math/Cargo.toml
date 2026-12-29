@@ -1,0 +1,10 @@
+[package]
+name = "papz-math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Zero-dependency, #![forbid(unsafe_code)] hashing, stack ancestor Bloom filters, domain blocklist sets, PRNG, and streaming statistics for papz"
+
+[dependencies]

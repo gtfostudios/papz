@@ -1,0 +1,24 @@
+[package]
+name = "papz-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "#![forbid(unsafe_code)] pluggable StorageBackend, zero-dep IDNA2008, URL resolver, RFC 6265 cookies, bounded RFC 9111 HTTP cache, and SSRF-safe HTTP/1.1 + TLS 1.3 wire client for papz"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+papz-math = { path = "../papz-math" }
+papz-net = { path = "../papz-net" }
+papz-sec = { path = "../papz-sec" }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-pki-types = "1"
+sqwsh = { git = "https://github.com/gtfostudios/sqwsh.git", default-features = false, features = ["http-codecs", "columnar"] }
+tokio = { version = "1", features = ["io-util", "net", "time"] }
+tokio-rustls = "0.26"
+webpki-roots = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }

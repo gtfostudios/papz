@@ -30,7 +30,7 @@ BIN_DIR="$PREFIX/bin"
 
 if [[ ! -x "$SCRIPT_DIR/target/release/papz" || ${#CARGO_FLAGS[@]} -gt 0 ]]; then
   echo "==> Building papz (release)..."
-  (cd "$SCRIPT_DIR" && cargo build --release "${CARGO_FLAGS[@]}")
+  (cd "$SCRIPT_DIR" && cargo build --release -p papz "${CARGO_FLAGS[@]}")
 fi
 
 mkdir -p "$BIN_DIR"

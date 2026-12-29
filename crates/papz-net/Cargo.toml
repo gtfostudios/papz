@@ -1,0 +1,10 @@
+[package]
+name = "papz-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Zero-dependency, #![forbid(unsafe_code)] IPv4/IPv6 CIDR, IPv4-mapped IPv6 normalization, connect-time DNS-rebinding SSRF defense, and GCRA rate limiting for papz"
+
+[dependencies]

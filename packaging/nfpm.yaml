@@ -7,7 +7,7 @@ priority: "optional"
 maintainer: "GTFO Studios <packages@gtfostudios.com>"
 description: "Fast, lightweight native Rust browser-automation MCP server and headless QA CLI"
 homepage: "https://github.com/gtfostudios/papz"
-license: "MIT"
+license: "MIT OR Apache-2.0"
 
 contents:
   - src: "${PKG_BIN_PATH}"

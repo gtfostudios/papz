@@ -1,0 +1,32 @@
+[package]
+name = "papz-builtin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "In-process demand-driven zero-copy Rust headless browser engine (Stage 1 Arena DOM + persistent QuickJS-ng + fetch/WebSocket, Stage 2 Taffy layout, Stage 3 PNG & vector PDF) for papz"
+
+[features]
+default = ["quickjs"]
+quickjs = ["dep:rquickjs"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+futures-util = "0.3"
+papz-dom = { path = "../papz-dom" }
+papz-layout = { path = "../papz-layout" }
+papz-math = { path = "../papz-math" }
+papz-net = { path = "../papz-net" }
+papz-paint = { path = "../papz-paint" }
+papz-sec = { path = "../papz-sec" }
+papz-style = { path = "../papz-style" }
+papz-wire = { path = "../papz-wire" }
+rquickjs = { version = "0.15", default-features = false, features = ["std"], optional = true }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+tokio-tungstenite = "0.24"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }

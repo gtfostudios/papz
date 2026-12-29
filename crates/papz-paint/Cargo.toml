@@ -1,0 +1,15 @@
+[package]
+name = "papz-paint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "#![forbid(unsafe_code)] 64x64 dirty-tile RGBA framebuffer, lossless PNG encoder, WCAG 2.1 contrast math, and selectable vector PDF 1.7 emitter for papz"
+
+[dependencies]
+bytes = "1"
+papz-layout = { path = "../papz-layout" }
+papz-math = { path = "../papz-math" }
+papz-style = { path = "../papz-style" }
+sqwsh = { git = "https://github.com/gtfostudios/sqwsh.git", default-features = false, features = ["http-codecs"] }
