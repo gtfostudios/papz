@@ -49,14 +49,14 @@ papz/
 
 ---
 
-## 3. Four Internal `papz` Seam Upgrades (Pre-Engine Refactor)
+## 3. Unified Engine Seams in `crates/papz`
 
-Before wiring `papz-builtin`, four existing `v0.1.1` internal bypasses in `crates/papz` are unified onto `pub trait BrowserEngine`:
+Four internal seams connect `papz-builtin` cleanly alongside external CDP, WebDriver BiDi, and WebDriver HTTP backends behind `pub trait BrowserEngine`:
 
-1. **Direct Rust ARIA Snapshot Hook (`BrowserEngine::snapshot_tree`):** Replaces in-page `SNAPSHOT_EXTRACTOR_JS` string evaluation + JSON round-trip with a direct Rust arena read on `Builtin`, paired with BLAKE3 Merkle subtree hashing (`papz-sec`) for `O(changed_subtrees)` `diff: true`.
-2. **Eliminate 33 Direct `cdp.*` Tool Calls:** Moves the remaining direct `as_cdp()` calls across `mouse.rs`, `snapshot.rs`, `video.rs`, `tracing.rs`, `keyboard.rs`, `storage.rs`, `recorder.rs`, and `files.rs` behind engine-neutral `BrowserEngine` methods and a unified `BrowserEvent` channel in `context.rs`.
-3. **Engine-Neutral `qa.rs` Runner:** Replaces hardcoded `CdpClient` calls in `src/qa.rs` with `Arc<dyn BrowserEngine>` so `papz shot`, `papz a11y`, `papz visual-regression`, and `papz responsive-audit` run across `16` parallel `Builtin` worker tabs in `< 50 MiB` total RAM.
-4. **TOML v1.1 Configuration (`src/config.rs`):** Replaces `serde_json` config files with validated TOML v1.1 (`papz.toml`, see `CONFIGURATION.md`).
+1. **Direct Rust ARIA Snapshot Hook (`BrowserEngine::snapshot_tree`):** Bypasses in-page `SNAPSHOT_EXTRACTOR_JS` string evaluation and JSON serialization with a direct Rust arena read on `Builtin`, paired with BLAKE3 Merkle subtree hashing (`papz-sec`) for `O(changed_subtrees)` `diff: true` and OWASP LLM01 hidden/low-contrast prompt-injection stripping.
+2. **Engine-Neutral Tool Dispatch & Lock-Free Async `.await`:** Routes `mouse.rs`, `snapshot.rs`, `video.rs`, `tracing.rs`, `keyboard.rs`, `storage.rs`, `recorder.rs`, `verify.rs`, and `files.rs` through `Arc<dyn BrowserEngine>` while dropping all mutex guards prior to `.await` (`#![warn(clippy::await_holding_lock)]`).
+3. **Engine-Neutral `qa.rs` Runner:** Executes `papz shot`, `papz a11y`, `papz visual-regression`, and `papz responsive-audit` across `Arc<dyn BrowserEngine>` so 16 parallel `Builtin` worker tabs fit inside `18.9 to 20.9 MiB Pss` on `x86_64` (`44.8 MiB Pss` on `aarch64`).
+4. **TOML v1.1 Configuration (`src/config.rs`):** Validates `papz.toml` (`toml = "1"`) with explicit unit suffixes (`_ms`, `_secs`, `_bytes`, `_kib`, `_mib`) at startup before opening sockets or locking the kernel sandbox.
 
 ---
 
@@ -65,32 +65,32 @@ Before wiring `papz-builtin`, four existing `v0.1.1` internal bypasses in `crate
 `papz-builtin` never runs layout or pixel painting unless a tool call actually observes geometry or pixels:
 
 ```text
-  Network Bytes (HTTP/1.1, H2, dcz/dcb, zstd/br/gzip)
+  Network Bytes (HTTP/1.1, pooled H2, Happy Eyeballs v2, dcz/dcb, zstd/br/gzip)
          |
          v
-  [ STAGE 1: ALWAYS ON (< 2 ms, 3 to 6 MiB/tab) ]
-    - 10.7 ns MIME sniff + static html-text fast bypass (when JS not needed)
-    - NEON / runtime-AVX2 / SWAR HTML5 fast-path scanner + WHATWG tree-builder bailout
-    - Contiguous u32 Arena DOM + (u32 idx, u32 gen) handles + SoA sparse side tables
-    - 16-byte German Strings (ByteView: <=12B inline; >12B 4B prefix + arena slice)
-    - QuickJS-ng (<0.2 ms JS_READ_OBJ_ROM_DATA boot) + lazy TapeBuf fetch() proxies
-    - Pull-only ARIA snapshot distiller + BLAKE3 Merkle subtree diffing
+  [ STAGE 1: ALWAYS ON (3.2 to 8.2 ms, 8.3 to 10.9 MiB Pss) ]
+    - 256-entry MIME jump table + X-Content-Type-Options: nosniff + polyglot check
+    - BinaryFuse8 (~9 bits/key, <10 ns) third-party ad/tracker domain filter
+    - Runtime AVX2 / SSSE3 / NEON + SWAR HTML5 scanner + WHATWG tree-builder quirks
+    - Contiguous 32B NodeSlot u32 Arena + flat AttrSpan table + 16B ByteView strings
+    - Non-JIT (W^X) QuickJS-ng + shared DomNode prototype + primitive u32 FFI + LZ4 cold-tab parking
+    - Pull-only ARIA snapshot distiller + BLAKE3 Merkle diffing + OWASP LLM01 hidden-node filter
          |
-         |  (Materialized ONLY on click bbox, hover, audit_layout, getComputedStyle)
+         |  (Materialized ONLY on click bbox, hover, audit_layout, scrollDims, getComputedStyle)
          v
-  [ STAGE 2: DEMAND-DRIVEN BOX LAYOUT (< 3 ms, 0 RGBA pixel buffers) ]
-    - Scoped CSS tokenizer + cascade + stack ancestor tag/ID/class Bloom filter
-    - piccy 64-byte image header width x height probes (zero full image decode)
-    - Clean-room SFNT (cmap/hmtx/hhea/OS/2) font advance metrics + fallback table
-    - Taffy Block/Flexbox/Grid over u32 Arena + Spineless depth-ordered dirty min-heap
+  [ STAGE 2: DEMAND-DRIVEN BOX LAYOUT (0 RGBA pixel buffers) ]
+    - Zero-alloc CssPropAtom tokenizer + cascade + 128-bit stack AncestorBloom filter
+    - 64-byte PNG/GIF/WebP/JPEG header width x height probes (zero full image decode)
+    - Clean-room SFNT (head/hhea/hmtx/cmap) font advance metrics + fallback table
+    - Taffy 0.17 Block/Flexbox/Grid over u32 Arena + Spineless depth-ordered dirty min-heap
          |
          |  (Materialized ONLY on screenshot, annotate, visual-regression, contrast, pdf)
          v
-  [ STAGE 3: DEMAND-DRIVEN RASTER & VECTOR PDF (< 13 ms) ]
-    - 64x64 RGBA TileFramebuffer with dirty-tile bitset + SimdRowHasher row dedup
-    - Clean-room TrueType glyf 4x supersampled scanline outlines (5x7 zero-font fallback)
-    - Lossless PNG encode/decode + 8x8 SSIM thermal diff heatmaps + HTML diff report
-    - Clean-room PDF 1.7 vector box + BT/Tf/Tm/Tj/ET selectable text stream emitter
+  [ STAGE 3: DEMAND-DRIVEN RASTER & VECTOR PDF (2.6 ms x86_64 / 11.4 ms aarch64) ]
+    - 128 KiB subpixel GlyphMaskAtlas + signed-area analytic TrueType glyf scanline coverage
+    - Multi-core 64-row scoped band paint + SIMD RGBA fill & alpha-mask blending
+    - Fast PNG encoder (Up row-RLE + SIMD Sub filter + 4B LZ77 + single-block Fixed-Huffman)
+    - SIMD integer BT.601 8x8 SSIM thermal diff heatmaps + clean-room vector PDF 1.7
 ```
 
 ---
@@ -116,13 +116,15 @@ Before wiring `papz-builtin`, four existing `v0.1.1` internal bypasses in `crate
 - Implements `taffy::TraversePartialTree` directly over `papz-dom`'s `u32` Arena and schedules incremental relayouts after JS mutations via a **PLDI 2025 *Spineless Traversal*** min-heap ordered by node depth (`1.80x` mean dirty-invalidation speedup without walking clean ancestors).
 - Explicitly **forbids** linking Servo `stylo`, `icu_*` `compiled_data`, `parley`/`harfrust`, or `wgpu`/`vello`, keeping the entire `papz` binary within `~9 to 11 MiB` stripped.
 
-### 5.4 QuickJS-ng Zero-Copy ROM Bytecode and Exotic Proxies (`papz-builtin`)
-- **Shared runtime binary:** Reuses the `rquickjs` QuickJS-ng C99 library already linked by `papz` for `--mode code`, allowing `panic = "abort"` across the entire binary.
-- **Sub-0.2ms tab boot (`JS_READ_OBJ_ROM_DATA`):** Web API glue (`EventTarget`, `CustomEvent`, `Headers`, `URLSearchParams`, `AbortController`, `MutationObserver` dispatch) is compiled to stripped QuickJS bytecode at `cargo build` time and executed directly from `.rodata` ROM without source parsing or buffer copying.
-- **Lazy `JSClassExoticMethods` proxies:**
-  - `NodeProxy`: reflects DOM properties (`children`, `getAttribute`, `textContent`, `classList`) directly off `NodeId(u32)` on JS property access instead of pre-allocating JS wrapper objects for 50,000 untouched DOM nodes.
-  - `JsonTapeProxy`: wraps `fetch().then(r => r.json())` responses backed by `jarrah-json::TapeBuf`, materializing only the fields the SPA script actually reads.
-- **Real WebSockets & Isolation:** `new WebSocket(...)` bridges onto real async `tokio-tungstenite` streams (enforcing `--allow-domains` and connect-time SSRF rules). Every tab runs on a dedicated worker thread with hard `js_heap_cap_mib`, `js_stack_cap_kib`, and `js_timeout_ms` interrupts; closing a tab drops its `Runtime` and `Arena` in one contiguous release with zero glibc `malloc` staircase fragmentation.
+### 5.4 Shared-Prototype QuickJS-ng DOM Reflectors & Cold-Tab `LZ4` Parking (`papz-builtin`)
+- **Shared `W^X` runtime binary:** Reuses the non-JIT `rquickjs` QuickJS-ng C99 library already linked by `papz` for `--mode code`, allowing `panic = "abort"` and strict `W^X` `seccomp-bpf` (`PROT_EXEC` blocked) across the entire process.
+- **Single `DomNode` prototype + primitive `u32` FFI:** All wrapped DOM nodes share one top-level `DomNode` class prototype so QuickJS-ng's polymorphic inline cache (PIC) resolves property reads and DOM mutations in a single shape check, calling primitive `Option<u32>`/`u32`/`Vec<u32>` Rust functions instead of serializing JSON strings (`5.38 ms` across 6,000 DOM + `localStorage` operations on Core i9-14900K at `11.55 MiB Pss`).
+- **Lazy layout & origin-scoped `Map` storage:** `documentElement.scrollWidth` and `scrollHeight` trigger Taffy layout lazily only when read, while `localStorage` and `sessionStorage` mirror into origin-scoped JS `Map`s (`0` FFI crossings on `getItem`) with deferred `StorageBackend::flush`.
+- **Real WebSockets, isolation & `LZ4` parking:** `new WebSocket(...)` bridges onto async `tokio-tungstenite` streams (enforcing `--allow-domains` and connect-time SSRF checks). Every tab runs on a dedicated worker thread with hard `js_heap_cap_mib`, `js_stack_cap_kib`, and `js_timeout_ms` interrupts; tabs idle past `park_idle_tab_secs` (`30s` default) compress their raw HTML/text buffers in RAM with in-tree `#![forbid(unsafe_code)]` `LZ4` (`> 4x` ratio) and rehydrate transparently on access.
+
+### 5.5 Unprivileged Kernel Self-Sandbox & OWASP LLM01 Snapshot Shield (`sandbox.rs`, `papz-dom`)
+- **Linux `Landlock` + `W^X` `seccomp-bpf` (`[security] sandbox = "auto"`):** On Linux `x86_64` and `aarch64`, `--browser builtin` sets `PR_SET_NO_NEW_PRIVS`, locks filesystem access via `Landlock` ABI v1 to v5 to read-only `/usr`/system fonts plus `output_dir`/temp (blocking `~/.ssh`, `~/.aws`, `~/.gnupg`, and host credentials in kernel space, plus optional `allow_tcp_ports` via `LANDLOCK_ACCESS_NET_CONNECT_TCP`), and installs a `seccomp-bpf` filter denying `PROT_EXEC` on `mmap`/`mprotect`, `execve`, `ptrace`, `bpf`, and `userfaultfd` without root or containers.
+- **Rendered-visibility & contrast prompt-injection filter (`[security] filter_hidden_prompt_injection = true`):** Uses computed CSS cascade and WCAG relative luminance during ARIA distillation to omit `opacity: 0`, `font-size: 0`, zero-area `clip`/`clip-path`, off-screen negative coordinates (`<= -900px`), and `< 1.15:1` camouflaged contrast text (such as white-on-white instructions), appending `[security: N hidden nodes omitted]` when triggered (`--include-hidden` / `includeHidden: true` overrides).
 
 ---
 

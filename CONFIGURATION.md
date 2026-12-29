@@ -5,7 +5,7 @@
 
 `papz` uses **TOML v1.1** ([config/papz.example.toml](config/papz.example.toml)) for all human-edited configuration files, while keeping strict RFC 8259 JSON strictly for MCP JSON-RPC frames and external protocol payloads.
 
-> **Version Note:** `papz v0.1.1` currently parses `--config` as JSON (`src/config.rs`). As part of the `v0.2.0` workspace refactor, TOML v1.1 becomes the canonical configuration format across both MCP server mode and `papz` QA subcommands (`papz.toml`), eliminating split JSON config files.
+> **Configuration Format:** All configuration files (`--config`, `./papz.toml`, `~/.config/papz/config.toml`, `/etc/papz/config.toml`) use validated **TOML v1.1** (`toml = "1"`). Copy [config/papz.example.toml](config/papz.example.toml) as a starting template.
 
 ---
 
@@ -42,7 +42,7 @@ Every numeric key carries an explicit unit suffix (`_ms`, `_secs`, `_bytes`, `_k
 
 | Key | Type | Default | Notes & Limits |
 | :--- | :--- | :--- | :--- |
-| **`engine`** | `string` | `"builtin"` (`v0.2.0`) / `"chromium"` (`v0.1.1`) | Target engine: `"builtin"` (in-process zero-copy Rust browser), `"chromium"` (aliases `"chrome"`, `"edge"`, `"brave"`), `"firefox"` (`"gecko"`), `"webkit"` (`"safari"`, `"wpe"`), or `"servo"`. |
+| **`engine`** | `string` | `"builtin"` (auto-selected when no external engine is requested) | Target engine: `"builtin"` (in-process zero-copy Rust browser), `"chromium"` (aliases `"chrome"`, `"edge"`, `"brave"`), `"firefox"` (`"gecko"`), `"webkit"` (`"safari"`, `"wpe"`), or `"servo"`. |
 | **`headless`** | `bool` | `true` | Runs external browsers without a visible OS window (`builtin` is always headless). |
 | **`executable_path`** | `string` (optional) | Auto-discovered | Explicit binary path when using an external engine (`chromium`, `firefox`, `webkit`, `servo`). |
 | **`cdp_url`** | `string` (optional) | Unset | Attach to a running Chromium CDP endpoint (`http://127.0.0.1:9222` or `ws://...`). |

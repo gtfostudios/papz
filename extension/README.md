@@ -1,6 +1,6 @@
-# `papz Bridge` — Companion MV3 Browser Extension
+# `papz Bridge`: Companion MV3 Browser Extension
 
-Clean-room Manifest V3 extension for Chrome, Chromium, Edge, and Brave that lets `papz` inspect or interact with **only the specific browser tabs you explicitly share** — while preserving your existing logins and enforcing per-tab **Read-Only Locks**.
+Clean-room Manifest V3 extension for Chrome, Chromium, Edge, and Brave that lets `papz` inspect or interact with **only the specific browser tabs you explicitly share**, while preserving your existing logins and enforcing per-tab **Read-Only Locks**.
 
 ## Setup (60 seconds)
 

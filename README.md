@@ -18,7 +18,11 @@ Playwright and `@playwright/mcp` are great tools, and their MCP tool schemas hav
 - **Slow cold starts and noisy snapshots:** Booting Node/V8 burns nearly a second on every handshake, and full-page snapshots dump giant DOM trees into chat after every click.
 - **No safe way to share a logged-in browser:** Either your agent starts logged out in a blank profile, or you expose every open tab in your browser.
 
-We wrote `papz` from scratch in Rust to speak directly to Chrome DevTools Protocol (CDP), W3C WebDriver BiDi, and W3C WebDriver HTTP while keeping the exact same MCP tool names and schemas. In `v0.2.x`, we also compiled a demand-driven, zero-copy Rust headless browser (`--browser builtin`, detailed in [docs/architecture/BUILTIN_ENGINE.md](docs/architecture/BUILTIN_ENGINE.md)) directly into `papz`. Standard agent browsing, SPA `History.pushState`/`popstate` routing, `FormData` and `<form>` submissions, persistent ES2023 scripts, `fetch()`, `WebSocket`, ARIA snapshots (with default OWASP LLM01 hidden prompt-injection filtering and unprivileged Linux `Landlock` + `W^X` `seccomp-bpf` self-sandboxing), CSS Grid/Flexbox layout audits, anti-aliased TrueType `glyf` PNG screenshots, `8x8` SSIM visual-regression heatmaps, and selectable vector PDFs now run in-process in **`8.3 to 10.9 MiB Pss`** (`18.9 to 20.9 MiB Pss` on `x86_64` and `44.8 MiB Pss` on `aarch64` across 16 parallel tabs) with zero external browser download.
+We built `papz` from scratch in Rust so AI agents and CI runners get a complete headless browser, multi-engine automation driver, and visual QA toolkit in one 11.3 to 13.7 MiB binary with zero external browser download:
+
+- **In-process zero-copy Rust browser (`--browser builtin`, default):** Runs HTML5 parsing, CSS Cascade/Flexbox/Grid (`taffy`), persistent `W^X` QuickJS-ng ES2023 scripts, SPA `History.pushState`/`popstate` routing, `FormData` and `<form>` submissions, pooled HTTP/2 + Happy Eyeballs v2 `fetch()`, `WebSocket`, ARIA snapshots, layout/WCAG audits, anti-aliased TrueType `glyf` PNG screenshots, `8x8` SSIM visual-regression heatmaps, and selectable PDF 1.7 streams in **`8.3 to 10.9 MiB Pss`** (`18.9 to 20.9 MiB Pss` on `x86_64` and `44.8 MiB Pss` on `aarch64` across 16 parallel tabs).
+- **Hardened kernel and LLM guardrails:** Automatically confines `--browser builtin` on Linux inside an unprivileged `Landlock` + `W^X` `seccomp-bpf` self-sandbox (blocking `PROT_EXEC` JIT pages, `execve`, `ptrace`, and host credentials without root or Docker) and strips hidden or low-contrast (`< 1.15:1`) OWASP LLM01 prompt-injection traps from ARIA snapshots by default.
+- **Direct multi-browser wire protocols + safe Chrome tab sharing:** Speaks directly to Chrome DevTools Protocol (CDP), W3C WebDriver BiDi (Firefox, zero `geckodriver`), and W3C WebDriver HTTP (WebKit, Servo) when a page needs full Blink/Gecko APIs, and pairs with live logged-in Chrome tabs via `papz relay` with dual-enforced Read-Only locks.
 
 *(Clean-room note: `papz` is not Playwright and contains zero Playwright, Chromium, or Node.js code.)*
 
@@ -172,7 +176,7 @@ papz responsive-audit --browsers=builtin,chromium,firefox --all-viewports /dashb
 | Verification Layer | Scope | Result |
 | :--- | :--- | :--- |
 | **Upstream Tool Parity** | `@playwright/mcp` 83-tool contract audit | **82 / 83 upstream tools** (1 intentional security refusal) + 5 built-in audit/annotate/Code-Mode tools |
-| **Workspace Unit Tests** | 10 crates: TOML v1.1, HPACK/H2, `dcz`/`dcb`, `ByteView`, `u32` Arena, SFNT, Taffy Grid/Flex, WCAG, SSIM, sandbox | **73 / 73 passed** |
+| **Workspace Unit Tests** | 11 crates: `papz-simd` (`AVX2`, `SSSE3`/`SSE2`, `NEON+DotProd`), `BinaryFuse8`, `LZ4`, TOML v1.1, HPACK/H2, `dcz`/`dcb`, `ByteView`, `u32` Arena, OWASP LLM01 filter, TrueType `glyf` atlas, Fixed-Huffman/LZ77 PNG, Taffy Grid/Flex, WCAG, SSIM, `Landlock`/`seccomp` sandbox | **86 / 86 passed** |
 | **Standards & Live Integration Suites** | WHATWG HTML5/CSS/Taffy conformance, in-process `builtin` (`fetch`, `WebSocket`, SoM, PDF), Chromium, Firefox, WebKit, Servo, Relay, Security | **25 / 25 suites passed** |
 | **Static Analysis & Leak Gates** | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `#![forbid(unsafe_code)]`, secret scanner | **0 warnings, 0 leaks** |
 
@@ -182,7 +186,7 @@ See [TESTING.md](TESTING.md) for the complete verification catalog, [COMPATIBILI
 
 ## Help Us Test and Improve It
 
-`papz` is **pre-1.0 (`v0.2.0`)**. If you use browser MCP tools with AI coding agents, try swapping `papz --browser builtin` into your config and let us know where a site, browser version, or MCP client behaves differently than expected.
+`papz` is **pre-1.0 (`v0.2.2`)**. If you use browser MCP tools with AI coding agents, try swapping `papz --browser builtin` into your config and let us know where a site, browser version, or MCP client behaves differently than expected.
 
 When opening an issue, please include:
 

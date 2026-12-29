@@ -5,7 +5,7 @@ version: "${PKG_VERSION}"
 section: "devel"
 priority: "optional"
 maintainer: "GTFO Studios <packages@gtfostudios.com>"
-description: "Fast, lightweight native Rust browser-automation MCP server and headless QA CLI"
+description: "Fast, lightweight native Rust browser-automation MCP server, zero-copy built-in headless browser, and QA CLI"
 homepage: "https://github.com/gtfostudios/papz"
 license: "MIT OR Apache-2.0"
 

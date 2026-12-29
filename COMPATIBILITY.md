@@ -31,14 +31,14 @@ Rather than attempting a monolithic rewrite or translating Node/TypeScript line-
 | Component | Rust Crate / Module | Verified By |
 | :--- | :--- | :--- |
 | CLI flags & validated TOML v1.1 config loader (`papz.toml`) | `crates/papz/src/config.rs` | `config::tests::*`, `tests/builtin_integration.rs`, `tests/phase0_integration.rs` |
-| In-process zero-copy Rust browser (`--browser builtin`, Stage 1/2/3) | `papz-{wire,dom,style,layout,paint,builtin}` | `tests/builtin_integration.rs`, `tests/html5_conformance.rs` |
+| In-process zero-copy Rust browser (`--browser builtin`, Stage 1/2/3 + runtime SIMD) | `papz-{simd,math,wire,dom,style,layout,paint,builtin}` | `tests/builtin_integration.rs`, `tests/html5_conformance.rs` |
 | Lazy headless Chromium launcher (`chrome-headless-shell` preference, `0700` temp profile) | `crates/papz/src/browser.rs` | `browser::tests::*`, `tests/phase0_integration.rs` |
 | Async CDP WebSocket client + flat `sessionId` event multiplexing | `crates/papz/src/cdp.rs` | `tests/phase0_integration.rs` |
 | Direct W3C WebDriver BiDi (Firefox) & W3C WebDriver HTTP/1.1 (WebKit, Servo) | `crates/papz/src/{bidi,webdriver}.rs` | `bidi::tests::*`, `tests/{firefox,webkit,servo}_integration.rs` |
 | Multi-tab context manager, telemetry flush, OOPIF auto-attach, crash recovery | `crates/papz/src/context.rs` | `tests/builtin_integration.rs`, `tests/phase2a_integration.rs`, `tests/phase8_integration.rs` |
 | Line-delimited JSON-RPC 2.0 stdio loop, 16 MiB frame cap, `SIGINT`/`SIGTERM` teardown | `crates/papz/src/mcp.rs` | `mcp::tests::*`, all integration suites |
 | Native Rust Arena + JS ARIA walker, YAML distiller, `diff: true`, `maxChars`, bbox resolver | `papz-dom`, `crates/papz/src/snapshot_engine.rs` | `snapshot_engine::tests::*`, `tests/builtin_integration.rs`, `tests/phase1_slice3.rs` |
-| Defense-in-depth filesystem/symlink sandbox, connect-time SSRF guard, scheme allowlist | `papz-net`, `papz-sec`, `crates/papz/src/security.rs` | `security::tests::*`, `papz_net::tests::*`, `tests/security_integration.rs` |
+| Defense-in-depth Linux `Landlock` + `W^X` `seccomp-bpf` self-sandbox, OWASP LLM01 snapshot filter, 40-hop symlink sandbox, connect-time SSRF guard | `papz-net`, `papz-sec`, `papz-dom`, `crates/papz/src/{sandbox,security}.rs` | `sandbox::tests::*`, `security::tests::*`, `papz_dom::tests::*`, `tests/security_integration.rs` |
 
 ---
 
@@ -152,7 +152,7 @@ Rather than attempting a monolithic rewrite or translating Node/TypeScript line-
 
 | Engine | Best For | Intentional Boundaries |
 | :--- | :--- | :--- |
-| **`builtin`** (`papz-builtin` in-process Rust) | Fast daily agent browsing, DOM/ES2023 scripts, `fetch()`, `WebSocket`, ARIA snapshot diffs, Flexbox/Grid layout & WCAG audits, Set-of-Mark PNGs, selectable PDF 1.7 (`~7 to 12 MiB Pss`, zero external binary) | Does not run WebGL/WebGPU 3D canvases, hardware DRM media, or background ServiceWorkers |
+| **`builtin`** (`papz-builtin` in-process Rust) | Fast daily agent browsing, DOM/ES2023 scripts, `fetch()`, `WebSocket`, OWASP LLM01-filtered ARIA snapshot diffs, Flexbox/Grid layout & WCAG audits, Set-of-Mark PNGs, selectable PDF 1.7 (`8.3 to 15.3 MiB Pss` on `x86_64`, zero external binary, Linux `Landlock` + `W^X` `seccomp-bpf` sandbox) | Does not run WebGL/WebGPU 3D canvases, hardware DRM media, or background ServiceWorkers |
 | **`chromium`** (`chrome-headless-shell` / Chrome, CDP) | Full Blink/V8 web apps, WebGL/Canvas rendering, CDP Perfetto tracing, `ffmpeg` screencast video, route interception, OOPIF Shadow DOM | `~283 MiB` external binary, `~221 MiB Pss` (`9` procs / `61` threads) |
 | **`firefox`** (Direct W3C WebDriver BiDi) | Cross-engine Gecko layout verification and route interception without `geckodriver` | `~308 MiB` external binary, `~532 MiB Pss`, no CDP tracing/video |
 | **`webkit`** / **`servo`** (W3C WebDriver HTTP/1.1) | WebKit (`WebKitWebDriver`/`safaridriver`) and experimental Servo (`servoshell`) smoke testing | Serial WebDriver window handle; no PDF, tracing, or route interception |
@@ -163,7 +163,7 @@ Rather than attempting a monolithic rewrite or translating Node/TypeScript line-
 ## 4. Running the Verification Suite
 
 ```bash
-# 1. Static lint + 73 unit tests across all 10 workspace crates
+# 1. Static lint + 86 unit tests across all 11 workspace crates
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --lib --release
