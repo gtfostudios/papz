@@ -89,6 +89,8 @@ impl BrowserProcess {
                 js_heap_cap_bytes: cfg.builtin.js_heap_cap_mib * 1024 * 1024,
                 js_stack_cap_bytes: cfg.builtin.js_stack_cap_kib * 1024,
                 js_timeout: Duration::from_millis(cfg.builtin.js_timeout_ms),
+                idle_park_after_secs: cfg.builtin.park_idle_tab_secs,
+                filter_hidden_prompt_injection: cfg.filter_hidden_prompt_injection,
                 storage_snapshot_path: cfg.builtin.storage_snapshot_path.clone(),
                 wire: wire_cfg,
             };

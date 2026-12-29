@@ -13,9 +13,7 @@ use bytes::BytesMut;
 use papz_layout::LayoutRect;
 use papz_math::fast_hash_bytes;
 use papz_style::RgbaColor;
-use sqwsh::http::{
-    HttpCompressionPreset, HttpDecodeLimits, HttpDecoder, HttpEncoder, HttpEncoding,
-};
+use sqwsh::http::{HttpDecodeLimits, HttpDecoder, HttpEncoding};
 
 pub const TILE_SIZE: u32 = 64;
 
@@ -45,12 +43,7 @@ impl TileFramebuffer {
         let h = height.clamp(1, 8_192);
         let total = (w as usize) * (h as usize) * 4;
         let mut pixels = vec![0u8; total];
-        for px in pixels.as_chunks_mut::<4>().0 {
-            px[0] = clear.r;
-            px[1] = clear.g;
-            px[2] = clear.b;
-            px[3] = clear.a;
-        }
+        papz_simd::fill_rgba_slice(&mut pixels, [clear.r, clear.g, clear.b, clear.a]);
         let tiles_x = w.div_ceil(TILE_SIZE);
         let tiles_y = h.div_ceil(TILE_SIZE);
         let row_bytes = (w as usize) * 4;
@@ -91,15 +84,11 @@ impl TileFramebuffer {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        let rgba = [color.r, color.g, color.b, color.a];
         for y in y0..y1 {
             let row_start = ((y * self.width + x0) as usize) * 4;
             let row_end = ((y * self.width + x1) as usize) * 4;
-            for px in self.pixels[row_start..row_end].as_chunks_mut::<4>().0 {
-                px[0] = color.r;
-                px[1] = color.g;
-                px[2] = color.b;
-                px[3] = color.a;
-            }
+            papz_simd::fill_rgba_slice(&mut self.pixels[row_start..row_end], rgba);
         }
         self.mark_rect_dirty(x0, y0, x1, y1);
     }
@@ -230,39 +219,525 @@ impl TileFramebuffer {
         }
     }
 
-    /// Encodes the RGBA8 framebuffer into a valid lossless PNG image (`#![forbid(unsafe_code)]`).
+    /// Encodes the RGBA8 framebuffer into a valid lossless RFC 1950/1951 PNG image using
+    /// `O(1)` identical-row `Up` skipping, SIMD `Sub` filtering, single-block Fixed-Huffman RLE,
+    /// and hardware `PCLMULQDQ` / ARMv8 `CRC32` (`#![forbid(unsafe_code)]`, `0` 3.7 MiB copy buffer).
     #[must_use]
     pub fn encode_png(&self) -> Vec<u8> {
-        let row_bytes = (self.width as usize) * 4;
-        let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (self.height as usize));
-        for y in 0..(self.height as usize) {
-            raw_scanlines.push(0u8); // Filter type 0 (None)
-            let start = y * row_bytes;
-            raw_scanlines.extend_from_slice(&self.pixels[start..start + row_bytes]);
-        }
-
-        let mut idat_buf = BytesMut::with_capacity(raw_scanlines.len() / 4 + 64);
-        if let Ok(mut enc) =
-            HttpEncoder::new(HttpEncoding::Deflate, HttpCompressionPreset::WebDynamic)
-        {
-            let _ = enc.push_chunk(&raw_scanlines, &mut idat_buf);
-            let _ = enc.finish(&mut idat_buf);
-        }
-        let idat_data = idat_buf.to_vec();
-
-        let mut png = Vec::with_capacity(64 + idat_data.len());
-        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-
-        let mut ihdr = [0u8; 13];
-        ihdr[0..4].copy_from_slice(&self.width.to_be_bytes());
-        ihdr[4..8].copy_from_slice(&self.height.to_be_bytes());
-        ihdr[8] = 8; // bit depth
-        ihdr[9] = 6; // color type RGBA
-        write_png_chunk(&mut png, b"IHDR", &ihdr);
-        write_png_chunk(&mut png, b"IDAT", &idat_data);
-        write_png_chunk(&mut png, b"IEND", &[]);
-        png
+        encode_rgba_png_fast(&self.pixels, self.width, self.height)
     }
+}
+
+/// Multi-core `64`-row band painter + fast single-pass PNG encoder for `BuiltinBrowser::capture_png`.
+/// Pre-resolves all TrueType glyph alpha masks in one lock pass, paints horizontal bands in parallel
+/// across scoped threads (`0` pixel locks), and streams directly into lossless PNG.
+#[must_use]
+pub fn render_commands_to_png(
+    commands: &[PaintCommand],
+    width: u32,
+    height: u32,
+    clear: RgbaColor,
+) -> Vec<u8> {
+    let w = width.clamp(1, 8_192);
+    let h = height.clamp(1, 8_192);
+    let sys_font = system_default_truetype_font();
+
+    if sys_font.is_none() || (w as usize) * (h as usize) < 320 * 240 {
+        let mut fb = TileFramebuffer::new(w, h, clear);
+        for cmd in commands {
+            if let Some(fill) = cmd.fill {
+                fb.fill_rect(cmd.rect, fill);
+            }
+            if let Some((bw, bc)) = cmd.border {
+                fb.stroke_rect(cmd.rect, bw, bc);
+            }
+            if let Some((ref txt, tc, size)) = cmd.text {
+                fb.draw_text_styled(cmd.rect.x + 3.0, cmd.rect.y + 3.0, txt, tc, size, sys_font);
+            }
+        }
+        return fb.encode_png();
+    }
+
+    let font = sys_font.unwrap_or_else(|| unreachable!());
+    let mut rects: Vec<(u32, u32, u32, u32, [u8; 4])> = Vec::with_capacity(commands.len() * 2);
+    let mut text_lines: Vec<(f32, f32, &str, RgbaColor, f32)> = Vec::with_capacity(commands.len());
+
+    let mut push_clipped = |r: LayoutRect, c: RgbaColor| {
+        if c.a == 0 {
+            return;
+        }
+        let x0 = (r.x.max(0.0) as u32).min(w);
+        let y0 = (r.y.max(0.0) as u32).min(h);
+        let x1 = ((r.x + r.width).max(0.0) as u32).min(w);
+        let y1 = ((r.y + r.height).max(0.0) as u32).min(h);
+        if x0 < x1 && y0 < y1 {
+            rects.push((x0, y0, x1, y1, [c.r, c.g, c.b, c.a]));
+        }
+    };
+
+    for cmd in commands {
+        if let Some(fill) = cmd.fill {
+            push_clipped(cmd.rect, fill);
+        }
+        if let Some((bw, bc)) = cmd.border {
+            let t = bw.clamp(1.0, 16.0);
+            let r = cmd.rect;
+            push_clipped(
+                LayoutRect {
+                    x: r.x,
+                    y: r.y,
+                    width: r.width,
+                    height: t,
+                },
+                bc,
+            );
+            push_clipped(
+                LayoutRect {
+                    x: r.x,
+                    y: (r.y + r.height - t).max(r.y),
+                    width: r.width,
+                    height: t,
+                },
+                bc,
+            );
+            push_clipped(
+                LayoutRect {
+                    x: r.x,
+                    y: r.y,
+                    width: t,
+                    height: r.height,
+                },
+                bc,
+            );
+            push_clipped(
+                LayoutRect {
+                    x: (r.x + r.width - t).max(r.x),
+                    y: r.y,
+                    width: t,
+                    height: r.height,
+                },
+                bc,
+            );
+        }
+        if let Some((ref txt, tc, size)) = cmd.text {
+            text_lines.push((cmd.rect.x + 3.0, cmd.rect.y + 3.0, txt.as_str(), tc, size));
+        }
+    }
+
+    let (glyph_blits, atlas_bytes) = ttf_glyf::prepare_glyph_batch(&text_lines, w, h, font);
+    let stride = (w as usize) * 4;
+    let mut pixels = vec![0u8; stride * (h as usize)];
+    let clear_rgba = [clear.r, clear.g, clear.b, clear.a];
+
+    let hw_threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, 8);
+    let band_rows = (h as usize).div_ceil(hw_threads).max(64);
+
+    if hw_threads <= 1 || (h as usize) <= band_rows {
+        paint_band(
+            &mut pixels,
+            w,
+            0,
+            h,
+            clear_rgba,
+            &rects,
+            &glyph_blits,
+            &atlas_bytes,
+        );
+    } else {
+        let rects_ref = &rects;
+        let blits_ref = &glyph_blits;
+        let atlas_ref = &atlas_bytes;
+        std::thread::scope(|s| {
+            let mut y_cur = 0u32;
+            for band_slice in pixels.chunks_mut(band_rows * stride) {
+                let rows_here = (band_slice.len() / stride) as u32;
+                let y0 = y_cur;
+                let y1 = y0 + rows_here;
+                y_cur = y1;
+                s.spawn(move || {
+                    paint_band(
+                        band_slice, w, y0, y1, clear_rgba, rects_ref, blits_ref, atlas_ref,
+                    );
+                });
+            }
+        });
+    }
+
+    encode_rgba_png_fast(&pixels, w, h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_band(
+    band_pixels: &mut [u8],
+    width: u32,
+    band_y0: u32,
+    band_y1: u32,
+    clear_rgba: [u8; 4],
+    rects: &[(u32, u32, u32, u32, [u8; 4])],
+    blits: &[ttf_glyf::PositionedGlyph],
+    atlas_bytes: &[u8],
+) {
+    papz_simd::fill_rgba_slice(band_pixels, clear_rgba);
+    let stride = (width as usize) * 4;
+
+    for &(rx0, ry0, rx1, ry1, rgba) in rects {
+        if ry1 <= band_y0 || ry0 >= band_y1 {
+            continue;
+        }
+        let cy0 = ry0.max(band_y0);
+        let cy1 = ry1.min(band_y1);
+        let x_off = (rx0 as usize) * 4;
+        let x_end = (rx1 as usize) * 4;
+        for py in cy0..cy1 {
+            let row_base = ((py - band_y0) as usize) * stride;
+            papz_simd::fill_rgba_slice(&mut band_pixels[row_base + x_off..row_base + x_end], rgba);
+        }
+    }
+
+    let by0_i = band_y0 as i32;
+    let by1_i = band_y1 as i32;
+    let fbw_i = width as i32;
+    for g in blits {
+        let gy1 = g.y0 + i32::from(g.height);
+        if gy1 <= by0_i || g.y0 >= by1_i {
+            continue;
+        }
+        let cx0 = g.x0.max(0);
+        let cx1 = (g.x0 + i32::from(g.width)).min(fbw_i);
+        let cy0 = g.y0.max(by0_i);
+        let cy1 = gy1.min(by1_i);
+        if cx0 >= cx1 || cy0 >= cy1 {
+            continue;
+        }
+        let gw = usize::from(g.width);
+        let span = (cx1 - cx0) as usize;
+        let src_dx = (cx0 - g.x0) as usize;
+        for py in cy0..cy1 {
+            let m_row = (g.atlas_offset as usize) + ((py - g.y0) as usize) * gw + src_dx;
+            let dst_off = ((py - by0_i) as usize) * stride + (cx0 as usize) * 4;
+            papz_simd::blend_alpha_mask_rgba(
+                &mut band_pixels[dst_off..dst_off + span * 4],
+                &atlas_bytes[m_row..m_row + span],
+                g.color,
+            );
+        }
+    }
+}
+
+const fn rev_bits16(mut val: u16, bits: u8) -> u16 {
+    let mut out = 0u16;
+    let mut i = 0u8;
+    while i < bits {
+        out = (out << 1) | (val & 1);
+        val >>= 1;
+        i += 1;
+    }
+    out
+}
+
+/// Compile-time RFC 1951 §3.2.6 Fixed-Huffman literal LUT (`0..=255`) -> `(lsb_code, bit_len)`.
+const FIXED_LIT_LUT: [(u16, u8); 256] = {
+    let mut lut = [(0u16, 0u8); 256];
+    let mut sym = 0usize;
+    while sym <= 143 {
+        lut[sym] = (rev_bits16(0x30 + sym as u16, 8), 8);
+        sym += 1;
+    }
+    while sym <= 255 {
+        lut[sym] = (rev_bits16(0x190 + (sym - 144) as u16, 9), 9);
+        sym += 1;
+    }
+    lut
+};
+
+/// Compile-time RFC 1951 §3.2.5 Fixed-Huffman length LUT (`3..=258`) -> `(lsb_code_with_extra, total_bits)`.
+const FIXED_LEN_LUT: [(u16, u8); 259] = {
+    const BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    let mut lut = [(0u16, 0u8); 259];
+    let mut idx = 0usize;
+    while idx < 29 {
+        let sym = 257 + idx;
+        let (h_code, h_bits) = if sym <= 279 {
+            (rev_bits16((1 + idx) as u16, 7), 7u8)
+        } else {
+            (rev_bits16((0xC0 + (sym - 280)) as u16, 8), 8u8)
+        };
+        let eb = EXTRA[idx];
+        let span = 1u16 << eb;
+        let mut d = 0u16;
+        while d < span {
+            let l = (BASE[idx] + d) as usize;
+            if l <= 258 && (idx < 28 || l == 258) {
+                lut[l] = (h_code | (d << h_bits), h_bits + eb);
+            }
+            d += 1;
+        }
+        idx += 1;
+    }
+    lut
+};
+
+struct FastBitWriter {
+    buf: Vec<u8>,
+    bits: u64,
+    cnt: u32,
+}
+
+impl FastBitWriter {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        let mut buf = Vec::with_capacity(cap);
+        buf.push(0x78);
+        buf.push(0x01);
+        Self {
+            buf,
+            bits: 0b011,
+            cnt: 3,
+        }
+    }
+
+    #[inline]
+    fn put(&mut self, word: u32, nbits: u8) {
+        self.bits |= u64::from(word) << self.cnt;
+        self.cnt += u32::from(nbits);
+        if self.cnt >= 32 {
+            self.buf
+                .extend_from_slice(&(self.bits as u32).to_le_bytes());
+            self.bits >>= 32;
+            self.cnt -= 32;
+        }
+    }
+
+    #[inline]
+    fn put_lit(&mut self, b: u8) {
+        let (code, nb) = FIXED_LIT_LUT[b as usize];
+        self.put(u32::from(code), nb);
+    }
+
+    #[inline]
+    fn put_match_dist1(&mut self, mut rem: usize) {
+        let (c258, b258) = FIXED_LEN_LUT[258];
+        let tok258 = u32::from(c258);
+        let len258_bits = b258 + 5;
+        while rem >= 258 {
+            self.put(tok258, len258_bits);
+            rem -= 258;
+        }
+        if rem >= 3 {
+            let (cl, bl) = FIXED_LEN_LUT[rem];
+            self.put(u32::from(cl), bl + 5);
+        } else {
+            for _ in 0..rem {
+                self.put_lit(0);
+            }
+        }
+    }
+
+    #[inline]
+    fn put_match(&mut self, mut rem: usize, dist: usize) {
+        let (d_bits, d_nb) = encode_fixed_dist(dist);
+        while rem > 0 {
+            let chunk = if rem > 258 {
+                if rem - 258 < 3 {
+                    255
+                } else {
+                    258
+                }
+            } else {
+                rem
+            };
+            let (cl, bl) = FIXED_LEN_LUT[chunk];
+            self.put(u32::from(cl), bl);
+            self.put(d_bits, d_nb);
+            rem -= chunk;
+        }
+    }
+
+    #[inline]
+    fn finish_zlib(mut self, adler32: u32) -> Vec<u8> {
+        self.put(0, 7);
+        while self.cnt >= 8 {
+            self.buf.push(self.bits as u8);
+            self.bits >>= 8;
+            self.cnt -= 8;
+        }
+        if self.cnt > 0 {
+            self.buf.push(self.bits as u8);
+        }
+        self.buf.extend_from_slice(&adler32.to_be_bytes());
+        self.buf
+    }
+}
+
+/// Closed-form `O(1)` RFC 1951 §3.2.5 Fixed-Huffman distance encoder (`1..=32768`).
+#[inline]
+const fn encode_fixed_dist(dist: usize) -> (u32, u8) {
+    if dist <= 4 {
+        let dcode = (dist - 1) as u16;
+        return (rev_bits16(dcode, 5) as u32, 5);
+    }
+    let d = (dist - 1) as u32;
+    let ms_bit = 31 - d.leading_zeros();
+    let eb = (ms_bit - 1) as u8;
+    let dcode = (ms_bit * 2 + ((d >> eb) & 1)) as u16;
+    let extra_val = d & ((1u32 << eb) - 1);
+    let huff = rev_bits16(dcode, 5) as u32;
+    (huff | (extra_val << 5), 5 + eb)
+}
+
+fn encode_rgba_png_fast(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let row_bytes = (width as usize) * 4;
+    let h = height as usize;
+    let mut bw = FastBitWriter::with_capacity((row_bytes * h) / 24 + 128);
+    let mut row_buf = vec![0u8; 1 + row_bytes];
+    // Contiguous window over consecutive non-identical (`Sub`) scanlines (`<= 64 KiB` L2-resident)
+    // with 1-cycle epoch invalidation across `O(1)` `Up`-skipped identical rows.
+    let mut recent = Vec::with_capacity((65_536usize).max(2 * (1 + row_bytes)));
+    let mut hash_tab = [(0u16, 0u32); 4096];
+    let mut epoch: u16 = 1;
+
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+
+    let hash4 = |b: &[u8], p: usize| -> usize {
+        let w = u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
+        ((w.wrapping_mul(0x1E35_A7BD)) >> 20) as usize
+    };
+
+    for y in 0..h {
+        let row_start = y * row_bytes;
+        let cur_row = &pixels[row_start..row_start + row_bytes];
+
+        if y > 0 && cur_row == &pixels[row_start - row_bytes..row_start] {
+            s1 = (s1 + 2) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+            s2 = ((u64::from(s2) + (row_bytes as u64) * u64::from(s1)) % 65_521) as u32;
+
+            bw.put_lit(2);
+            if row_bytes > 0 {
+                bw.put_lit(0);
+                bw.put_match_dist1(row_bytes - 1);
+            }
+            recent.clear();
+            epoch = epoch.wrapping_add(1);
+            if epoch == 0 {
+                hash_tab.fill((0, 0));
+                epoch = 1;
+            }
+            continue;
+        }
+
+        row_buf[0] = 1;
+        papz_simd::png_filter_sub_rgba(cur_row, &mut row_buf[1..]);
+
+        for chunk in row_buf.chunks(5_552) {
+            for &b in chunk {
+                s1 += u32::from(b);
+                s2 += s1;
+            }
+            s1 %= 65_521;
+            s2 %= 65_521;
+        }
+
+        if recent.len() + row_buf.len() > 65_536 && !recent.is_empty() {
+            recent.clear();
+            epoch = epoch.wrapping_add(1);
+            if epoch == 0 {
+                hash_tab.fill((0, 0));
+                epoch = 1;
+            }
+        }
+        let base = recent.len();
+        recent.extend_from_slice(&row_buf);
+        let end = recent.len();
+
+        bw.put_lit(1);
+        let mut pos = base + 1;
+        while pos < end {
+            // 1. Fast zero-run RLE (`dist = 1`) over solid color spans turned into `0`s by `Sub`.
+            if pos + 4 <= end && recent[pos..pos + 4] == [0, 0, 0, 0] {
+                let mut z_end = pos + 4;
+                while z_end + 8 <= end && recent[z_end..z_end + 8] == [0u8; 8] {
+                    z_end += 8;
+                }
+                while z_end < end && recent[z_end] == 0 {
+                    z_end += 1;
+                }
+                let run = z_end - pos;
+                if recent[pos - 1] == 0 {
+                    bw.put_match_dist1(run);
+                } else {
+                    bw.put_lit(0);
+                    bw.put_match_dist1(run - 1);
+                }
+                if z_end >= 4 && z_end < end {
+                    hash_tab[hash4(&recent, z_end - 4)] = (epoch, (z_end - 4) as u32);
+                }
+                pos = z_end;
+                continue;
+            }
+
+            // 2. 12-bit 4-byte sliding-window LZ77 match (`dist <= 32768`, repeats across grid cards & glyph rows).
+            if pos + 4 <= end {
+                let h_idx = hash4(&recent, pos);
+                let (prev_ep, prev_pos_u32) = hash_tab[h_idx];
+                hash_tab[h_idx] = (epoch, pos as u32);
+                if prev_ep == epoch {
+                    let cand = prev_pos_u32 as usize;
+                    let dist = pos - cand;
+                    if (1..=32_768).contains(&dist)
+                        && recent[cand..cand + 4] == recent[pos..pos + 4]
+                    {
+                        let max_m = (end - pos).min(2_048);
+                        let mut mlen = 4usize;
+                        while mlen + 8 <= max_m
+                            && recent[cand + mlen..cand + mlen + 8]
+                                == recent[pos + mlen..pos + mlen + 8]
+                        {
+                            mlen += 8;
+                        }
+                        while mlen < max_m && recent[cand + mlen] == recent[pos + mlen] {
+                            mlen += 1;
+                        }
+                        bw.put_match(mlen, dist);
+                        if pos + mlen >= 2 && pos + mlen + 2 <= end {
+                            let anchor = pos + mlen - 2;
+                            hash_tab[hash4(&recent, anchor)] = (epoch, anchor as u32);
+                        }
+                        pos += mlen;
+                        continue;
+                    }
+                }
+            }
+
+            bw.put_lit(recent[pos]);
+            pos += 1;
+        }
+    }
+
+    let idat_data = bw.finish_zlib((s2 << 16) | s1);
+
+    let mut png = Vec::with_capacity(64 + idat_data.len());
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &idat_data);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    png
 }
 
 fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -270,20 +745,8 @@ fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     let crc_start = out.len();
     out.extend_from_slice(kind);
     out.extend_from_slice(data);
-    let crc = crc32_ieee(&out[crc_start..]);
+    let crc = crc32fast::hash(&out[crc_start..]);
     out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
 }
 
 /// Pure-Rust WCAG 2.1 contrast ratio (`1.0` to `21.0`) between two sRGB colors.
@@ -312,6 +775,7 @@ pub fn compute_rgba_ssim(a: &[u8], b: &[u8], width: u32, height: u32) -> Option<
     let blocks_y = height.div_ceil(8);
     let mut ssim_sum = 0.0f64;
     let mut block_count = 0u64;
+    let stride_bytes = (width as usize) * 4;
 
     for by in 0..blocks_y {
         for bx in 0..blocks_x {
@@ -319,6 +783,23 @@ pub fn compute_rgba_ssim(a: &[u8], b: &[u8], width: u32, height: u32) -> Option<
             let y0 = by * 8;
             let x1 = (x0 + 8).min(width);
             let y1 = (y0 + 8).min(height);
+
+            if x1 - x0 == 8 && y1 - y0 == 8 {
+                let off = ((y0 * width + x0) as usize) * 4;
+                let (sa, sb, sa2, sb2, sab, _) =
+                    papz_simd::ssim_8x8_luma_moments(&a[off..], &b[off..], stride_bytes);
+                let mu_a = f64::from(sa) / 64.0;
+                let mu_b = f64::from(sb) / 64.0;
+                let var_a = (f64::from(sa2) / 64.0 - mu_a * mu_a).max(0.0);
+                let var_b = (f64::from(sb2) / 64.0 - mu_b * mu_b).max(0.0);
+                let cov = f64::from(sab) / 64.0 - mu_a * mu_b;
+                let num = (2.0 * mu_a * mu_b + C1) * (2.0 * cov + C2);
+                let den = (mu_a * mu_a + mu_b * mu_b + C1) * (var_a + var_b + C2);
+                ssim_sum += num / den;
+                block_count += 1;
+                continue;
+            }
+
             let n = f64::from((x1 - x0) * (y1 - y0));
             if n <= 0.0 {
                 continue;
@@ -577,6 +1058,7 @@ pub fn compute_rgba_ssim_heatmap(
     let mut min_ssim = 1.0f64;
     let mut total_blocks = 0u32;
     let mut changed_blocks = 0u32;
+    let stride_bytes = (width as usize) * 4;
 
     for by in 0..blocks_y {
         for bx in 0..blocks_x {
@@ -589,53 +1071,72 @@ pub fn compute_rgba_ssim_heatmap(
                 continue;
             }
 
-            let mut sum_a = 0.0f64;
-            let mut sum_b = 0.0f64;
-            let mut max_chan_diff = 0u8;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let idx = ((y * width + x) as usize) * 4;
-                    let la = 0.299 * f64::from(baseline[idx])
-                        + 0.587 * f64::from(baseline[idx + 1])
-                        + 0.114 * f64::from(baseline[idx + 2]);
-                    let lb = 0.299 * f64::from(current[idx])
-                        + 0.587 * f64::from(current[idx + 1])
-                        + 0.114 * f64::from(current[idx + 2]);
-                    sum_a += la;
-                    sum_b += lb;
-                    let dr = baseline[idx].abs_diff(current[idx]);
-                    let dg = baseline[idx + 1].abs_diff(current[idx + 1]);
-                    let db = baseline[idx + 2].abs_diff(current[idx + 2]);
-                    max_chan_diff = max_chan_diff.max(dr).max(dg).max(db);
+            let (block_ssim, max_chan_diff) = if x1 - x0 == 8 && y1 - y0 == 8 {
+                let off = ((y0 * width + x0) as usize) * 4;
+                let (sa, sb, sa2, sb2, sab, mdiff) = papz_simd::ssim_8x8_luma_moments(
+                    &baseline[off..],
+                    &current[off..],
+                    stride_bytes,
+                );
+                let mu_a = f64::from(sa) / 64.0;
+                let mu_b = f64::from(sb) / 64.0;
+                let var_a = (f64::from(sa2) / 64.0 - mu_a * mu_a).max(0.0);
+                let var_b = (f64::from(sb2) / 64.0 - mu_b * mu_b).max(0.0);
+                let cov = f64::from(sab) / 64.0 - mu_a * mu_b;
+                let s = (((2.0 * mu_a * mu_b + C1) * (2.0 * cov + C2))
+                    / ((mu_a * mu_a + mu_b * mu_b + C1) * (var_a + var_b + C2)))
+                    .clamp(0.0, 1.0);
+                (s, mdiff)
+            } else {
+                let mut sum_a = 0.0f64;
+                let mut sum_b = 0.0f64;
+                let mut max_d = 0u8;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let idx = ((y * width + x) as usize) * 4;
+                        let la = 0.299 * f64::from(baseline[idx])
+                            + 0.587 * f64::from(baseline[idx + 1])
+                            + 0.114 * f64::from(baseline[idx + 2]);
+                        let lb = 0.299 * f64::from(current[idx])
+                            + 0.587 * f64::from(current[idx + 1])
+                            + 0.114 * f64::from(current[idx + 2]);
+                        sum_a += la;
+                        sum_b += lb;
+                        let dr = baseline[idx].abs_diff(current[idx]);
+                        let dg = baseline[idx + 1].abs_diff(current[idx + 1]);
+                        let db = baseline[idx + 2].abs_diff(current[idx + 2]);
+                        max_d = max_d.max(dr).max(dg).max(db);
+                    }
                 }
-            }
-            let mu_a = sum_a / n;
-            let mu_b = sum_b / n;
-            let mut var_a = 0.0f64;
-            let mut var_b = 0.0f64;
-            let mut cov = 0.0f64;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let idx = ((y * width + x) as usize) * 4;
-                    let da = (0.299 * f64::from(baseline[idx])
-                        + 0.587 * f64::from(baseline[idx + 1])
-                        + 0.114 * f64::from(baseline[idx + 2]))
-                        - mu_a;
-                    let db = (0.299 * f64::from(current[idx])
-                        + 0.587 * f64::from(current[idx + 1])
-                        + 0.114 * f64::from(current[idx + 2]))
-                        - mu_b;
-                    var_a += da * da;
-                    var_b += db * db;
-                    cov += da * db;
+                let mu_a = sum_a / n;
+                let mu_b = sum_b / n;
+                let mut var_a = 0.0f64;
+                let mut var_b = 0.0f64;
+                let mut cov = 0.0f64;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let idx = ((y * width + x) as usize) * 4;
+                        let da = (0.299 * f64::from(baseline[idx])
+                            + 0.587 * f64::from(baseline[idx + 1])
+                            + 0.114 * f64::from(baseline[idx + 2]))
+                            - mu_a;
+                        let db = (0.299 * f64::from(current[idx])
+                            + 0.587 * f64::from(current[idx + 1])
+                            + 0.114 * f64::from(current[idx + 2]))
+                            - mu_b;
+                        var_a += da * da;
+                        var_b += db * db;
+                        cov += da * db;
+                    }
                 }
-            }
-            var_a /= n;
-            var_b /= n;
-            cov /= n;
-            let block_ssim = (((2.0 * mu_a * mu_b + C1) * (2.0 * cov + C2))
-                / ((mu_a * mu_a + mu_b * mu_b + C1) * (var_a + var_b + C2)))
-                .clamp(0.0, 1.0);
+                var_a /= n;
+                var_b /= n;
+                cov /= n;
+                let s = (((2.0 * mu_a * mu_b + C1) * (2.0 * cov + C2))
+                    / ((mu_a * mu_a + mu_b * mu_b + C1) * (var_a + var_b + C2)))
+                    .clamp(0.0, 1.0);
+                (s, max_d)
+            };
 
             ssim_sum += block_ssim;
             min_ssim = min_ssim.min(block_ssim);

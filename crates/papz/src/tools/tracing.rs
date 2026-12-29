@@ -122,20 +122,19 @@ fn handle_start_tracing(
     ctx: Arc<Mutex<BrowserContextManager>>,
 ) -> ToolFuture<'static> {
     Box::pin(async move {
-        let (cdp, cfg, start_network_index) = {
-            let mut mgr = ctx.lock().await;
+        let (cfg, tabs_arc) = {
+            let mgr = ctx.lock().await;
             if mgr.active_trace.is_some() {
                 let mut resp = ToolResponse::new();
                 resp.add_error("Tracing is already active; call browser_stop_tracing first.");
                 return Ok(resp.to_mcp_result());
             }
-            let cdp = mgr.ensure_ready().await?;
-            let cfg = mgr.config.clone();
-            let net_idx = {
-                let st = mgr.shared_tabs.lock().await;
-                st.current().map(|t| t.next_request_index).unwrap_or(1)
-            };
-            (cdp, cfg, net_idx)
+            (mgr.config.clone(), Arc::clone(&mgr.shared_tabs))
+        };
+        let cdp = BrowserContextManager::ensure_ready_shared(&ctx).await?;
+        let start_network_index = {
+            let st = tabs_arc.lock().await;
+            st.current().map(|t| t.next_request_index).unwrap_or(1)
         };
 
         let categories = resolve_trace_categories(&args);
@@ -184,38 +183,37 @@ fn handle_stop_tracing(
     ctx: Arc<Mutex<BrowserContextManager>>,
 ) -> ToolFuture<'static> {
     Box::pin(async move {
-        let (cdp, cfg, trace, net_snapshot) = {
+        let (cfg, trace, tabs_arc) = {
             let mut mgr = ctx.lock().await;
             let Some(trace) = mgr.active_trace.take() else {
                 let mut resp = ToolResponse::new();
                 resp.add_error("Tracing is not started.");
                 return Ok(resp.to_mcp_result());
             };
-            let cdp = mgr.ensure_ready().await?;
-            let cfg = mgr.config.clone();
-            let net_entries: Vec<Value> = {
-                let st = mgr.shared_tabs.lock().await;
-                st.current()
-                    .map(|t| {
-                        t.network
-                            .iter()
-                            .filter(|n| n.index >= trace.start_network_index)
-                            .map(|n| {
-                                json!({
-                                    "index": n.index,
-                                    "method": n.method,
-                                    "url": n.url,
-                                    "resourceType": n.resource_type,
-                                    "status": n.status,
-                                    "failedError": n.failed_error,
-                                    "mimeType": n.mime_type,
-                                })
+            (mgr.config.clone(), trace, Arc::clone(&mgr.shared_tabs))
+        };
+        let cdp = BrowserContextManager::ensure_ready_shared(&ctx).await?;
+        let net_snapshot: Vec<Value> = {
+            let st = tabs_arc.lock().await;
+            st.current()
+                .map(|t| {
+                    t.network
+                        .iter()
+                        .filter(|n| n.index >= trace.start_network_index)
+                        .map(|n| {
+                            json!({
+                                "index": n.index,
+                                "method": n.method,
+                                "url": n.url,
+                                "resourceType": n.resource_type,
+                                "status": n.status,
+                                "failedError": n.failed_error,
+                                "mimeType": n.mime_type,
                             })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            (cdp, cfg, trace, net_entries)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
         };
 
         // 1. Subscribe BEFORE `Tracing.end` so we cannot miss `Tracing.tracingComplete`.

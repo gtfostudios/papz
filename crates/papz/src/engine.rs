@@ -420,6 +420,7 @@ pub trait BrowserEngine: Send + Sync {
         _max_depth: Option<usize>,
         _boxes: bool,
         _preserve_refs: bool,
+        _include_hidden: bool,
     ) -> Option<EngineFuture<'a, String>> {
         None
     }
@@ -698,10 +699,17 @@ impl BrowserEngine for BuiltinEngine {
         max_depth: Option<usize>,
         boxes: bool,
         preserve_refs: bool,
+        include_hidden: bool,
     ) -> Option<EngineFuture<'a, String>> {
         Some(Box::pin(async move {
-            self.inner
-                .snapshot_yaml(tab, target, max_depth, boxes, preserve_refs)
+            self.inner.snapshot_yaml_with_options(
+                tab,
+                target,
+                max_depth,
+                boxes,
+                preserve_refs,
+                include_hidden,
+            )
         }))
     }
 

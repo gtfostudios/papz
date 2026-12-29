@@ -107,14 +107,12 @@ fn handle_start_recording(
             .unwrap_or("typescript")
             .to_string();
 
-        let (cdp, sid, cfg) = {
+        let (cdp, sid, cfg) = BrowserContextManager::active_session_shared(&ctx).await?;
+        {
             let mut mgr = ctx.lock().await;
-            let cfg = mgr.config.clone();
-            let (cdp, sid) = mgr.active_session().await?;
             mgr.recording_active = true;
             mgr.recording_format = format.clone();
-            (cdp, sid, cfg)
-        };
+        }
 
         let install_expr = r#"(() => {
             if (window.__cdpMcpRecorder && window.__cdpMcpRecorder.teardown) {
@@ -220,7 +218,7 @@ fn handle_stop_recording(
     ctx: Arc<Mutex<BrowserContextManager>>,
 ) -> ToolFuture<'static> {
     Box::pin(async move {
-        let (cdp, sid, cfg, format) = {
+        let format = {
             let mut mgr = ctx.lock().await;
             if !mgr.recording_active {
                 let mut resp = ToolResponse::new();
@@ -230,11 +228,9 @@ fn handle_stop_recording(
                 return Ok(resp.to_mcp_result());
             }
             mgr.recording_active = false;
-            let format = mgr.recording_format.clone();
-            let cfg = mgr.config.clone();
-            let (cdp, sid) = mgr.active_session().await?;
-            (cdp, sid, cfg, format)
+            mgr.recording_format.clone()
         };
+        let (cdp, sid, cfg) = BrowserContextManager::active_session_shared(&ctx).await?;
 
         let drain_expr = r#"(() => {
             const rec = window.__cdpMcpRecorder;

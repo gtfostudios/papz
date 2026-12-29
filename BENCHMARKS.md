@@ -1,11 +1,13 @@
 # Benchmarks
 
-All benchmarks compare `papz` (Rust `v0.2.1`) directly against Microsoft's `@playwright/mcp` (Node.js), Node/Puppeteer QA scripts, and full external browser process trees (`chrome-headless-shell`, `Firefox`, `Servo`) on real Linux hardware with verbatim `/proc/<pid>/smaps_rollup` and `/proc/<pid>/status` measurements.
+All benchmarks compare `papz` (Rust `v0.2.2`) directly against Microsoft's `@playwright/mcp` (Node.js), Node/Puppeteer QA scripts, and full external browser process trees (`chrome-headless-shell`, `Firefox`, `Servo`) on real Linux hardware across four CPU classes with verbatim `/proc/<pid>/smaps_rollup` and `/proc/<pid>/status` measurements.
 
 ## Test Hardware and Software
 
-- **ARM64 Reference Host (Same-Hardware Built-In & Multi-Browser Comparison):** Raspberry Pi 5 (4-core ARM64 Cortex-A76, Linux `7.0.0-1024-raspi aarch64`, `12.07 MiB` stripped `papz v0.2.1` single binary, `5.51 MiB` idle `Pss` / `8.59 MiB` idle `VmRSS` on 16 KiB kernel pages)
-- **x86_64 Reference Host (`papz v0.2.1` Built-In Engine):** Intel Core i9-14900K (32 threads, Linux `6.18.58.1-microsoft-standard-WSL2 x86_64`, `14.47 MiB` stripped single binary, `4.41 MiB` idle `Pss` / `6.69 MiB` idle `VmRSS` on 4 KiB kernel pages)
+- **Desktop `x86_64` Host (`AVX2`):** Intel Core i9-14900K (`32` threads, Linux `6.18 x86_64`, `13.71 MiB` stripped `papz v0.2.2` single binary, `5.11 MiB` idle `Pss` / `6.97 MiB` idle `VmRSS`)
+- **Laptop `x86_64` Host (`AVX2`):** Intel Core i7-6700HQ (`8` threads @ `2.60 GHz`, Linux `7.0 x86_64`, `13.71 MiB` stripped single binary, `4.63 MiB` idle `Pss` / `6.84 MiB` idle `VmRSS`)
+- **Low-Power `x86_64` Host (`SSE4.2` / `SSSE3`, Non-AVX2):** Intel Celeron J4105 (`4` threads @ `1.50 GHz`, Linux `7.3 x86_64`, `13.71 MiB` stripped single binary, `4.65 MiB` idle `Pss` / `6.94 MiB` idle `VmRSS`)
+- **ARM64 Reference Host (`NEON` + `ARMv8.2 DotProd`):** Raspberry Pi 5 (`4x ARM Cortex-A76`, Linux `7.0.0-1024-raspi aarch64`, `11.26 MiB` stripped `papz v0.2.2` single binary, `6.15 MiB` idle `Pss` / `7.64 MiB` idle `VmRSS`)
 - **External Browsers Measured (`aarch64`):** `Google Chrome for Testing 159.0.8154.6` (`chrome-headless-shell`), `Mozilla Firefox 162.0.2`, `Servo 0.9.0-d3c09dcb1`
 
 ## 1. Full-Stack Process-Tree Comparison (`papz` + Browser Engine Combined)
@@ -14,21 +16,25 @@ Replacing Node.js eliminated the 132 to 170 MB driver overhead, leaving the exte
 
 Measured across `papz` plus all child browser processes (`/proc/<pid>/smaps_rollup` `Pss` physical RAM, `VmRSS`, OS threads, and cumulative CPU time) when navigating to a local HTML5 + CSS Grid/Flexbox + persistent JS (`history.replaceState`) page, taking an ARIA snapshot, and capturing a TrueType `glyf` PNG screenshot:
 
-| Full Stack (`papz` + Engine) | Extra Engine Disk | Cold Nav + Snapshot | Screenshot | Procs / Threads | Total `Pss` (After Snapshot) | Total `Pss` (After Screenshot) | Total CPU Time |
+| Full Stack (`papz` + Engine, 7-Run Medians) | Extra Engine Disk | Cold Nav + Snapshot | 6,000-Op DOM + Storage | Screenshot (`1280x720`) | Procs / Threads | Total `Pss` (After Snapshot) | Total `Pss` (After Screenshot) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`papz --browser builtin`** (`v0.2.1`, Measured `aarch64`) | **`0 MiB`** (`12.1 MiB` total `papz`) | **`6.96 ms`** | **`12.12 ms`** | **`1` / `3`** | **`8.18 MiB`** (`12.59 MiB` RSS) | **`8.25 MiB`** (`12.77 MiB` RSS) | **`10.0 ms`** |
-| **`papz --browser builtin`** (`v0.2.1`, Measured `x86_64`) | **`0 MiB`** (`14.5 MiB` total `papz`) | **`2.86 ms`** | **`5.83 ms`** | **`1` / `3`** | **`8.77 MiB`** (`11.05 MiB` RSS) | **`9.89 MiB`** (`12.17 MiB` RSS) | **`< 5.0 ms`** |
-| **`papz --browser chromium`** (`chrome-headless-shell 159`, `aarch64`) | `283 MiB` | `284.27 ms` | `44.59 ms` | `9` / `61` | `220.88 MiB` (`474.83 MiB` RSS) | `226.50 MiB` (`481.59 MiB` RSS) | `430.0 ms` |
-| **`papz --browser servo`** (`Servo 0.9.0`, `aarch64`) | `131 MiB` | `3,128.38 ms` | `40.25 ms` | `2` / `58` | `347.63 MiB` (`354.04 MiB` RSS) | `353.49 MiB` (`359.91 MiB` RSS) | `680.0 ms` |
-| **`papz --browser firefox`** (`Firefox 162.0.2`, `aarch64`) | `308 MiB` | `4,007.99 ms` | `71.32 ms` | `10` / `212` | `532.09 MiB` (`1,040.84 MiB` RSS) | `539.74 MiB` (`1,049.98 MiB` RSS) | `7,990.0 ms` |
+| **`papz --browser builtin`** (`v0.2.2`, Core i9-14900K `x86_64`) | **`0 MiB`** (`13.7 MiB` total) | **`3.23 ms`** | **`5.38 ms` (`11.55 MiB`)** | **`2.57 ms`** | **`1` / `3`** | **`8.77 MiB`** (`10.75 MiB` RSS) | **`15.29 MiB`** (`17.36 MiB` RSS) |
+| **`papz --browser builtin`** (`v0.2.2`, Core i7-6700HQ `x86_64`) | **`0 MiB`** (`13.7 MiB` total) | **`7.40 ms`** | **`12.70 ms` (`10.93 MiB`)** | **`5.68 ms`** | **`1` / `3`** | **`8.25 MiB`** (`10.62 MiB` RSS) | **`14.51 MiB`** (`17.03 MiB` RSS) |
+| **`papz --browser builtin`** (`v0.2.2`, Pi 5 Cortex-A76 `aarch64`) | **`0 MiB`** (`11.3 MiB` total) | **`8.19 ms`** | **`16.32 ms` (`13.38 MiB`)** | **`11.38 ms`** | **`1` / `3`** | **`10.93 MiB`** (`12.61 MiB` RSS) | **`25.80 MiB`** (`27.66 MiB` RSS) |
+| **`papz --browser builtin`** (`v0.2.2`, Celeron J4105 `x86_64`) | **`0 MiB`** (`13.7 MiB` total) | **`13.48 ms`** | **`32.90 ms` (`11.43 MiB`)** | **`10.45 ms`** | **`1` / `3`** | **`8.45 MiB`** (`10.82 MiB` RSS) | **`14.73 MiB`** (`17.34 MiB` RSS) |
+| **`papz --browser chromium`** (`chrome-headless-shell 159`, `aarch64`) | `283 MiB` | `284.27 ms` | n/a | `44.59 ms` | `9` / `61` | `220.88 MiB` (`474.83 MiB` RSS) | `226.50 MiB` (`481.59 MiB` RSS) |
+| **`papz --browser servo`** (`Servo 0.9.0`, `aarch64`) | `131 MiB` | `3,128.38 ms` | n/a | `40.25 ms` | `2` / `58` | `347.63 MiB` (`354.04 MiB` RSS) | `353.49 MiB` (`359.91 MiB` RSS) |
+| **`papz --browser firefox`** (`Firefox 162.0.2`, `aarch64`) | `308 MiB` | `4,007.99 ms` | n/a | `71.32 ms` | `10` / `212` | `532.09 MiB` (`1,040.84 MiB` RSS) | `539.74 MiB` (`1,049.98 MiB` RSS) |
 
-### 16-Tab Parallel Multi-Tab Scaling & 12-Viewport SSIM Diffing (`papz --browser builtin`, `v0.2.1`)
+### 16-Tab Parallel Multi-Tab Scaling & 12-Viewport SSIM Diffing (`papz --browser builtin`, `v0.2.2`)
 
-Opening **16 concurrent active tabs** inside a single `papz --browser builtin` session (each tab holding its own `u32` Arena DOM, CSS Grid layout, persistent QuickJS-ng ES2023 worker thread, SPA `History` state, and distilled ARIA snapshot):
+Opening **16 concurrent active tabs** inside a single `papz --browser builtin` session (each tab holding its own `u32` Arena DOM, CSS Grid layout, persistent `W^X` QuickJS-ng ES2023 worker thread, SPA `History` state, and OWASP LLM01-filtered ARIA snapshot, with unprivileged Linux `Landlock` + `seccomp-bpf` confinement active):
 
-- **ARM64 Cortex-A76 (`aarch64`, 16 KiB kernel pages):** **`120.25 ms` total** (`7.52 ms` per tab), **`37.35 MiB Pss`** (`41.77 MiB VmRSS`, `18` OS threads, `90.0 ms` cumulative CPU). That is **5.9x less physical RAM across 16 live `builtin` tabs than 1 single headless Chromium tab (`220.88 MiB Pss`)** on the exact same ARM64 host.
-- **Intel Core i9-14900K (`x86_64`, 4 KiB kernel pages):** **`60.39 ms` total** (`3.77 ms` per tab), **`19.93 MiB Pss`** (`22.20 MiB VmRSS`, `18` OS threads, `40.0 ms` cumulative CPU), **11.1x less physical RAM than 1 headless Chromium tab**.
-- **12-Viewport `8x8` SSIM Visual Regression (`papz --browser builtin visual-regression`, 4 routes x 3 viewports):** Captures 12 anti-aliased TrueType `glyf` PNG baselines in **`1.23 s` (`aarch64`) / `1.20 s` (`x86_64`)** and completes full `8x8` SSIM comparison + 12 thermal diff heatmap PNGs + `visual-regression-report.html` in **`1.30 s` (`aarch64`) / `1.29 s` (`x86_64`)**.
+- **Intel Core i9-14900K (`x86_64`):** **`78.08 ms` total** (`4.88 ms` per tab), **`20.87 MiB Pss`** (`22.86 MiB VmRSS`, `18` OS threads, `40.0 ms` cumulative CPU), **10.6x less physical RAM than 1 headless Chromium tab**.
+- **Intel Core i7-6700HQ (`x86_64`):** **`129.91 ms` total** (`8.12 ms` per tab), **`20.55 MiB Pss`** (`22.91 MiB VmRSS`, `18` OS threads, `100.0 ms` cumulative CPU).
+- **Intel Celeron J4105 (`1.50 GHz x86_64`):** **`217.27 ms` total** (`13.58 ms` per tab), **`18.94 MiB Pss`** (`21.32 MiB VmRSS`, `18` OS threads, `190.0 ms` cumulative CPU), proving runtime `SSSE3`/`SSE2` fallback runs cleanly without `AVX2`.
+- **ARM64 Cortex-A76 (`aarch64`, Raspberry Pi 5):** **`136.42 ms` total** (`8.53 ms` per tab), **`44.81 MiB Pss`** (`46.49 MiB VmRSS`, `18` OS threads, `110.0 ms` cumulative CPU). That is **4.9x less physical RAM across 16 live `builtin` tabs than 1 single headless Chromium tab (`220.88 MiB Pss`)** on the exact same ARM64 host.
+- **12-Viewport `8x8` SSIM Visual Regression (`papz --browser builtin visual-regression`, 4 routes x 3 viewports):** Captures 12 anti-aliased TrueType `glyf` PNG baselines in **`1.23 s` (`aarch64`) / `1.20 s` (`x86_64`)** and completes full SIMD `8x8` SSIM comparison + 12 thermal diff heatmap PNGs + `visual-regression-report.html` in **`1.30 s` (`aarch64`) / `1.29 s` (`x86_64`)**.
 
 *(Honest trade-off: `papz --browser builtin` targets fast headless navigation, DOM/ES2023 scripts, `fetch()`, `WebSocket`, ARIA snapshots, Flexbox/Grid layout and WCAG contrast audits, Set-of-Mark PNG screenshots, and selectable vector PDFs without WebGL/WebGPU 3D rendering, DRM video playback, or background ServiceWorkers. Pages needing full Blink/Gecko APIs run via `--browser chromium|firefox` or `papz relay`.)*
 

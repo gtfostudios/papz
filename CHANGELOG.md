@@ -4,6 +4,26 @@ All notable changes to `papz` are documented here.
 
 ---
 
+## [0.2.2] (2026-12-29)
+
+### Added
+- **Portable Runtime-Dispatched CPU SIMD Leaf Crate (`papz-simd`):** Added a zero-dependency SIMD leaf crate dispatching `AVX2` (256-bit), `SSSE3`/`SSE2` (128-bit baseline `x86_64`), and `aarch64` `NEON` + `ARMv8.2 DotProd` (`UDOT`) with bit-exact portable SWAR fallbacks for HTML `<` scanning, RGBA framebuffer fills, PNG `Sub` scanline filtering, subpixel glyph alpha-mask blending, and single-pass integer BT.601 `8x8` SSIM moments, while preserving `#![forbid(unsafe_code)]` across all 9 upper foundation and browser crates.
+- **In-Tree `BinaryFuse8`, `LZ4` Cold-Tab Parking, and `256`-Entry MIME Jump Table (`papz-math`, `papz-wire`, `papz-builtin`):** Added `#![forbid(unsafe_code)]` `BinaryFuse8` (`~9 bits/key`, sub-10ns domain filtering over a contiguous byte arena), `#![forbid(unsafe_code)]` `LZ4` block compression for idle background tab text slabs (`[builtin] park_idle_tab_secs = 30` with transparent rehydration on tab access), and a 256-entry `MIME_FIRST_BYTE_LUT` sniffer honoring `X-Content-Type-Options: nosniff` and flagging HTML polyglot prefixes.
+- **`128 KiB` Subpixel Glyph Alpha-Mask Atlas, Multi-Core Band Paint & Fast Fixed-Huffman + LZ77 PNG Encoder (`papz-paint`):** Added a `128 KiB` `GlyphMaskAtlas` keyed by `(font_id, glyph_id, size_q4, subpx_x_q2)` with single-pass signed-area analytic scanline coverage, `std::thread::scope` 64-row parallel band rasterization (`render_commands_to_png`), and `encode_rgba_png_fast` combining `O(1)` identical-row `Up` filter RLE, SIMD `Sub` filtering, a 4-byte sliding-window LZ77 matcher (`dist <= 32768`), and single-block RFC 1951 Fixed-Huffman bit packing.
+
+### Changed
+- **Zero-JSON Primitive QuickJS-ng DOM Reflectors & Contiguous Attribute Spans (`papz-builtin`, `papz-dom`, `papz-style`):** Replaced per-wrap `DomNode` closures and JSON-string DOM FFI calls with one shared top-level `DomNode` prototype (enabling QuickJS-ng polymorphic inline caching), primitive `Option<u32>`/`u32`/`Vec<u32>` `rquickjs` bindings, lazy `scrollWidth`/`scrollHeight` layout evaluation, origin-scoped JS `Map` mirrors for `localStorage`/`sessionStorage` with deferred `StorageBackend::flush`, contiguous `AttrSpan` attribute storage (`0` per-element `Vec` allocations), unified 16-byte `ByteView` (`buf: [u8; 12]`) inline string resolution, and zero-allocation `TagAtom` / `CssPropAtom` ASCII case folding.
+- **Lock-Free Async `.await` Boundaries (`crates/papz`):** Dropped all mutex guards prior to `.await` suspension points across `context.rs`, `relay.rs`, `script.rs`, and `tools/*.rs`, and enabled `#![warn(clippy::await_holding_lock)]`.
+
+### Security
+- **Unprivileged Linux `Landlock` + `W^X` `seccomp-bpf` Self-Sandbox (`sandbox.rs`, `[security] sandbox = "auto"`):** Enforces `PR_SET_NO_NEW_PRIVS`, `Landlock` ABI v1 to v5 filesystem and optional `allow_tcp_ports` confinement (blocking `~/.ssh`, `~/.aws`, `~/.gnupg`, and host secrets in kernel space), and a strict `W^X` `seccomp-bpf` syscall filter denying executable memory mappings (`PROT_EXEC` on `mmap`/`mprotect`), `execve`, `ptrace`, `bpf`, and `userfaultfd` by default on Linux `x86_64` and `aarch64` (`--no-sandbox` disables).
+- **OWASP LLM01 Hidden Prompt-Injection Filter (`papz-dom`, `[security] filter_hidden_prompt_injection = true`):** Strips visually invisible or camouflaged `< 1.15:1` contrast nodes (`opacity: 0`, `font-size: 0`, zero-area `clip`/`clip-path`, off-screen negative-coordinate traps, and white-on-white text) from `browser_snapshot` by default, appends `[security: N hidden nodes omitted]` when triggered, and exposes `--include-hidden` / `includeHidden` for QA inspection.
+
+### Benchmarks
+- **Multi-Architecture `v0.2.2` Built-In Engine Gains ([BENCHMARKS.md](BENCHMARKS.md), [TESTING.md](TESTING.md)):** Shrunk stripped distribution binaries to **`13.71 MiB` (`x86_64`) and `11.26 MiB` (`aarch64`)**; accelerated the 6,000-operation JS DOM + `localStorage` loop by **9.7x to 17.1x** (`65.02 ms` down to **`5.38 ms` at `11.55 MiB Pss`** on Core i9-14900K; `278.69 ms` down to **`16.32 ms` at `13.38 MiB Pss`** on Raspberry Pi 5 Cortex-A76; `320.09 ms` down to **`32.90 ms` at `11.43 MiB Pss`** on Celeron J4105); accelerated warm `1280x720` PNG screenshots by **2.8x to 5.6x** (**`2.57 ms`** on Core i9-14900K, **`5.68 ms`** on Core i7-6700HQ, **`10.45 ms`** on Celeron J4105, **`11.38 ms`** on Raspberry Pi 5); and held 16 concurrent active tabs to **`18.94 to 20.87 MiB Pss` on `x86_64` (`78.08 ms` total on i9) and `44.81 MiB Pss` on `aarch64` (`136.42 ms` total)**.
+
+---
+
 ## [0.2.1] (2026-12-29)
 
 ### Added

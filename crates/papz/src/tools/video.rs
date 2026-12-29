@@ -246,17 +246,15 @@ async fn install_cursor_overlay(cdp: &crate::cdp::CdpClient, sid: &str, timeout:
 
 fn handle_start_video(args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> ToolFuture<'static> {
     Box::pin(async move {
-        let (cdp, sid, cfg) = {
-            let mut mgr = ctx.lock().await;
+        {
+            let mgr = ctx.lock().await;
             if mgr.active_video.is_some() {
                 let mut resp = ToolResponse::new();
                 resp.add_error("Video recording is already active; call browser_stop_video first.");
                 return Ok(resp.to_mcp_result());
             }
-            let cfg = mgr.config.clone();
-            let (cdp, sid) = mgr.active_session().await?;
-            (cdp, sid, cfg)
-        };
+        }
+        let (cdp, sid, cfg) = BrowserContextManager::active_session_shared(&ctx).await?;
 
         let fps = args
             .get("fps")
@@ -416,17 +414,16 @@ fn handle_start_video(args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> To
 
 fn handle_stop_video(_args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> ToolFuture<'static> {
     Box::pin(async move {
-        let (cdp, cfg, mut vid) = {
+        let (cfg, mut vid) = {
             let mut mgr = ctx.lock().await;
             let Some(vid) = mgr.active_video.take() else {
                 let mut resp = ToolResponse::new();
                 resp.add_result("No videos were recorded.");
                 return Ok(resp.to_mcp_result());
             };
-            let cdp = mgr.ensure_ready().await?;
-            let cfg = mgr.config.clone();
-            (cdp, cfg, vid)
+            (mgr.config.clone(), vid)
         };
+        let cdp = BrowserContextManager::ensure_ready_shared(&ctx).await?;
 
         let _ = cdp
             .call(

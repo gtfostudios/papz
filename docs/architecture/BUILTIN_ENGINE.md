@@ -1,8 +1,8 @@
 # `papz` Built-In Zero-Copy Rust Browser Engine Specification
 
-> **Target Milestone:** `papz v0.2.1` (`BrowserKind::Builtin`, `--browser builtin`)
+> **Target Milestone:** `papz v0.2.2` (`BrowserKind::Builtin`, `--browser builtin`)
 > **License:** `MIT OR Apache-2.0`
-> **Safety Posture:** `#![forbid(unsafe_code)]` across all network, HTML, DOM, CSS, layout, paint, PDF, and foundation crates (C99 FFI isolated strictly inside the QuickJS-ng `rquickjs` script crate).
+> **Safety Posture:** `#![forbid(unsafe_code)]` across all 9 network, HTML, DOM, CSS, layout, paint, PDF, and foundation crates (runtime CPU SIMD intrinsics isolated inside the zero-dep `papz-simd` leaf crate; C99 FFI isolated inside QuickJS-ng `rquickjs` under a Linux `Landlock` + `W^X` `seccomp-bpf` self-sandbox).
 > **Related Docs:** [README.md](../../README.md) | [CONFIGURATION.md](../../CONFIGURATION.md) | [Standards Matrix](../standards/STANDARDS_MATRIX.md) | [BENCHMARKS.md](../../BENCHMARKS.md) | [TESTING.md](../../TESTING.md) | [SECURITY.md](../../SECURITY.md)
 
 ---
@@ -23,28 +23,29 @@ When a page genuinely requires WebGL, WebRTC media streams, Widevine DRM, or an 
 
 ## 2. Cargo Workspace Architecture
 
-`papz v0.2.0` transitions from a single crate to a flat Cargo workspace sharing one warm `target/` directory, `lto = "thin"` (daily) / `lto = "fat"` (release distribution), `panic = "abort"`, and `mimalloc` on Linux daemon builds:
+`papz v0.2.x` uses an 11-crate flat Cargo workspace sharing one warm `target/` directory, `lto = "thin"` (daily) / `lto = "fat"` (`release-dist`), `panic = "abort"`, and the system allocator (avoiding per-thread arena commit overhead across 16+ tab worker threads):
 
 ```text
 papz/
 ├── Cargo.toml                  # Workspace root (MIT OR Apache-2.0, panic = "abort")
 ├── crates/
-│   ├── papz-math/              # #![forbid(unsafe_code)] BinaryFuse8, SIMD hash, EWMA/histograms, O(n) globs
+│   ├── papz-simd/              # Zero-dep runtime AVX2, SSSE3/SSE2, NEON + DotProd & SWAR kernels
+│   ├── papz-math/              # #![forbid(unsafe_code)] BinaryFuse8, LZ4 block codec, AncestorBloom, globs
 │   ├── papz-net/               # #![forbid(unsafe_code)] CIDR, IPv4-mapped IPv6, connect-time SSRF, GCRA
 │   ├── papz-sec/               # #![forbid(unsafe_code)] ct_eq, BLAKE3 + Merkle trees, path jail, atomic_write
-│   ├── papz-wire/              # #![forbid(unsafe_code)] HTTP/1.1 + RFC 9113 H2 + HPACK, DNS cache, RFC 9111/9842
-│   ├── papz-dom/               # #![forbid(unsafe_code)] NEON/AVX2/SWAR HTML5 tape, u32 Arena, 16B ByteView, XPath
-│   ├── papz-style/             # #![forbid(unsafe_code)] Scoped CSS tokenizer, cascade, stack ancestor Bloom filter
+│   ├── papz-wire/              # #![forbid(unsafe_code)] HTTP/1.1 + RFC 9113 H2 + HPACK, 256-entry MIME LUT
+│   ├── papz-dom/               # #![forbid(unsafe_code)] SIMD HTML5 scan, u32 Arena, 16B ByteView, OWASP LLM01 filter
+│   ├── papz-style/             # #![forbid(unsafe_code)] Zero-alloc CssPropAtom, cascade, stack ancestor Bloom
 │   ├── papz-layout/            # #![forbid(unsafe_code)] Taffy (no taffy_tree) + Spineless dirty heap + SFNT metrics
-│   ├── papz-paint/             # #![forbid(unsafe_code)] 64x64 dirty-tile RGBA rasterizer, SoM overlays, PDF 1.7
-│   ├── papz-builtin/           # QuickJS-ng ROM bytecode + exotic TapeBuf/DOM proxies + BrowserEngine impl
-│   └── papz/                   # MCP server, Code Mode host, external CDP/BiDi/WebDriver backends, QA CLI, relay
+│   ├── papz-paint/             # #![forbid(unsafe_code)] 128 KiB glyph atlas, parallel bands, Fixed-Huffman+LZ77 PNG
+│   ├── papz-builtin/           # Shared DomNode prototype, primitive u32 FFI, LZ4 cold-tab parking, BrowserEngine
+│   └── papz/                   # MCP server, Landlock + W^X seccomp-bpf sandbox, Code Mode, CDP/BiDi/WebDriver, QA CLI
 ```
 
 ### Clean Public Dependency & Storage Boundary
 
-- **Shared GTFO Tier-1 public crates:** `sqwsh` (`http-codecs`, `fsst`, `lz4`), `jarrah-json` (`TapeBuf`), `yabby-xml` (XML/XHTML/SVG + entities + encoding), `gander-mime` (`10.7 ns` MIME jump table + `343 MB/s` static `html-text`), `piccy` (header-only image dimension probes, WebP/AVIF, `fast-ssim2`), and `scribbly-md` (Arena-DOM to CommonMark/GFM emitter).
-- **Pluggable `StorageBackend` trait:** `papz-wire` defines `pub trait StorageBackend: Send + Sync` for persistent cookies, `localStorage`, `IndexedDB` key-value tables, and HTTP disk cache entries. Default public builds use `FsstDiskCacheBackend` (`sqwsh` `FSST+` + atomic file swaps); downstream embedders can inject custom embedded database backends out-of-tree without adding private dependencies to `Cargo.toml`.
+- **Dependency-minimal in-tree kernels:** `papz` links `sqwsh` (`http-codecs`, `fsst`) for HTTP `zstd`/`br`/`gzip`/RFC 9842 `dcz`/`dcb` streams and implements `#![forbid(unsafe_code)]` `BinaryFuse8`, `LZ4` cold-tab block compression, a `256`-entry MIME jump-table sniffer, 64-byte image header dimension probes, and single-block Fixed-Huffman + sliding-window LZ77 PNG encoding directly in-tree without extra external crate dependencies.
+- **Pluggable `StorageBackend` trait:** `papz-wire` defines `pub trait StorageBackend: Send + Sync` (including deferred `flush`) for persistent cookies, `localStorage`, and HTTP disk cache entries. Default public builds use `FsstDiskCacheBackend` (`sqwsh` `FSST+` + atomic file swaps); downstream embedders can inject custom embedded database backends out-of-tree without adding private dependencies to `Cargo.toml`.
 
 ---
 
@@ -125,13 +126,13 @@ Before wiring `papz-builtin`, four existing `v0.1.1` internal bypasses in `crate
 
 ---
 
-## 6. Target vs. Measured Performance Envelope (`v0.2.0`)
+## 6. Target vs. Measured Performance Envelope (`v0.2.2`)
 
-| Metric | `papz + Chromium 159` (Measured ARM64) | `papz + Builtin` Target (`v0.2.0`) | `papz + Builtin` Measured (`v0.2.0`, `x86_64`) |
+| Metric | `papz + Chromium 159` (Measured ARM64) | `papz + Builtin` Measured (`v0.2.2`, `aarch64` Pi 5) | `papz + Builtin` Measured (`v0.2.2`, `x86_64` i9-14900K) |
 | :--- | ---: | ---: | ---: |
-| **Total Install Size (Driver + Engine)** | `6.8 + 283 = 289.8 MiB` | `~9 to 15 MiB` single binary (`0` extra deps) | **`14 MiB` single binary (`0` extra deps)** |
-| **OS Processes / Threads (1 Active Tab)** | `9` procs / `61` threads | `1` proc / `2 to 4` threads | **`1` proc / `3` threads** |
-| **Stage-1 Physical RAM (`Pss`, Nav + ARIA Snapshot)** | `220.9 MiB` (`474.8 MiB VmRSS`) | `10 to 16 MiB Pss` | **`8.14 MiB Pss` (`10.34 MiB VmRSS`)** |
-| **Stage-3 Physical RAM (`Pss`, Post-Screenshot)** | `226.5 MiB` (`481.6 MiB VmRSS`) | `18 to 28 MiB Pss` | **`8.45 MiB Pss` (`10.65 MiB VmRSS`)** |
-| **Loopback Cold Navigation + ARIA Snapshot** | `284.3 ms` | `< 5.0 ms` | **`2.38 ms` (`3.58 ms` PNG screenshot)** |
-| **16-Tab Parallel Active Session Total RAM** | `> 1,400 MiB` | `< 55 MiB` | **`17.41 MiB Pss` (`19.61 MiB VmRSS`, `48.16 ms`)** |
+| **Total Install Size (Driver + Engine)** | `289.8 MiB` | **`11.26 MiB` single binary (`0` extra deps)** | **`13.71 MiB` single binary (`0` extra deps)** |
+| **OS Processes / Threads (1 Active Tab)** | `9` procs / `61` threads | **`1` proc / `3` threads** | **`1` proc / `3` threads** |
+| **Stage-1 Physical RAM (`Pss`, Nav + ARIA Snapshot)** | `220.9 MiB` (`474.8 MiB VmRSS`) | **`10.93 MiB Pss` (`12.61 MiB VmRSS`)** | **`8.77 MiB Pss` (`10.75 MiB VmRSS`)** |
+| **6,000-Op JS DOM + `localStorage` Loop** | n/a | **`16.32 ms` (`13.38 MiB Pss`)** | **`5.38 ms` (`11.55 MiB Pss`)** |
+| **Stage-3 `1280x720` PNG Screenshot** | `44.59 ms` (`226.5 MiB Pss`) | **`11.38 ms` (`25.80 MiB Pss`)** | **`2.57 ms` (`15.29 MiB Pss`)** |
+| **16-Tab Parallel Active Session Total RAM** | `> 1,400 MiB` | **`44.81 MiB Pss` (`136.42 ms` total)** | **`20.87 MiB Pss` (`78.08 ms` total)** |

@@ -1,6 +1,6 @@
 # `papz` Configuration Reference (`CONFIGURATION.md`)
 
-> **Applies to:** `papz v0.2.1` TOML v1.1 + Built-In Engine architecture
+> **Applies to:** `papz v0.2.2` TOML v1.1 + Built-In Engine architecture
 > **Related Docs:** [README.md](README.md) | [Built-In Engine Spec](docs/architecture/BUILTIN_ENGINE.md) | [Standards Matrix](docs/standards/STANDARDS_MATRIX.md) | [COMPATIBILITY.md](COMPATIBILITY.md) | [INSTALL.md](INSTALL.md) | [SECURITY.md](SECURITY.md) | [TESTING.md](TESTING.md) | [BENCHMARKS.md](BENCHMARKS.md)
 
 `papz` uses **TOML v1.1** ([config/papz.example.toml](config/papz.example.toml)) for all human-edited configuration files, while keeping strict RFC 8259 JSON strictly for MCP JSON-RPC frames and external protocol payloads.
@@ -13,7 +13,7 @@
 
 Settings resolve from highest to lowest priority:
 
-1. **CLI flags** (`--browser`, `--mode`, `--caps`, `--read-only`, `--allow-domains`, `--output-dir`, `--config`)
+1. **CLI flags** (`--browser`, `--mode`, `--caps`, `--read-only`, `--allow-domains`, `--no-sandbox`, `--include-hidden`, `--output-dir`, `--config`)
 2. **Environment variables** (`PAPZ_*`, plus `PLAYWRIGHT_MCP_*` compatibility aliases)
 3. **TOML v1.1 configuration file**, searched in order:
    - Explicit `--config /path/to/papz.toml`
@@ -55,7 +55,7 @@ Every numeric key carries an explicit unit suffix (`_ms`, `_secs`, `_bytes`, `_k
 
 ---
 
-## 4. `[builtin]` Section (In-Process Rust Browser Engine, `v0.2.1`)
+## 4. `[builtin]` Section (In-Process Rust Browser Engine, `v0.2.2`)
 
 Controls per-tab memory ceilings, wire protocols, and lazy stage budgets for `engine = "builtin"`:
 
@@ -72,7 +72,7 @@ Controls per-tab memory ceilings, wire protocols, and lazy stage budgets for `en
 | **`enable_http2`** | `bool` | `true` | Enables clean-room RFC 9113 HTTP/2 + RFC 7541 HPACK multiplexing over TLS 1.3 ALPN `h2`. |
 | **`enable_shared_dictionaries`** | `bool` | `true` | Enables RFC 9842 `dcz` (Zstd) and `dcb` (Brotli) shared-dictionary `Content-Encoding` alongside `zstd`, `br`, `gzip`, and `deflate`. |
 | **`block_ads_and_trackers`** | `bool` | `true` | Sub-10ns `BinaryFuse8` / reversed-label domain filter dropping third-party ad, telemetry, and cryptomining subresources before DNS resolution. |
-| **`park_idle_tab_secs`** | `u64` | `30` | Compresses inactive tab text slabs in RAM with `FSST+` / `LZ4` after `N` seconds idle (`0` disables). |
+| **`park_idle_tab_secs`** | `u64` | `30` | Compresses inactive tab HTML/text buffers in RAM with in-tree `LZ4` block compression after `N` seconds idle and transparently rehydrates on tab access (`0` disables). |
 | **`storage_snapshot_path`** | `string` (optional) | Unset (in-memory) | Optional file path for persistent atomic Zstd + `FSST+` `localStorage` snapshots (`FsstDiskCacheBackend`). Per-tab `sessionStorage` always stays ephemeral in RAM. |
 
 ---
@@ -87,6 +87,9 @@ Controls per-tab memory ceilings, wire protocols, and lazy stage budgets for `en
 | **`allow_file_urls`** | `bool` | `false` | Permits `file://` navigations (disabled by default to prevent local file exfiltration). |
 | **`allow_unrestricted_file_access`** | `bool` | `false` | Lifts workspace/`output_dir`/temp path confinement on uploads and output files. |
 | **`block_private_networks`** | `bool` | `false` | Enforces connect-time DNS-rebinding-safe bogon/RFC-1918/loopback/link-local blocking (`127.0.0.0/8`, `10.0.0.0/8`, `169.254.0.0/16`, `::1`, `fc00::/7`, `.local`, `.internal`) when browsing untrusted public URLs. |
+| **`sandbox`** | `"auto" \| "strict" \| "off"` | `"auto"` | Linux unprivileged `Landlock` ABI v1 to v5 + `W^X` `seccomp-bpf` kernel self-sandbox for `engine = "builtin"`. `"auto"` degrades cleanly on older kernels/OSes; `"strict"` fails closed if kernel sandboxing is unavailable; `"off"` (or `--no-sandbox`) disables. |
+| **`allow_tcp_ports`** | `array<u16>` | `[]` (unrestricted) | Optional outbound `LANDLOCK_ACCESS_NET_CONNECT_TCP` port allowlist (for example `[80, 443]`) enforced when Linux `Landlock` ABI v4+ is active. |
+| **`filter_hidden_prompt_injection`** | `bool` | `true` | OWASP LLM01 snapshot shield stripping `opacity: 0`, `font-size: 0`, zero-area clips, off-screen traps, and `< 1.15:1` contrast text from `browser_snapshot` by default (`--include-hidden` or `includeHidden: true` overrides). |
 | **`code_mode_max_output_bytes`** | `usize` | `8_192` | Maximum inline JSON bytes returned from `browser_run_code` before spilling safely to `output_dir`. |
 
 ---

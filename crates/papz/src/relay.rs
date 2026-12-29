@@ -683,10 +683,12 @@ async fn handle_extension_ws(
             let profile_id = msg.get("profileId").and_then(Value::as_str).unwrap_or("");
             let token = msg.get("token").and_then(Value::as_str).unwrap_or("");
             let token_hash = sha256_hex(token.as_bytes());
-            let h = hub.lock().await;
-            let valid = h.state.profiles.get(profile_id).is_some_and(|p| {
-                constant_time_eq_str(&p.token_hash, &token_hash) && p.extension_origin == origin
-            });
+            let valid = {
+                let h = hub.lock().await;
+                h.state.profiles.get(profile_id).is_some_and(|p| {
+                    constant_time_eq_str(&p.token_hash, &token_hash) && p.extension_origin == origin
+                })
+            };
             if valid {
                 let _ = out_tx
                     .send(json!({"type": "authed", "profileId": profile_id}).to_string())

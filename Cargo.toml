@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/papz-math",
+    "crates/papz-simd",
     "crates/papz-net",
     "crates/papz-sec",
     "crates/papz-wire",
@@ -15,7 +16,7 @@ members = [
 default-members = ["crates/papz"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/gtfostudios/papz"

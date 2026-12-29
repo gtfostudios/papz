@@ -745,7 +745,7 @@ impl BrowserContextManager {
 
     /// Enable or disable CDP `Fetch` interception on every open tab based on whether routes exist.
     pub async fn sync_fetch_interception_shared(mgr: &Arc<Mutex<Self>>) {
-        let (cdp, sids, has_routes, timeout) = {
+        let (cdp, routes_arc, tabs_arc, timeout) = {
             let this = mgr.lock().await;
             let Some(ref proc) = this.browser else {
                 return;
@@ -753,17 +753,22 @@ impl BrowserContextManager {
             let Some(cdp) = proc.cdp.clone() else {
                 return;
             };
-            let timeout = this.config.action_timeout;
-            let has_routes = !this.routes.lock().await.is_empty();
-            let sids: Vec<String> = this
-                .shared_tabs
+            (
+                cdp,
+                Arc::clone(&this.routes),
+                Arc::clone(&this.shared_tabs),
+                this.config.action_timeout,
+            )
+        };
+        let has_routes = { !routes_arc.lock().await.is_empty() };
+        let sids: Vec<String> = {
+            tabs_arc
                 .lock()
                 .await
                 .tabs
                 .iter()
                 .map(|t| t.session_id.clone())
-                .collect();
-            (cdp, sids, has_routes, timeout)
+                .collect()
         };
 
         for sid in sids {
@@ -786,20 +791,23 @@ impl BrowserContextManager {
 
     /// Apply online/offline network emulation to all open tabs and remember for future tabs.
     pub async fn set_offline_shared(mgr: &Arc<Mutex<Self>>, offline: bool) -> Result<()> {
-        let (engine, sids, timeout) = {
+        {
             let mut this = mgr.lock().await;
             this.offline = offline;
-            let engine = this.ensure_ready_engine().await?;
-            let timeout = this.config.action_timeout;
-            let sids: Vec<String> = this
-                .shared_tabs
+        }
+        let engine = Self::ensure_ready_engine_shared(mgr).await?;
+        let (tabs_arc, timeout) = {
+            let this = mgr.lock().await;
+            (Arc::clone(&this.shared_tabs), this.config.action_timeout)
+        };
+        let sids: Vec<String> = {
+            tabs_arc
                 .lock()
                 .await
                 .tabs
                 .iter()
                 .map(|t| t.session_id.clone())
-                .collect();
-            (engine, sids, timeout)
+                .collect()
         };
         for sid in sids {
             engine.set_offline(&sid, offline, timeout).await?;
@@ -934,23 +942,657 @@ impl BrowserContextManager {
         Ok((cdp, sid))
     }
 
-    /// Acquire `(engine, tab_id, config_snapshot)` through an `Arc<Mutex<Self>>`.
+    /// Ensures the browser engine is running while dropping the `mgr` lock before every `.await`.
+    pub async fn ensure_ready_engine_shared(
+        mgr: &Arc<Mutex<Self>>,
+    ) -> Result<Arc<dyn BrowserEngine>> {
+        let (stale, cfg, shared_tabs, routes) = {
+            let mut this = mgr.lock().await;
+            this.touch();
+            if let Some(ref mut b) = this.browser {
+                if b.is_alive() {
+                    return Ok(b.engine());
+                }
+            }
+            (
+                this.detach_browser_state(),
+                this.config.clone(),
+                Arc::clone(&this.shared_tabs),
+                Arc::clone(&this.routes),
+            )
+        };
+        if let Some(detached) = stale {
+            Self::finish_shutdown(detached).await;
+        }
+
+        let proc = BrowserProcess::launch(&cfg).await?;
+        let engine = proc.engine();
+        let timeout = cfg.action_timeout;
+
+        let (ctx_id, pump) = if let Some(cdp) = proc.cdp.clone() {
+            let ctx_id = if cfg.isolated {
+                let res = cdp
+                    .call(None, "Target.createBrowserContext", json!({}), timeout)
+                    .await?;
+                res.get("browserContextId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            };
+            let pump_tabs = Arc::clone(&shared_tabs);
+            let pump_routes = Arc::clone(&routes);
+            let pump_cdp = Arc::clone(&cdp);
+            let mut rx = cdp.subscribe();
+            let pump = tokio::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            if ev.method == "Fetch.requestPaused" {
+                                let cdp_c = Arc::clone(&pump_cdp);
+                                let routes_c = Arc::clone(&pump_routes);
+                                tokio::spawn(async move {
+                                    handle_fetch_paused(cdp_c, routes_c, ev).await;
+                                });
+                            } else {
+                                apply_cdp_event(&pump_tabs, ev).await;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+            (ctx_id, Some(pump))
+        } else if let Some(bidi) = proc.bidi.clone() {
+            let ctx_id = if cfg.isolated {
+                bidi.call("browser.createUserContext", json!({}), timeout)
+                    .await
+                    .ok()
+                    .and_then(|res| {
+                        res.get("userContext")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    })
+            } else {
+                None
+            };
+            let pump_tabs = Arc::clone(&shared_tabs);
+            let mut rx = bidi.subscribe();
+            let pump = tokio::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => apply_bidi_event(&pump_tabs, ev).await,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+            (ctx_id, Some(pump))
+        } else if proc.webdriver.is_some()
+            || proc.engine.kind() == crate::engine::BrowserKind::Builtin
+        {
+            (None, None)
+        } else {
+            return Err(anyhow!("launched browser has no supported transport"));
+        };
+
+        let cdp_for_relay = proc.cdp.clone();
+        {
+            let mut this = mgr.lock().await;
+            if let Some(ref mut existing) = this.browser {
+                if existing.is_alive() {
+                    if let Some(p) = pump {
+                        p.abort();
+                    }
+                    return Ok(existing.engine());
+                }
+            }
+            this.browser = Some(proc);
+            this.browser_context_id = ctx_id;
+            this.event_pump = pump;
+        }
+
+        let mut adopted_any = false;
+        if cfg.relay_url.is_some() {
+            if let Some(cdp) = cdp_for_relay {
+                adopted_any = Self::adopt_relay_tabs_unlocked(&cdp, &shared_tabs, timeout).await?;
+            }
+        }
+        if !adopted_any {
+            Self::create_tab_in_context_shared(mgr, "about:blank", None).await?;
+        }
+
+        if let Some(ref state_path) = cfg.storage_state {
+            let sid_opt = {
+                let st = shared_tabs.lock().await;
+                st.tabs.get(st.current_index).map(|t| t.session_id.clone())
+            };
+            if let Some(sid) = sid_opt {
+                let path_str = state_path.to_string_lossy().to_string();
+                crate::tools::storage::apply_storage_state_file(
+                    engine.as_ref(),
+                    &sid,
+                    &cfg,
+                    &path_str,
+                )
+                .await?;
+            }
+        }
+        Ok(engine)
+    }
+
+    async fn adopt_relay_tabs_unlocked(
+        cdp: &Arc<CdpClient>,
+        shared_tabs: &Arc<Mutex<SharedTabs>>,
+        timeout: Duration,
+    ) -> Result<bool> {
+        let targets = cdp
+            .call(None, "Target.getTargets", json!({}), timeout)
+            .await?;
+        let Some(infos) = targets.get("targetInfos").and_then(Value::as_array) else {
+            return Ok(false);
+        };
+        let mut adopted = 0usize;
+        for info in infos {
+            if info.get("type").and_then(Value::as_str) != Some("page") {
+                continue;
+            }
+            let Some(target_id) = info.get("targetId").and_then(Value::as_str) else {
+                continue;
+            };
+            let attached = cdp
+                .call(
+                    None,
+                    "Target.attachToTarget",
+                    json!({ "targetId": target_id, "flatten": true }),
+                    timeout,
+                )
+                .await?;
+            let Some(session_id) = attached.get("sessionId").and_then(Value::as_str) else {
+                continue;
+            };
+            let mut tab = TabState::new(target_id.to_string(), session_id.to_string());
+            if let Some(url) = info.get("url").and_then(Value::as_str) {
+                if !url.is_empty() {
+                    tab.url = url.to_string();
+                }
+            }
+            if let Some(title) = info.get("title").and_then(Value::as_str) {
+                tab.title = title.to_string();
+            }
+            {
+                let mut st = shared_tabs.lock().await;
+                st.tabs.push(tab);
+                if adopted == 0 {
+                    st.current_index = 0;
+                }
+            }
+            for method in [
+                "Page.enable",
+                "Runtime.enable",
+                "Network.enable",
+                "Log.enable",
+            ] {
+                let _ = cdp.call(Some(session_id), method, json!({}), timeout).await;
+            }
+            adopted += 1;
+        }
+        Ok(adopted > 0)
+    }
+
+    pub async fn ensure_ready_shared(mgr: &Arc<Mutex<Self>>) -> Result<Arc<CdpClient>> {
+        let engine = Self::ensure_ready_engine_shared(mgr).await?;
+        engine.as_cdp().cloned().ok_or_else(|| {
+            anyhow!(
+                "This operation requires Chromium CDP (active engine: '{}')",
+                engine.kind()
+            )
+        })
+    }
+
+    pub async fn create_tab_in_context_shared(
+        mgr: &Arc<Mutex<Self>>,
+        initial_url: &str,
+        isolated_name: Option<&str>,
+    ) -> Result<String> {
+        let (
+            cdp_opt,
+            bidi_opt,
+            wd_opt,
+            engine_arc,
+            cfg,
+            shared_tabs,
+            routes_arc,
+            offline,
+            existing_iso,
+            default_ctx,
+        ) = {
+            let this = mgr.lock().await;
+            let b = this
+                .browser
+                .as_ref()
+                .ok_or_else(|| anyhow!("browser is not running"))?;
+            let iso_key = isolated_name.filter(|n| !n.is_empty() && *n != "default");
+            let existing = iso_key.and_then(|k| this.isolated_contexts.get(k).cloned());
+            (
+                b.cdp.clone(),
+                b.bidi.clone(),
+                b.webdriver.clone(),
+                b.engine(),
+                this.config.clone(),
+                Arc::clone(&this.shared_tabs),
+                Arc::clone(&this.routes),
+                this.offline,
+                existing,
+                this.browser_context_id.clone(),
+            )
+        };
+        let timeout = cfg.action_timeout;
+
+        if let Some(fut) =
+            engine_arc.create_engine_tab(cfg.viewport.width, cfg.viewport.height, timeout)
+        {
+            let handle = fut.await?;
+            {
+                let mut st = shared_tabs.lock().await;
+                st.tabs.push(TabState::new(handle.clone(), handle.clone()));
+                st.current_index = st.tabs.len().saturating_sub(1);
+            }
+            if !initial_url.is_empty() && initial_url != "about:blank" {
+                let _ = engine_arc
+                    .navigate(&handle, initial_url, cfg.navigation_timeout)
+                    .await;
+                Self::flush_engine_telemetry_shared(mgr).await;
+            }
+            return Ok(handle);
+        }
+
+        if let Some(wd) = wd_opt {
+            let existing_tabs = { shared_tabs.lock().await.tabs.len() };
+            let handle = if existing_tabs == 0 {
+                wd.current_window_handle(timeout).await?
+            } else {
+                let h = wd.create_window(timeout).await?;
+                let _ = wd.switch_to_window(&h, timeout).await;
+                h
+            };
+            {
+                let mut st = shared_tabs.lock().await;
+                st.tabs.push(TabState::new(handle.clone(), handle.clone()));
+                st.current_index = st.tabs.len().saturating_sub(1);
+            }
+            let vp = cfg.viewport;
+            let _ = engine_arc
+                .set_viewport(&handle, vp.width, vp.height, timeout)
+                .await;
+            if !initial_url.is_empty() && initial_url != "about:blank" {
+                let _ = engine_arc
+                    .navigate(&handle, initial_url, cfg.navigation_timeout)
+                    .await;
+            }
+            return Ok(handle);
+        }
+
+        if let Some(bidi) = bidi_opt {
+            let target_ctx_id = match isolated_name.filter(|n| !n.is_empty() && *n != "default") {
+                Some(name) => {
+                    if let Some(existing) = existing_iso {
+                        Some(existing)
+                    } else {
+                        let res = bidi
+                            .call("browser.createUserContext", json!({}), timeout)
+                            .await?;
+                        let id = res
+                            .get("userContext")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        if let Some(ref created_id) = id {
+                            mgr.lock()
+                                .await
+                                .isolated_contexts
+                                .insert(name.to_string(), created_id.clone());
+                        }
+                        id
+                    }
+                }
+                None => default_ctx,
+            };
+            let mut params = json!({ "type": "tab" });
+            if let (Some(ref uc), Some(obj)) = (target_ctx_id, params.as_object_mut()) {
+                obj.insert("userContext".to_string(), Value::String(uc.clone()));
+            }
+            let created = bidi.call("browsingContext.create", params, timeout).await?;
+            let ctx_handle = created
+                .get("context")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("browsingContext.create returned no context id"))?
+                .to_string();
+            {
+                let mut st = shared_tabs.lock().await;
+                st.tabs
+                    .push(TabState::new(ctx_handle.clone(), ctx_handle.clone()));
+                st.current_index = st.tabs.len().saturating_sub(1);
+            }
+            let vp = cfg.viewport;
+            let _ = bidi
+                .call(
+                    "browsingContext.setViewport",
+                    json!({
+                        "context": ctx_handle,
+                        "viewport": { "width": vp.width, "height": vp.height },
+                        "devicePixelRatio": 1.0
+                    }),
+                    timeout,
+                )
+                .await;
+            if !initial_url.is_empty() && initial_url != "about:blank" {
+                let _ = bidi
+                    .call(
+                        "browsingContext.navigate",
+                        json!({
+                            "context": ctx_handle,
+                            "url": initial_url,
+                            "wait": "complete"
+                        }),
+                        cfg.navigation_timeout,
+                    )
+                    .await;
+            }
+            return Ok(ctx_handle);
+        }
+
+        let cdp = cdp_opt.ok_or_else(|| anyhow!("Chromium CDP client not available"))?;
+        let target_ctx_id = match isolated_name.filter(|n| !n.is_empty() && *n != "default") {
+            Some(name) => {
+                if let Some(existing) = existing_iso {
+                    Some(existing)
+                } else {
+                    let res = cdp
+                        .call(None, "Target.createBrowserContext", json!({}), timeout)
+                        .await?;
+                    let id = res
+                        .get("browserContextId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    if let Some(ref created_id) = id {
+                        mgr.lock()
+                            .await
+                            .isolated_contexts
+                            .insert(name.to_string(), created_id.clone());
+                    }
+                    id
+                }
+            }
+            None => default_ctx,
+        };
+
+        let mut create_params = json!({ "url": initial_url });
+        if let Some(ref ctx_id) = target_ctx_id {
+            if let Some(obj) = create_params.as_object_mut() {
+                obj.insert(
+                    "browserContextId".to_string(),
+                    Value::String(ctx_id.clone()),
+                );
+            }
+        }
+        let created = cdp
+            .call(None, "Target.createTarget", create_params, timeout)
+            .await?;
+        let target_id = created
+            .get("targetId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Target.createTarget returned no targetId"))?
+            .to_string();
+        let attached = cdp
+            .call(
+                None,
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+                timeout,
+            )
+            .await?;
+        let session_id = attached
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Target.attachToTarget returned no sessionId"))?
+            .to_string();
+
+        {
+            let mut st = shared_tabs.lock().await;
+            st.tabs.push(TabState::new(target_id, session_id.clone()));
+            st.current_index = st.tabs.len().saturating_sub(1);
+        }
+
+        let sid = Some(session_id.as_str());
+        for domain in [
+            "Page.enable",
+            "Runtime.enable",
+            "Network.enable",
+            "DOM.enable",
+            "Log.enable",
+            "Inspector.enable",
+        ] {
+            let _ = cdp.call(sid, domain, json!({}), timeout).await;
+        }
+        let _ = cdp
+            .call(
+                sid,
+                "Target.setAutoAttach",
+                json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": false,
+                    "flatten": true
+                }),
+                timeout,
+            )
+            .await;
+        let _ = cdp
+            .call(
+                sid,
+                "Page.setInterceptFileChooserDialog",
+                json!({ "enabled": true }),
+                timeout,
+            )
+            .await;
+        if cfg.ignore_https_errors {
+            let _ = cdp
+                .call(
+                    sid,
+                    "Security.setIgnoreCertificateErrors",
+                    json!({ "ignore": true }),
+                    timeout,
+                )
+                .await;
+        }
+        let vp = cfg.viewport;
+        let _ = cdp
+            .call(
+                sid,
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": vp.width,
+                    "height": vp.height,
+                    "deviceScaleFactor": 1,
+                    "mobile": false
+                }),
+                timeout,
+            )
+            .await;
+        if offline {
+            let _ = cdp
+                .call(
+                    sid,
+                    "Network.emulateNetworkConditions",
+                    json!({
+                        "offline": true,
+                        "latency": 0,
+                        "downloadThroughput": -1,
+                        "uploadThroughput": -1
+                    }),
+                    timeout,
+                )
+                .await;
+        }
+        let has_routes = { !routes_arc.lock().await.is_empty() };
+        if has_routes {
+            let _ = cdp
+                .call(
+                    sid,
+                    "Fetch.enable",
+                    json!({ "patterns": [{ "urlPattern": "*" }] }),
+                    timeout,
+                )
+                .await;
+        }
+        Ok(session_id)
+    }
+
+    pub async fn select_tab_shared(mgr: &Arc<Mutex<Self>>, index: usize) -> Result<()> {
+        let _ = Self::ensure_ready_engine_shared(mgr).await?;
+        let (shared_tabs, cdp_opt, bidi_opt, wd_opt, timeout) = {
+            let this = mgr.lock().await;
+            let (c, b, w) = match this.browser {
+                Some(ref p) => (p.cdp.clone(), p.bidi.clone(), p.webdriver.clone()),
+                None => (None, None, None),
+            };
+            (
+                Arc::clone(&this.shared_tabs),
+                c,
+                b,
+                w,
+                this.config.action_timeout,
+            )
+        };
+        let target_id = {
+            let mut st = shared_tabs.lock().await;
+            if index >= st.tabs.len() {
+                return Err(anyhow!(
+                    "Tab index {index} out of range ({} open tab(s))",
+                    st.tabs.len()
+                ));
+            }
+            st.current_index = index;
+            st.tabs[index].target_id.clone()
+        };
+        if let Some(cdp) = cdp_opt {
+            let _ = cdp
+                .call(
+                    None,
+                    "Target.activateTarget",
+                    json!({ "targetId": target_id }),
+                    timeout,
+                )
+                .await;
+        } else if let Some(bidi) = bidi_opt {
+            let _ = bidi
+                .call(
+                    "browsingContext.activate",
+                    json!({ "context": target_id }),
+                    timeout,
+                )
+                .await;
+        } else if let Some(wd) = wd_opt {
+            let _ = wd.switch_to_window(&target_id, timeout).await;
+        }
+        Ok(())
+    }
+
+    pub async fn close_tab_shared(mgr: &Arc<Mutex<Self>>, index: Option<usize>) -> Result<()> {
+        let (cdp_opt, bidi_opt, wd_opt, engine_arc, shared_tabs, timeout) = {
+            let this = mgr.lock().await;
+            let Some(ref proc) = this.browser else {
+                return Ok(());
+            };
+            (
+                proc.cdp.clone(),
+                proc.bidi.clone(),
+                proc.webdriver.clone(),
+                proc.engine(),
+                Arc::clone(&this.shared_tabs),
+                this.config.action_timeout,
+            )
+        };
+        let removed_target = {
+            let mut st = shared_tabs.lock().await;
+            if st.tabs.is_empty() {
+                return Ok(());
+            }
+            let idx = index.unwrap_or(st.current_index);
+            if idx >= st.tabs.len() {
+                return Err(anyhow!(
+                    "Tab index {idx} out of range ({} open tab(s))",
+                    st.tabs.len()
+                ));
+            }
+            let removed = st.tabs.remove(idx);
+            if st.tabs.is_empty() {
+                st.current_index = 0;
+            } else if st.current_index >= st.tabs.len() {
+                st.current_index = st.tabs.len() - 1;
+            }
+            Some(removed.target_id)
+        };
+        if let Some(tid) = removed_target {
+            if let Some(fut) = engine_arc.close_engine_tab(&tid, timeout) {
+                let _ = fut.await;
+            } else if let Some(cdp) = cdp_opt {
+                let _ = cdp
+                    .call(
+                        None,
+                        "Target.closeTarget",
+                        json!({ "targetId": tid }),
+                        timeout,
+                    )
+                    .await;
+            } else if let Some(bidi) = bidi_opt {
+                let _ = bidi
+                    .call("browsingContext.close", json!({ "context": tid }), timeout)
+                    .await;
+            } else if let Some(wd) = wd_opt {
+                let _ = wd.close_window(&tid, timeout).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Acquire `(engine, tab_id, config_snapshot)` through an `Arc<Mutex<Self>>` without holding
+    /// the outer mutex across `.await`.
     pub async fn active_engine_shared(
         mgr: &Arc<Mutex<Self>>,
     ) -> Result<(Arc<dyn BrowserEngine>, String, ResolvedConfig)> {
-        let mut this = mgr.lock().await;
-        let cfg = this.config.clone();
-        let (engine, sid) = this.active_engine().await?;
+        let engine = Self::ensure_ready_engine_shared(mgr).await?;
+        let (shared_tabs, cfg) = {
+            let this = mgr.lock().await;
+            (Arc::clone(&this.shared_tabs), this.config.clone())
+        };
+        let current_state = {
+            let st = shared_tabs.lock().await;
+            st.current().map(|t| (t.session_id.clone(), t.crashed))
+        };
+        let sid = match current_state {
+            Some((s, false)) => s,
+            Some((_, true)) => {
+                let _ = Self::close_tab_shared(mgr, None).await;
+                Self::create_tab_in_context_shared(mgr, "about:blank", None).await?
+            }
+            None => Self::create_tab_in_context_shared(mgr, "about:blank", None).await?,
+        };
         Ok((engine, sid, cfg))
     }
 
-    /// Acquire `(cdp, session_id, config_snapshot)` through an `Arc<Mutex<Self>>`.
+    /// Acquire `(cdp, session_id, config_snapshot)` through an `Arc<Mutex<Self>>` without holding
+    /// the outer mutex across `.await`.
     pub async fn active_session_shared(
         mgr: &Arc<Mutex<Self>>,
     ) -> Result<(Arc<CdpClient>, String, ResolvedConfig)> {
-        let mut this = mgr.lock().await;
-        let cfg = this.config.clone();
-        let (cdp, sid) = this.active_session().await?;
+        let (engine, sid, cfg) = Self::active_engine_shared(mgr).await?;
+        let cdp = engine.as_cdp().cloned().ok_or_else(|| {
+            anyhow!(
+                "This tool requires Chromium CDP (active engine: '{}')",
+                engine.kind()
+            )
+        })?;
         Ok((cdp, sid, cfg))
     }
 

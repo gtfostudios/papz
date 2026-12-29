@@ -17,7 +17,8 @@ use anyhow::{anyhow, Result};
 use js_worker::TabJsWorker;
 use papz_dom::{decode_html_bytes, encode_urlencoded_pairs, ArenaDom, TagAtom, NONE_ID};
 use papz_layout::probe_image_dimensions;
-use papz_paint::{render_selectable_pdf, PaintCommand, TileFramebuffer};
+use papz_math::{lz4_compress_block, lz4_decompress_block};
+use papz_paint::{render_selectable_pdf, PaintCommand};
 use papz_style::RgbaColor;
 use papz_wire::{resolve_url, StoredCookie, WireClient, WireClientConfig, WireExchangeRecord};
 use serde_json::{json, Value};
@@ -25,7 +26,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct BuiltinConfig {
@@ -35,6 +36,8 @@ pub struct BuiltinConfig {
     pub js_heap_cap_bytes: usize,
     pub js_stack_cap_bytes: usize,
     pub js_timeout: Duration,
+    pub idle_park_after_secs: u64,
+    pub filter_hidden_prompt_injection: bool,
     pub storage_snapshot_path: Option<PathBuf>,
     pub wire: WireClientConfig,
 }
@@ -48,6 +51,8 @@ impl Default for BuiltinConfig {
             js_heap_cap_bytes: 32 * 1024 * 1024,
             js_stack_cap_bytes: 512 * 1024,
             js_timeout: Duration::from_secs(15),
+            idle_park_after_secs: 30,
+            filter_hidden_prompt_injection: true,
             storage_snapshot_path: None,
             wire: WireClientConfig::default(),
         }
@@ -70,12 +75,28 @@ pub(crate) struct HistoryEntry {
     pub(crate) doc_epoch: u64,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ParkedHtmlPayload {
+    pub(crate) raw_len: usize,
+    pub(crate) content_type: String,
+    pub(crate) lz4_bytes: Vec<u8>,
+    pub(crate) external_stylesheets: Vec<String>,
+    pub(crate) intrinsic_dimensions: HashMap<u32, (f32, f32)>,
+    pub(crate) form_values: HashMap<u32, String>,
+    pub(crate) checked_states: HashMap<u32, bool>,
+}
+
 pub(crate) struct TabDocState {
     pub(crate) url: String,
     pub(crate) title: String,
     pub(crate) viewport_w: u32,
     pub(crate) viewport_h: u32,
     pub(crate) layout_dirty: bool,
+    pub(crate) meta_revision: u32,
+    pub(crate) max_dom_nodes: u32,
+    pub(crate) last_active: Instant,
+    pub(crate) raw_html_lz4: Option<(usize, String, Vec<u8>)>,
+    pub(crate) parked: Option<ParkedHtmlPayload>,
     pub(crate) focused_node: Option<u32>,
     pub(crate) history: Vec<HistoryEntry>,
     pub(crate) history_idx: usize,
@@ -96,6 +117,11 @@ impl TabDocState {
             viewport_w: width,
             viewport_h: height,
             layout_dirty: true,
+            meta_revision: 1,
+            max_dom_nodes: max_nodes,
+            last_active: Instant::now(),
+            raw_html_lz4: None,
+            parked: None,
             focused_node: None,
             history: vec![HistoryEntry {
                 url: "about:blank".to_string(),
@@ -116,7 +142,30 @@ impl TabDocState {
         }
     }
 
+    pub(crate) fn touch_and_unpark(&mut self) {
+        self.last_active = Instant::now();
+        if let Some(payload) = self.parked.take() {
+            if let Some(raw_html) = lz4_decompress_block(&payload.lz4_bytes, payload.raw_len) {
+                let prev_media = self.dom.media;
+                let mut restored = ArenaDom::parse_html_bytes(
+                    &raw_html,
+                    &payload.content_type,
+                    self.max_dom_nodes,
+                );
+                restored.media = prev_media;
+                restored.external_stylesheets = payload.external_stylesheets;
+                restored.intrinsic_dimensions = payload.intrinsic_dimensions;
+                restored.form_values = payload.form_values;
+                restored.checked_states = payload.checked_states;
+                self.dom = restored;
+                self.layout_dirty = true;
+                self.meta_revision = self.meta_revision.wrapping_add(1);
+            }
+        }
+    }
+
     pub(crate) fn ensure_layout(&mut self) {
+        self.touch_and_unpark();
         if self.layout_dirty {
             self.dom.compute_layout(self.viewport_w, self.viewport_h);
             self.layout_dirty = false;
@@ -226,6 +275,64 @@ impl BuiltinBrowser {
         if let Ok(mut guard) = self.tabs.lock() {
             guard.remove(tab_id);
         }
+        self.wire.storage.flush();
+    }
+
+    /// Parks tabs that have been idle for at least `max_idle` (`[builtin] idle_park_after_secs`).
+    /// Drops transient Stage-2 CSS/Taffy maps on all idle tabs, and swaps static non-JS `ArenaDom`
+    /// heaps for a compact LZ4 block (`>4 GB/s` transparent rehydration on next access).
+    #[must_use]
+    pub fn park_idle_tabs(&self, max_idle: Duration) -> usize {
+        let tabs_snapshot: Vec<Arc<BuiltinTab>> = self
+            .tabs
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        let now = Instant::now();
+        let mut parked_count = 0usize;
+
+        for tab in tabs_snapshot {
+            #[cfg(feature = "quickjs")]
+            let has_js_worker = tab.js_worker.lock().is_ok_and(|w| w.is_some());
+            #[cfg(not(feature = "quickjs"))]
+            let has_js_worker = false;
+
+            let Ok(mut doc) = tab.doc.lock() else {
+                continue;
+            };
+            if doc.parked.is_some() || now.saturating_duration_since(doc.last_active) < max_idle {
+                continue;
+            }
+
+            // Always reclaim derived Stage-2 layout/style maps and excess Vec capacity.
+            doc.dom.computed_styles = HashMap::new();
+            doc.dom.layout_boxes = HashMap::new();
+            doc.layout_dirty = true;
+            doc.dom.slots.shrink_to_fit();
+            doc.dom.attr_entries.shrink_to_fit();
+            doc.dom.attr_spans.shrink_to_fit();
+            doc.dom.text_views.shrink_to_fit();
+
+            if !has_js_worker {
+                if let Some((raw_len, ref ct, ref lz4_bytes)) = doc.raw_html_lz4 {
+                    let payload = ParkedHtmlPayload {
+                        raw_len,
+                        content_type: ct.clone(),
+                        lz4_bytes: lz4_bytes.clone(),
+                        external_stylesheets: std::mem::take(&mut doc.dom.external_stylesheets),
+                        intrinsic_dimensions: std::mem::take(&mut doc.dom.intrinsic_dimensions),
+                        form_values: std::mem::take(&mut doc.dom.form_values),
+                        checked_states: std::mem::take(&mut doc.dom.checked_states),
+                    };
+                    let prev_media = doc.dom.media;
+                    doc.dom = ArenaDom::new(64);
+                    doc.dom.media = prev_media;
+                    doc.parked = Some(payload);
+                }
+            }
+            parked_count += 1;
+        }
+        parked_count
     }
 
     pub fn ensure_tab_exists(&self, tab_id: &str) {
@@ -242,7 +349,11 @@ impl BuiltinBrowser {
 
     fn get_tab(&self, tab_id: &str) -> Option<Arc<BuiltinTab>> {
         self.ensure_tab_exists(tab_id);
-        self.tabs.lock().ok()?.get(tab_id).cloned()
+        let tab = self.tabs.lock().ok()?.get(tab_id).cloned()?;
+        if let Ok(mut doc) = tab.doc.lock() {
+            doc.touch_and_unpark();
+        }
+        Some(tab)
     }
 
     pub fn set_viewport(&self, tab_id: &str, width: u32, height: u32) {
@@ -251,6 +362,7 @@ impl BuiltinBrowser {
                 doc.viewport_w = width.clamp(64, 16_384);
                 doc.viewport_h = height.clamp(64, 16_384);
                 doc.layout_dirty = true;
+                doc.meta_revision = doc.meta_revision.wrapping_add(1);
             }
         }
     }
@@ -401,7 +513,16 @@ impl BuiltinBrowser {
             }
         }
 
+        if self.cfg.idle_park_after_secs > 0 {
+            let _ = self.park_idle_tabs(Duration::from_secs(self.cfg.idle_park_after_secs));
+        }
+
         let title = dom.document_title();
+        let html_lz4 = Some((
+            resp.body.len(),
+            resp.content_type.clone(),
+            lz4_compress_block(&resp.body),
+        ));
         #[cfg(feature = "quickjs")]
         tab.reset_js_worker();
 
@@ -414,7 +535,11 @@ impl BuiltinBrowser {
             doc.title = title;
             dom.media = prev_media;
             doc.dom = dom;
+            doc.raw_html_lz4 = html_lz4;
+            doc.parked = None;
+            doc.last_active = Instant::now();
             doc.layout_dirty = true;
+            doc.meta_revision = doc.meta_revision.wrapping_add(1);
             doc.focused_node = None;
             doc.pending_form_submit = None;
             doc.pending_history_nav_url = None;
@@ -631,17 +756,32 @@ impl BuiltinBrowser {
         boxes: bool,
         preserve_refs: bool,
     ) -> Result<String> {
+        self.snapshot_yaml_with_options(tab_id, target, max_depth, boxes, preserve_refs, false)
+    }
+
+    /// ARIA YAML snapshot honoring `[security] filter_hidden_prompt_injection` unless `include_hidden` is set.
+    pub fn snapshot_yaml_with_options(
+        &self,
+        tab_id: &str,
+        target: Option<&str>,
+        max_depth: Option<usize>,
+        boxes: bool,
+        preserve_refs: bool,
+        include_hidden: bool,
+    ) -> Result<String> {
         let tab = self
             .get_tab(tab_id)
             .ok_or_else(|| anyhow!("tab not found"))?;
         let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
-        if boxes || doc.layout_dirty {
+        let filter_hidden = self.cfg.filter_hidden_prompt_injection && !include_hidden;
+        if boxes || filter_hidden || doc.layout_dirty {
             doc.ensure_layout();
         }
         let (yaml, _merkle) = doc
             .dom
-            .build_aria_snapshot_yaml(target, max_depth, preserve_refs)
+            .build_aria_snapshot_yaml_with_policy(target, max_depth, preserve_refs, filter_hidden)
             .map_err(|e| anyhow!("{e}"))?;
+        doc.meta_revision = doc.meta_revision.wrapping_add(1);
         Ok(yaml)
     }
 
@@ -709,6 +849,7 @@ impl BuiltinBrowser {
             }
             if let Some(nid) = hit_node {
                 doc.focused_node = Some(nid);
+                doc.meta_revision = doc.meta_revision.wrapping_add(1);
                 if doc.dom.slots[nid as usize].atom == TagAtom::Input {
                     let ty = doc
                         .dom
@@ -881,23 +1022,16 @@ impl BuiltinBrowser {
     }
 
     /// Stage-3 on-demand PNG screenshot capture (`0` pixel RAM allocated until called).
-    /// Renders TrueType `glyf` vector outlines when a host `.ttf` font is present, with automatic
-    /// zero-font 5x7 bitmap fallback.
+    /// Renders cached TrueType `glyf` alpha masks across multi-core `64`-row bands into our
+    /// single-pass `Up`/SIMD-`Sub` Fixed-Huffman PNG encoder, with zero-font 5x7 bitmap fallback.
     pub fn capture_png(&self, tab_id: &str) -> Result<Vec<u8>> {
         let (commands, vw, vh) = self.collect_paint_commands(tab_id)?;
-        let mut fb = TileFramebuffer::new(vw, vh, RgbaColor::WHITE);
-        for cmd in &commands {
-            if let Some(fill) = cmd.fill {
-                fb.fill_rect(cmd.rect, fill);
-            }
-            if let Some((bw, bc)) = cmd.border {
-                fb.stroke_rect(cmd.rect, bw, bc);
-            }
-            if let Some((ref txt, tc, size)) = cmd.text {
-                fb.draw_text_styled(cmd.rect.x + 3.0, cmd.rect.y + 3.0, txt, tc, size, None);
-            }
-        }
-        Ok(fb.encode_png())
+        Ok(papz_paint::render_commands_to_png(
+            &commands,
+            vw,
+            vh,
+            RgbaColor::WHITE,
+        ))
     }
 
     /// Stage-3 on-demand selectable vector PDF 1.7 generation.
@@ -1282,7 +1416,11 @@ mod tests {
         let yaml2 = browser
             .snapshot_yaml(&tab, None, None, false, false)
             .expect("snap2");
-        assert!(yaml2.contains("ListenerClicks=2"));
+        let logs = browser.drain_console_logs(&tab);
+        assert!(
+            yaml2.contains("ListenerClicks=2"),
+            "yaml2={yaml2}\nlogs={logs:?}"
+        );
 
         // Test in-page `await fetch('/api/profile')`!
         let fetch_res = browser
@@ -1326,5 +1464,66 @@ mod tests {
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         let pdf = browser.print_to_pdf(&tab).expect("pdf");
         assert!(pdf.starts_with(b"%PDF-1.7"));
+    }
+
+    #[tokio::test]
+    async fn fast_dom_reflectors_handle_6000_ops_under_16mib_and_lz4_parks_idle_tabs() {
+        let cfg = BuiltinConfig {
+            js_heap_cap_bytes: 16 * 1024 * 1024,
+            ..BuiltinConfig::default()
+        };
+        let browser = BuiltinBrowser::new(cfg);
+
+        // 1. Cold-tab LZ4 parking & transparent rehydration on a static SSR tab.
+        let cold_tab = browser.create_tab(1280, 720);
+        let ssr_html = "data:text/html,<!doctype html><html><head><title>SSR Parked</title></head><body><main><h1>Cold Parked Heading</h1><button id=\"b\">Action</button></main></body></html>";
+        assert!(browser
+            .navigate(&cold_tab, ssr_html, Duration::from_secs(5))
+            .await
+            .expect("ssr nav")
+            .is_none());
+        assert_eq!(browser.park_idle_tabs(Duration::ZERO), 1);
+        // Accessing `snapshot_yaml` must transparently LZ4-decompress and restore the DOM.
+        let restored_yaml = browser
+            .snapshot_yaml(&cold_tab, None, None, false, false)
+            .expect("unpark snap");
+        assert!(restored_yaml.contains("Cold Parked Heading"));
+        assert!(restored_yaml.contains("button \"Action\""));
+
+        // 2. 6,000-op JS DOM + localStorage loop inside a strict 16 MiB QuickJS heap ceiling.
+        let js_tab = browser.create_tab(1280, 720);
+        assert!(browser
+            .navigate(
+                &js_tab,
+                "data:text/html,<!doctype html><html><body><div id=\"mount\"></div></body></html>",
+                Duration::from_secs(5)
+            )
+            .await
+            .expect("js nav")
+            .is_none());
+        let loop_res = browser
+            .evaluate_js(
+                &js_tab,
+                r#"(() => {
+                    const m = document.getElementById('mount');
+                    for (let i = 0; i < 2000; i++) {
+                        const d = document.createElement('div');
+                        m.appendChild(d);
+                    }
+                    for (let j = 0; j < 1000; j++) {
+                        localStorage.setItem('k' + j, 'val_' + j);
+                    }
+                    let hits = 0;
+                    for (let j = 0; j < 1000; j++) {
+                        if (localStorage.getItem('k' + j) === 'val_' + j) hits++;
+                    }
+                    return m.children.length + ':' + hits;
+                })()"#,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("6000-op loop");
+        assert_eq!(loop_res.exception, None);
+        assert_eq!(loop_res.value, Some(json!("2000:1000")));
     }
 }

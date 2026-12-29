@@ -7,7 +7,6 @@ use anyhow::{anyhow, Result};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use papz_dom::{TagAtom, NONE_ID};
-use papz_layout::LayoutRect;
 use papz_style::eval_media_query;
 use papz_wire::{resolve_url, WireClient};
 use rquickjs::{Context, Function, Runtime};
@@ -217,6 +216,7 @@ fn run_worker_loop(
                     *dl = Instant::now() + timeout.min(default_timeout);
                 }
                 let mut res = execute_in_ctx(&ctx, &code, &io_rt, &ws_events);
+                wire.storage.flush();
                 collect_and_store_logs(&turn_logs, &doc_state, &mut res);
                 let _ = reply.send(res);
             }
@@ -235,6 +235,7 @@ fn run_worker_loop(
                     serde_json::to_string(&event_type).unwrap_or_else(|_| "\"click\"".into())
                 );
                 let mut res = execute_in_ctx(&ctx, &js, &io_rt, &ws_events);
+                wire.storage.flush();
                 let default_prevented = res
                     .value
                     .as_ref()
@@ -419,14 +420,14 @@ fn install_native_bindings(
         globals.set("__papz_log", f).map_err(|e| e.to_string())?;
     }
 
-    // 2. Document / viewport / ref metadata reader (`__papz_doc_meta`)
+    // 2. Document / viewport / ref metadata reader (`__papz_doc_meta`, zero eager Taffy layout!)
+    let meta_epoch_seen = Arc::new(AtomicU32::new(u32::MAX));
     {
         let st_c = Arc::clone(doc_state);
         let f = Function::new(ctx.clone(), move || -> String {
             let Ok(mut st) = st_c.lock() else {
                 return "{}".to_string();
             };
-            st.ensure_layout();
             let html_id = (1..(st.dom.slots.len() as u32))
                 .find(|&id| st.dom.slots[id as usize].atom == TagAtom::Html)
                 .unwrap_or(0);
@@ -434,15 +435,9 @@ fn install_native_bindings(
                 .find(|&id| st.dom.slots[id as usize].atom == TagAtom::Body)
                 .unwrap_or(html_id);
             let mut refs = serde_json::Map::new();
-            let cloned_refs: Vec<(String, papz_dom::NodeHandle)> = st
-                .dom
-                .ref_to_handle
-                .iter()
-                .map(|(k, v)| (k.clone(), *v))
-                .collect();
-            for (r, h) in cloned_refs {
+            for (r, &h) in &st.dom.ref_to_handle {
                 if let Some(nid) = st.dom.resolve_handle(h) {
-                    refs.insert(r, json!(nid));
+                    refs.insert(r.clone(), json!(nid));
                 }
             }
             if st.title.is_empty() {
@@ -459,14 +454,13 @@ fn install_native_bindings(
                 "title": st.title,
                 "vw": st.viewport_w,
                 "vh": st.viewport_h,
-                "scrollW": st.dom.scroll_width,
-                "scrollH": st.dom.scroll_height,
                 "htmlId": html_id,
                 "bodyId": body_id,
                 "focusedId": st.focused_node,
                 "historyLen": st.history.len(),
                 "historyState": hist_state,
                 "refs": refs,
+                "metaRev": st.meta_revision,
             })
             .to_string()
         })
@@ -474,39 +468,240 @@ fn install_native_bindings(
         globals
             .set("__papz_doc_meta", f)
             .map_err(|e| e.to_string())?;
+
+        let st_rev = Arc::clone(doc_state);
+        let seen_c = Arc::clone(&meta_epoch_seen);
+        let f_dirty = Function::new(ctx.clone(), move || -> bool {
+            let Ok(st) = st_rev.lock() else {
+                return false;
+            };
+            let prev = seen_c.swap(st.meta_revision, Ordering::Relaxed);
+            prev != st.meta_revision
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_meta_changed", f_dirty)
+            .map_err(|e| e.to_string())?;
+
+        let st_scroll = Arc::clone(doc_state);
+        let f_scroll = Function::new(ctx.clone(), move || -> Vec<f32> {
+            let Ok(mut st) = st_scroll.lock() else {
+                return vec![1280.0, 900.0];
+            };
+            st.ensure_layout();
+            vec![st.dom.scroll_width, st.dom.scroll_height]
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_scroll_dims", f_scroll)
+            .map_err(|e| e.to_string())?;
     }
 
-    // 3. Lazy per-node reader (`__papz_get_node(id)` -> compact JSON for ONLY touched nodes!)
+    // 3. Direct zero-JSON numeric DOM reflectors & mutators (shared prototype, 0 Proxy traps)
     {
         let st_c = Arc::clone(doc_state);
-        let f = Function::new(ctx.clone(), move |id: u32, want_box: bool| -> Option<String> {
+        let f_create_el = Function::new(ctx.clone(), move |tag: String| -> Option<u32> {
             let mut st = st_c.lock().ok()?;
-            if want_box {
-                st.ensure_layout();
+            st.layout_dirty = true;
+            let atom = TagAtom::from_tag_name(&tag);
+            let custom = (atom == TagAtom::Custom).then_some(tag.as_str());
+            st.dom.alloc_element(atom, custom)
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_create_el", f_create_el)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_create_txt = Function::new(ctx.clone(), move |txt: String| -> Option<u32> {
+            let mut st = st_c.lock().ok()?;
+            st.layout_dirty = true;
+            st.dom.alloc_text(&txt)
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_create_text", f_create_txt)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_append = Function::new(ctx.clone(), move |parent: u32, child: u32| -> u32 {
+            if let Ok(mut st) = st_c.lock() {
+                st.layout_dirty = true;
+                st.dom.append_child(parent, child);
             }
-            let slot = *st.dom.slots.get(id as usize)?;
-            let is_text = slot.atom == TagAtom::Text;
-            let mut attrs = serde_json::Map::new();
-            if !is_text && (slot.payload_idx as usize) < st.dom.node_attrs.len() {
-                for entry in &st.dom.node_attrs[slot.payload_idx as usize] {
-                    attrs.insert(
-                        st.dom.slab.get_str(entry.name),
-                        Value::String(st.dom.slab.get_str(entry.value)),
-                    );
+            child
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_append_child", f_append)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_ins = Function::new(
+            ctx.clone(),
+            move |parent: u32, new_c: u32, ref_c: Option<u32>| -> u32 {
+                if let Ok(mut st) = st_c.lock() {
+                    st.layout_dirty = true;
+                    st.dom
+                        .insert_before(parent, ref_c.unwrap_or(NONE_ID), new_c);
                 }
+                new_c
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_insert_before", f_ins)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_detach = Function::new(ctx.clone(), move |nid: u32| {
+            if let Ok(mut st) = st_c.lock() {
+                st.layout_dirty = true;
+                st.dom.detach(nid);
             }
-            let mut children = Vec::new();
-            let mut ch = slot.first_child;
-            while ch != NONE_ID {
-                children.push(ch);
-                ch = st.dom.slots[ch as usize].next_sibling;
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_detach", f_detach)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_info = Function::new(ctx.clone(), move |id: u32| -> Option<String> {
+            let st = st_c.lock().ok()?;
+            let slot = *st.dom.slots.get(id as usize)?;
+            let node_type = if slot.atom == TagAtom::Text {
+                3u8
+            } else if id == 0 {
+                9u8
+            } else {
+                1u8
+            };
+            Some(format!(
+                "{node_type}:{}",
+                st.dom.tag_name(id).to_ascii_uppercase()
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_node_info", f_info)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_parent = Function::new(ctx.clone(), move |id: u32| -> Option<u32> {
+            let st = st_c.lock().ok()?;
+            let p = st.dom.slots.get(id as usize).map_or(NONE_ID, |s| s.parent);
+            (p != 0 && p != NONE_ID).then_some(p)
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_node_parent", f_parent)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_kids = Function::new(
+            ctx.clone(),
+            move |id: u32, elements_only: bool| -> Vec<u32> {
+                let Ok(st) = st_c.lock() else {
+                    return Vec::new();
+                };
+                let Some(slot) = st.dom.slots.get(id as usize) else {
+                    return Vec::new();
+                };
+                let mut out = Vec::new();
+                let mut ch = slot.first_child;
+                while ch != NONE_ID {
+                    let cslot = st.dom.slots[ch as usize];
+                    if !elements_only || cslot.atom != TagAtom::Text {
+                        out.push(ch);
+                    }
+                    ch = cslot.next_sibling;
+                }
+                out
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_node_children", f_kids)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_gattr = Function::new(ctx.clone(), move |id: u32, k: String| -> Option<String> {
+            st_c.lock().ok()?.dom.get_attribute(id, &k)
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_get_attr", f_gattr)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_sattr = Function::new(ctx.clone(), move |id: u32, k: String, v: String| {
+            if let Ok(mut st) = st_c.lock() {
+                st.layout_dirty = true;
+                st.dom.set_attribute(id, &k, &v);
             }
-            let rect = st
-                .dom
-                .layout_boxes
-                .get(&id)
-                .copied()
-                .unwrap_or(LayoutRect::default());
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_set_attr", f_sattr)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_rattr = Function::new(ctx.clone(), move |id: u32, k: String| {
+            if let Ok(mut st) = st_c.lock() {
+                st.layout_dirty = true;
+                st.dom.remove_attribute(id, &k);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_rem_attr", f_rattr)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_gtxt = Function::new(ctx.clone(), move |id: u32| -> String {
+            st_c.lock()
+                .ok()
+                .map(|st| st.dom.text_content(id))
+                .unwrap_or_default()
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_get_text", f_gtxt)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_stxt = Function::new(ctx.clone(), move |id: u32, txt: String| {
+            if let Ok(mut st) = st_c.lock() {
+                st.layout_dirty = true;
+                st.dom.set_text_content(id, &txt);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_set_text", f_stxt)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_box = Function::new(ctx.clone(), move |id: u32| -> Vec<f32> {
+            let Ok(mut st) = st_c.lock() else {
+                return vec![0.0, 0.0, 0.0, 0.0];
+            };
+            st.ensure_layout();
+            let r = st.dom.layout_boxes.get(&id).copied().unwrap_or_default();
+            vec![r.x, r.y, r.width, r.height]
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_get_box", f_box)
+            .map_err(|e| e.to_string())?;
+    }
+
+    // 3b. Cold `getComputedStyle` reader (`__papz_get_style`)
+    {
+        let st_c = Arc::clone(doc_state);
+        let f = Function::new(ctx.clone(), move |id: u32| -> Option<String> {
+            let mut st = st_c.lock().ok()?;
+            st.ensure_layout();
             let cs = st.dom.computed_styles.get(&id).cloned().unwrap_or_default();
             let disp_str = match cs.display {
                 papz_style::DisplayMode::None => "none",
@@ -518,16 +713,6 @@ fn install_native_bindings(
             };
             Some(
                 json!({
-                    "id": id,
-                    "tag": st.dom.tag_name(id).to_ascii_uppercase(),
-                    "isText": is_text,
-                    "parent": (slot.parent != NONE_ID && slot.parent != 0).then_some(slot.parent),
-                    "children": children,
-                    "text": st.dom.text_content(id),
-                    "attrs": attrs,
-                    "value": st.dom.form_values.get(&id).cloned().unwrap_or_default(),
-                    "checked": st.dom.checked_states.get(&id).copied().unwrap_or(false),
-                    "box": { "x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height },
                     "display": disp_str,
                     "visibility": if cs.hidden_visibility { "hidden" } else { "visible" },
                     "opacity": if cs.opacity_zero { "0" } else { "1" },
@@ -542,7 +727,7 @@ fn install_native_bindings(
         })
         .map_err(|e| e.to_string())?;
         globals
-            .set("__papz_get_node", f)
+            .set("__papz_get_style", f)
             .map_err(|e| e.to_string())?;
     }
 
@@ -661,6 +846,9 @@ fn install_native_bindings(
                         st.dom.checked_states.insert(nid, b);
                         nid
                     }
+                    "getChecked" => {
+                        u32::from(st.dom.checked_states.get(&nid).copied().unwrap_or(false))
+                    }
                     "matches" => u32::from(st.dom.query_selector_all(&arg1).contains(&nid)),
                     _ => NONE_ID,
                 }
@@ -672,9 +860,46 @@ fn install_native_bindings(
             .map_err(|e| e.to_string())?;
     }
 
-    // 6. Web Storage: `localStorage` (`papz-wire::StorageBackend` / `FsstDiskCacheBackend`)
-    //    and isolated per-tab `sessionStorage` (`TabDocState::session_storage`).
+    // 6. Fast write-through Web Storage (`localStorage` + `sessionStorage`) backed by
+    //    origin-scoped JS `Map` caches (0 FFI calls on `getItem`, deferred disk flush on turn end).
     {
+        let st_c = Arc::clone(doc_state);
+        let wire_c = Arc::clone(wire);
+        let f_snap = Function::new(ctx.clone(), move |is_session: bool| -> Vec<String> {
+            if is_session {
+                let Ok(st) = st_c.lock() else {
+                    return Vec::new();
+                };
+                let origin = extract_origin(&st.url);
+                let mut flat = Vec::new();
+                if let Some(m) = st.session_storage.get(&origin) {
+                    flat.reserve(m.len() * 2);
+                    for (k, v) in m {
+                        flat.push(k.clone());
+                        flat.push(v.clone());
+                    }
+                }
+                return flat;
+            }
+            let origin = st_c
+                .lock()
+                .ok()
+                .map(|s| extract_origin(&s.url))
+                .unwrap_or_else(|| "null".into());
+            let ns = format!("ls:{origin}");
+            let pairs = wire_c.storage.kv_list_prefix(&ns);
+            let mut flat = Vec::with_capacity(pairs.len() * 2);
+            for (k, v) in pairs {
+                flat.push(k);
+                flat.push(String::from_utf8_lossy(&v).into_owned());
+            }
+            flat
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_storage_snapshot", f_snap)
+            .map_err(|e| e.to_string())?;
+
         let st_c = Arc::clone(doc_state);
         let wire_c = Arc::clone(wire);
         let f = Function::new(
@@ -700,20 +925,15 @@ fn install_native_bindings(
                             bucket.clear();
                             None
                         }
-                        "keys" => {
-                            let keys: Vec<&String> = bucket.keys().collect();
-                            serde_json::to_string(&keys).ok()
-                        }
                         _ => None,
                     };
                 }
 
-                let origin = st_c
+                let ns = st_c
                     .lock()
                     .ok()
-                    .map(|s| extract_origin(&s.url))
-                    .unwrap_or_else(|| "null".into());
-                let ns = format!("ls:{origin}");
+                    .map(|s| format!("ls:{}", extract_origin(&s.url)))
+                    .unwrap_or_else(|| "ls:null".into());
                 match op.as_str() {
                     "get" => wire_c
                         .storage
@@ -730,15 +950,6 @@ fn install_native_bindings(
                     "clear" => {
                         wire_c.storage.kv_clear_namespace(&ns);
                         None
-                    }
-                    "keys" => {
-                        let keys: Vec<String> = wire_c
-                            .storage
-                            .kv_list_prefix(&ns)
-                            .into_iter()
-                            .map(|(k, _)| k)
-                            .collect();
-                        serde_json::to_string(&keys).ok()
                     }
                     _ => None,
                 }
@@ -855,12 +1066,11 @@ fn install_native_bindings(
         let st_form = Arc::clone(doc_state);
         let f_entries = Function::new(
             ctx.clone(),
-            move |form_nid: u32, submitter_nid: u32| -> String {
+            move |form_nid: u32, submitter_nid: Option<u32>| -> String {
                 let Ok(st) = st_form.lock() else {
                     return "[]".to_string();
                 };
-                let sub = (submitter_nid != NONE_ID).then_some(submitter_nid);
-                let pairs = st.dom.collect_form_entries(form_nid, sub);
+                let pairs = st.dom.collect_form_entries(form_nid, submitter_nid);
                 serde_json::to_string(&pairs).unwrap_or_else(|_| "[]".into())
             },
         )
@@ -870,12 +1080,14 @@ fn install_native_bindings(
             .map_err(|e| e.to_string())?;
 
         let st_qsub = Arc::clone(doc_state);
-        let f_qsub = Function::new(ctx.clone(), move |form_nid: u32, submitter_nid: u32| {
-            if let Ok(mut st) = st_qsub.lock() {
-                let sub = (submitter_nid != NONE_ID).then_some(submitter_nid);
-                st.pending_form_submit = Some((form_nid, sub));
-            }
-        })
+        let f_qsub = Function::new(
+            ctx.clone(),
+            move |form_nid: u32, submitter_nid: Option<u32>| {
+                if let Ok(mut st) = st_qsub.lock() {
+                    st.pending_form_submit = Some((form_nid, submitter_nid));
+                }
+            },
+        )
         .map_err(|e| e.to_string())?;
         globals
             .set("__papz_queue_form_submit", f_qsub)
@@ -1155,26 +1367,22 @@ fn extract_origin(url: &str) -> String {
 const DOM_BRIDGE_JS: &str = r#"
 (() => {
   const wrappers = new Map();
-  const nodeCache = new Map();
   const observers = new Set();
   const wsInstances = new Map();
   let meta = JSON.parse(__papz_doc_meta());
+  let storageOrigin = null;
+  const localMap = new Map();
+  const sessionMap = new Map();
 
-  const readNode = (id, wantBox = false) => {
-    if (!wantBox && nodeCache.has(id)) return nodeCache.get(id);
-    const raw = __papz_get_node(id, Boolean(wantBox));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    nodeCache.set(id, parsed);
-    return parsed;
-  };
-
-  const invalidateNode = (id) => {
-    nodeCache.delete(id);
-    if (id !== undefined && id !== null) {
-      const n = readNode(id, false);
-      if (n && n.parent) nodeCache.delete(n.parent);
-    }
+  const syncStorageMaps = (nextOrigin) => {
+    if (storageOrigin === nextOrigin) return;
+    storageOrigin = nextOrigin;
+    localMap.clear();
+    sessionMap.clear();
+    const lsFlat = __papz_storage_snapshot(false);
+    for (let i = 0; i + 1 < lsFlat.length; i += 2) localMap.set(lsFlat[i], lsFlat[i + 1]);
+    const ssFlat = __papz_storage_snapshot(true);
+    for (let i = 0; i + 1 < ssFlat.length; i += 2) sessionMap.set(ssFlat[i], ssFlat[i + 1]);
   };
 
   const queueMutationRecord = (record) => {
@@ -1196,16 +1404,18 @@ const DOM_BRIDGE_JS: &str = r#"
   };
 
   class EventTargetPolyfill {
-    constructor() { this.__listeners = new Map(); }
+    constructor() { this.__listeners = null; }
     addEventListener(type, fn, opts) {
       if (typeof fn !== 'function') return;
       const t = String(type);
+      if (!this.__listeners) this.__listeners = new Map();
       if (!this.__listeners.has(t)) this.__listeners.set(t, []);
       const list = this.__listeners.get(t);
       const once = Boolean(opts && typeof opts === 'object' && opts.once);
       if (!list.some(e => e.fn === fn)) list.push({ fn, once });
     }
     removeEventListener(type, fn) {
+      if (!this.__listeners) return;
       const list = this.__listeners.get(String(type));
       if (!list) return;
       const idx = list.findIndex(e => e.fn === fn);
@@ -1320,262 +1530,244 @@ const DOM_BRIDGE_JS: &str = r#"
 
   const toKebab = (s) => String(s).replace(/[A-Z]/g, m => '-' + m.toLowerCase());
 
-  const wrapNode = (id) => {
-    if (id === null || id === undefined || id === 0xFFFFFFFF) return null;
-    if (wrappers.has(id)) return wrappers.get(id);
-    const n0 = readNode(id, false);
-    if (!n0) return null;
-
-    class DomNode extends EventTargetPolyfill {
-      constructor(nid) {
-        super();
-        this.__nid = nid;
-        this.nodeType = n0.isText ? 3 : (nid === 0 ? 9 : 1);
-        this.tagName = n0.tag;
-        this.nodeName = n0.tag;
-        this.shadowRoot = null;
-        this._styleProxy = null;
-        this._datasetProxy = null;
-        this._classList = null;
-      }
-      get isConnected() {
-        const cur = readNode(this.__nid, false);
-        return Boolean(cur && (this.__nid === 0 || cur.parent !== null || this.tagName === 'HTML'));
-      }
-      get id() { return this.getAttribute('id') || ''; }
-      set id(v) { this.setAttribute('id', v); }
-      get className() { return this.getAttribute('class') || ''; }
-      set className(v) { this.setAttribute('class', v); }
-      get name() { return this.getAttribute('name') || ''; }
-      get href() { return this.getAttribute('href') || ''; }
-      set href(v) { this.setAttribute('href', v); }
-      get action() { return this.getAttribute('action') || meta.url || ''; }
-      set action(v) { this.setAttribute('action', v); }
-      get method() { return (this.getAttribute('method') || 'get').toLowerCase(); }
-      set method(v) { this.setAttribute('method', v); }
-      get elements() { return this.querySelectorAll('input, select, textarea, button'); }
-      submit() {
-        if (this.tagName === 'FORM') __papz_queue_form_submit(this.__nid, 0xFFFFFFFF);
-      }
-      requestSubmit(submitter = null) {
-        if (this.tagName !== 'FORM') return;
-        const ev = new globalThis.SubmitEvent('submit', { bubbles: true, cancelable: true, submitter });
-        if (this.dispatchEvent(ev)) {
-          const subId = (submitter && submitter.__nid !== undefined) ? submitter.__nid : 0xFFFFFFFF;
-          __papz_queue_form_submit(this.__nid, subId);
-        }
-      }
-      get disabled() { return this.hasAttribute('disabled'); }
-      set disabled(v) { if (v) this.setAttribute('disabled', ''); else this.removeAttribute('disabled'); }
-      get hidden() { return this.hasAttribute('hidden'); }
-      set hidden(v) { if (v) this.setAttribute('hidden', ''); else this.removeAttribute('hidden'); }
-      get nodeValue() { const n = readNode(this.__nid, false); return n && n.isText ? n.text : null; }
-      get textContent() { const n = readNode(this.__nid, false); return n ? n.text : ''; }
-      set textContent(v) {
-        const s = String(v ?? '');
-        __papz_dom_mut(this.__nid, 'textContent', s, '');
-        nodeCache.clear();
-        queueMutationRecord({ type: 'childList', target: this });
-      }
-      get innerText() { return this.textContent; }
-      set innerText(v) { this.textContent = v; }
-      get innerHTML() { return this.textContent; }
-      set innerHTML(v) {
-        __papz_dom_mut(this.__nid, 'innerHTML', String(v ?? ''), '');
-        nodeCache.clear();
-        queueMutationRecord({ type: 'childList', target: this });
-      }
-      get value() { const n = readNode(this.__nid, false); return (n && n.value) || ''; }
-      set value(v) {
-        const s = String(v ?? '');
-        __papz_dom_mut(this.__nid, 'value', s, '');
-        invalidateNode(this.__nid);
-      }
-      get checked() { const n = readNode(this.__nid, false); return Boolean(n && n.checked); }
-      set checked(v) {
-        const b = Boolean(v);
-        __papz_dom_mut(this.__nid, 'checked', b ? 'true' : 'false', '');
-        invalidateNode(this.__nid);
-      }
-      get selected() { return this.checked || this.hasAttribute('selected'); }
-      set selected(v) {
-        const b = Boolean(v);
-        this.checked = b;
-        if (b && this.parentElement && this.parentElement.tagName === 'SELECT') {
-          this.parentElement.value = this.getAttribute('value') || (this.textContent || '').trim();
-        }
-      }
-      get multiple() { return this.hasAttribute('multiple'); }
-      get options() { return this.querySelectorAll('option'); }
-      get parentElement() {
-        const n = readNode(this.__nid, false);
-        return (n && n.parent) ? wrapNode(n.parent) : null;
-      }
-      get parentNode() { return this.parentElement; }
-      get childNodes() {
-        const n = readNode(this.__nid, false);
-        return n ? (n.children || []).map(wrapNode).filter(Boolean) : [];
-      }
-      get children() { return this.childNodes.filter(c => c.nodeType === 1); }
-      get firstElementChild() { return this.children[0] || null; }
-      get lastElementChild() { const c = this.children; return c[c.length - 1] || null; }
-      get nextElementSibling() {
-        const p = this.parentElement;
-        if (!p) return null;
-        const sibs = p.children;
-        const i = sibs.indexOf(this);
-        return (i >= 0 && i + 1 < sibs.length) ? sibs[i + 1] : null;
-      }
-      get previousElementSibling() {
-        const p = this.parentElement;
-        if (!p) return null;
-        const sibs = p.children;
-        const i = sibs.indexOf(this);
-        return i > 0 ? sibs[i - 1] : null;
-      }
-      get classList() {
-        if (!this._classList) {
-          const self = this;
-          this._classList = {
-            _set() { return new Set((self.className || '').split(/\s+/).filter(Boolean)); },
-            contains(c) { return this._set().has(String(c)); },
-            add(...cs) { const s = this._set(); cs.forEach(c => s.add(String(c))); self.className = [...s].join(' '); },
-            remove(...cs) { const s = this._set(); cs.forEach(c => s.delete(String(c))); self.className = [...s].join(' '); },
-            toggle(c, force) {
-              const s = this._set(), k = String(c);
-              const next = force !== undefined ? Boolean(force) : !s.has(k);
-              if (next) s.add(k); else s.delete(k);
-              self.className = [...s].join(' ');
-              return next;
-            },
-          };
-        }
-        return this._classList;
-      }
-      get style() {
-        if (!this._styleProxy) {
-          const self = this;
-          this._styleProxy = new Proxy({}, {
-            get(_t, prop) {
-              if (typeof prop !== 'string') return '';
-              const raw = self.getAttribute('style') || '';
-              if (prop === 'cssText') return raw;
-              const k = toKebab(prop);
-              for (const part of raw.split(';')) {
-                const idx = part.indexOf(':');
-                if (idx > 0 && part.slice(0, idx).trim().toLowerCase() === k) {
-                  return part.slice(idx + 1).trim();
-                }
-              }
-              return '';
-            },
-            set(_t, prop, val) {
-              if (typeof prop !== 'string') return true;
-              if (prop === 'cssText') { self.setAttribute('style', String(val)); return true; }
-              const k = toKebab(prop);
-              const map = new Map();
-              for (const part of (self.getAttribute('style') || '').split(';')) {
-                const idx = part.indexOf(':');
-                if (idx > 0) map.set(part.slice(0, idx).trim().toLowerCase(), part.slice(idx + 1).trim());
-              }
-              const sv = String(val ?? '').trim();
-              if (!sv) map.delete(k); else map.set(k, sv);
-              self.setAttribute('style', [...map.entries()].map(([a, b]) => `${a}: ${b}`).join('; '));
-              return true;
-            },
-          });
-        }
-        return this._styleProxy;
-      }
-      get dataset() {
-        if (!this._datasetProxy) {
-          const self = this;
-          this._datasetProxy = new Proxy({}, {
-            get(_t, prop) {
-              if (typeof prop !== 'string') return undefined;
-              const v = self.getAttribute('data-' + toKebab(prop));
-              return v === null ? undefined : v;
-            },
-            set(_t, prop, val) {
-              if (typeof prop === 'string') self.setAttribute('data-' + toKebab(prop), String(val));
-              return true;
-            },
-          });
-        }
-        return this._datasetProxy;
-      }
-      getAttribute(k) {
-        const n = readNode(this.__nid, false);
-        const lc = String(k).toLowerCase();
-        return (n && Object.prototype.hasOwnProperty.call(n.attrs, lc)) ? n.attrs[lc] : null;
-      }
-      setAttribute(k, v) {
-        const lc = String(k).toLowerCase();
-        __papz_dom_mut(this.__nid, 'setAttr', lc, String(v));
-        invalidateNode(this.__nid);
-        queueMutationRecord({ type: 'attributes', target: this, attributeName: lc });
-      }
-      removeAttribute(k) {
-        const lc = String(k).toLowerCase();
-        __papz_dom_mut(this.__nid, 'remAttr', lc, '');
-        invalidateNode(this.__nid);
-        queueMutationRecord({ type: 'attributes', target: this, attributeName: lc });
-      }
-      hasAttribute(k) { return this.getAttribute(k) !== null; }
-      appendChild(child) {
-        if (!child || child.__nid === undefined) return child;
-        __papz_dom_mut(this.__nid, 'appendChild', String(child.__nid), '');
-        nodeCache.clear();
-        queueMutationRecord({ type: 'childList', target: this, addedNodes: [child] });
-        return child;
-      }
-      insertBefore(newChild, refChild) {
-        if (!newChild || newChild.__nid === undefined) return newChild;
-        const refId = (refChild && refChild.__nid !== undefined) ? String(refChild.__nid) : '4294967295';
-        __papz_dom_mut(this.__nid, 'insertBefore', String(newChild.__nid), refId);
-        nodeCache.clear();
-        queueMutationRecord({ type: 'childList', target: this, addedNodes: [newChild] });
-        return newChild;
-      }
-      removeChild(child) {
-        if (!child || child.__nid === undefined) return child;
-        __papz_dom_mut(this.__nid, 'removeChild', String(child.__nid), '');
-        nodeCache.clear();
-        queueMutationRecord({ type: 'childList', target: this, removedNodes: [child] });
-        return child;
-      }
-      remove() {
-        __papz_dom_mut(this.__nid, 'detach', '', '');
-        nodeCache.clear();
-      }
-      matches(sel) { return Boolean(__papz_dom_mut(this.__nid, 'matches', String(sel), '')); }
-      closest(sel) {
-        let cur = this;
-        while (cur && cur.nodeType === 1) {
-          if (cur.matches(sel)) return cur;
-          cur = cur.parentElement;
-        }
-        return null;
-      }
-      getBoundingClientRect() {
-        const n = readNode(this.__nid, true);
-        const b = (n && n.box) || { x: 0, y: 0, width: 0, height: 0 };
-        return { x: b.x, y: b.y, left: b.x, top: b.y, right: b.x + b.width, bottom: b.y + b.height, width: b.width, height: b.height };
-      }
-      getClientRects() { return [this.getBoundingClientRect()]; }
-      scrollIntoView() {}
-      focus() { __papz_dom_mut(this.__nid, 'focus', '', ''); globalThis.document.activeElement = this; }
-      click() { this.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true })); }
-      querySelector(sel) {
-        const ids = __papz_query(this.__nid, String(sel), true);
-        return ids.length ? wrapNode(ids[0]) : null;
-      }
-      querySelectorAll(sel) {
-        return __papz_query(this.__nid, String(sel), false).map(wrapNode).filter(Boolean);
+  // Single shared `DomNode` prototype enabling QuickJS-ng Polymorphic Inline Caching (PIC).
+  class DomNode extends EventTargetPolyfill {
+    constructor(nid, tag, nodeType) {
+      super();
+      this.__nid = nid;
+      this.nodeType = nodeType;
+      this.tagName = tag;
+      this.nodeName = tag;
+      this.shadowRoot = null;
+      this._styleProxy = null;
+      this._datasetProxy = null;
+      this._classList = null;
+    }
+    get isConnected() {
+      if (this.__nid === 0 || this.tagName === 'HTML') return true;
+      const p = __papz_node_parent(this.__nid);
+      return p !== null && p !== undefined;
+    }
+    get id() { return __papz_get_attr(this.__nid, 'id') ?? ''; }
+    set id(v) { this.setAttribute('id', v); }
+    get className() { return __papz_get_attr(this.__nid, 'class') ?? ''; }
+    set className(v) { this.setAttribute('class', v); }
+    get name() { return __papz_get_attr(this.__nid, 'name') ?? ''; }
+    get href() { return __papz_get_attr(this.__nid, 'href') ?? ''; }
+    set href(v) { this.setAttribute('href', v); }
+    get action() { return __papz_get_attr(this.__nid, 'action') || meta.url || ''; }
+    set action(v) { this.setAttribute('action', v); }
+    get method() { return (__papz_get_attr(this.__nid, 'method') || 'get').toLowerCase(); }
+    set method(v) { this.setAttribute('method', v); }
+    get elements() { return this.querySelectorAll('input, select, textarea, button'); }
+    submit() {
+      if (this.tagName === 'FORM') __papz_queue_form_submit(this.__nid, null);
+    }
+    requestSubmit(submitter = null) {
+      if (this.tagName !== 'FORM') return;
+      const ev = new globalThis.SubmitEvent('submit', { bubbles: true, cancelable: true, submitter });
+      if (this.dispatchEvent(ev)) {
+        const subId = (submitter && submitter.__nid !== undefined) ? submitter.__nid : null;
+        __papz_queue_form_submit(this.__nid, subId);
       }
     }
+    get disabled() { return this.hasAttribute('disabled'); }
+    set disabled(v) { if (v) this.setAttribute('disabled', ''); else this.removeAttribute('disabled'); }
+    get hidden() { return this.hasAttribute('hidden'); }
+    set hidden(v) { if (v) this.setAttribute('hidden', ''); else this.removeAttribute('hidden'); }
+    get nodeValue() { return this.nodeType === 3 ? __papz_get_text(this.__nid) : null; }
+    get textContent() { return __papz_get_text(this.__nid); }
+    set textContent(v) {
+      __papz_set_text(this.__nid, String(v ?? ''));
+      if (observers.size) queueMutationRecord({ type: 'childList', target: this });
+    }
+    get innerText() { return this.textContent; }
+    set innerText(v) { this.textContent = v; }
+    get innerHTML() { return this.textContent; }
+    set innerHTML(v) {
+      __papz_dom_mut(this.__nid, 'innerHTML', String(v ?? ''), '');
+      if (observers.size) queueMutationRecord({ type: 'childList', target: this });
+    }
+    get value() { return __papz_get_attr(this.__nid, 'value') ?? ''; }
+    set value(v) { __papz_dom_mut(this.__nid, 'value', String(v ?? ''), ''); }
+    get checked() { return Boolean(__papz_dom_mut(this.__nid, 'getChecked', '', '')); }
+    set checked(v) { __papz_dom_mut(this.__nid, 'checked', v ? 'true' : 'false', ''); }
+    get selected() { return this.checked || this.hasAttribute('selected'); }
+    set selected(v) {
+      const b = Boolean(v);
+      this.checked = b;
+      if (b && this.parentElement && this.parentElement.tagName === 'SELECT') {
+        this.parentElement.value = this.getAttribute('value') || (this.textContent || '').trim();
+      }
+    }
+    get multiple() { return this.hasAttribute('multiple'); }
+    get options() { return this.querySelectorAll('option'); }
+    get parentElement() {
+      const pid = __papz_node_parent(this.__nid);
+      return (pid === null || pid === undefined) ? null : wrapNode(pid);
+    }
+    get parentNode() { return this.parentElement; }
+    get childNodes() { return __papz_node_children(this.__nid, false).map(id => wrapNode(id)).filter(Boolean); }
+    get children() { return __papz_node_children(this.__nid, true).map(id => wrapNode(id)).filter(Boolean); }
+    get firstElementChild() { const ids = __papz_node_children(this.__nid, true); return ids.length ? wrapNode(ids[0]) : null; }
+    get lastElementChild() { const ids = __papz_node_children(this.__nid, true); return ids.length ? wrapNode(ids[ids.length - 1]) : null; }
+    get nextElementSibling() {
+      const p = this.parentElement;
+      if (!p) return null;
+      const sibs = p.children;
+      const i = sibs.indexOf(this);
+      return (i >= 0 && i + 1 < sibs.length) ? sibs[i + 1] : null;
+    }
+    get previousElementSibling() {
+      const p = this.parentElement;
+      if (!p) return null;
+      const sibs = p.children;
+      const i = sibs.indexOf(this);
+      return i > 0 ? sibs[i - 1] : null;
+    }
+    get classList() {
+      if (!this._classList) {
+        const self = this;
+        this._classList = {
+          _set() { return new Set((self.className || '').split(/\s+/).filter(Boolean)); },
+          contains(c) { return this._set().has(String(c)); },
+          add(...cs) { const s = this._set(); cs.forEach(c => s.add(String(c))); self.className = [...s].join(' '); },
+          remove(...cs) { const s = this._set(); cs.forEach(c => s.delete(String(c))); self.className = [...s].join(' '); },
+          toggle(c, force) {
+            const s = this._set(), k = String(c);
+            const next = force !== undefined ? Boolean(force) : !s.has(k);
+            if (next) s.add(k); else s.delete(k);
+            self.className = [...s].join(' ');
+            return next;
+          },
+        };
+      }
+      return this._classList;
+    }
+    get style() {
+      if (!this._styleProxy) {
+        const self = this;
+        this._styleProxy = new Proxy({}, {
+          get(_t, prop) {
+            if (typeof prop !== 'string') return '';
+            const raw = self.getAttribute('style') || '';
+            if (prop === 'cssText') return raw;
+            const k = toKebab(prop);
+            for (const part of raw.split(';')) {
+              const idx = part.indexOf(':');
+              if (idx > 0 && part.slice(0, idx).trim().toLowerCase() === k) {
+                return part.slice(idx + 1).trim();
+              }
+            }
+            return '';
+          },
+          set(_t, prop, val) {
+            if (typeof prop !== 'string') return true;
+            if (prop === 'cssText') { self.setAttribute('style', String(val)); return true; }
+            const k = toKebab(prop);
+            const map = new Map();
+            for (const part of (self.getAttribute('style') || '').split(';')) {
+              const idx = part.indexOf(':');
+              if (idx > 0) map.set(part.slice(0, idx).trim().toLowerCase(), part.slice(idx + 1).trim());
+            }
+            const sv = String(val ?? '').trim();
+            if (!sv) map.delete(k); else map.set(k, sv);
+            self.setAttribute('style', [...map.entries()].map(([a, b]) => `${a}: ${b}`).join('; '));
+            return true;
+          },
+        });
+      }
+      return this._styleProxy;
+    }
+    get dataset() {
+      if (!this._datasetProxy) {
+        const self = this;
+        this._datasetProxy = new Proxy({}, {
+          get(_t, prop) {
+            if (typeof prop !== 'string') return undefined;
+            const v = self.getAttribute('data-' + toKebab(prop));
+            return v === null ? undefined : v;
+          },
+          set(_t, prop, val) {
+            if (typeof prop === 'string') self.setAttribute('data-' + toKebab(prop), String(val));
+            return true;
+          },
+        });
+      }
+      return this._datasetProxy;
+    }
+    getAttribute(k) { return __papz_get_attr(this.__nid, String(k)) ?? null; }
+    setAttribute(k, v) {
+      const sk = String(k);
+      __papz_set_attr(this.__nid, sk, String(v));
+      if (observers.size) queueMutationRecord({ type: 'attributes', target: this, attributeName: sk.toLowerCase() });
+    }
+    removeAttribute(k) {
+      const sk = String(k);
+      __papz_rem_attr(this.__nid, sk);
+      if (observers.size) queueMutationRecord({ type: 'attributes', target: this, attributeName: sk.toLowerCase() });
+    }
+    hasAttribute(k) { return __papz_get_attr(this.__nid, String(k)) !== null && __papz_get_attr(this.__nid, String(k)) !== undefined; }
+    appendChild(child) {
+      if (!child || child.__nid === undefined) return child;
+      __papz_append_child(this.__nid, child.__nid);
+      if (observers.size) queueMutationRecord({ type: 'childList', target: this, addedNodes: [child] });
+      return child;
+    }
+    insertBefore(newChild, refChild) {
+      if (!newChild || newChild.__nid === undefined) return newChild;
+      const refId = (refChild && refChild.__nid !== undefined) ? refChild.__nid : null;
+      __papz_insert_before(this.__nid, newChild.__nid, refId);
+      if (observers.size) queueMutationRecord({ type: 'childList', target: this, addedNodes: [newChild] });
+      return newChild;
+    }
+    removeChild(child) {
+      if (!child || child.__nid === undefined) return child;
+      __papz_detach(child.__nid);
+      if (observers.size) queueMutationRecord({ type: 'childList', target: this, removedNodes: [child] });
+      return child;
+    }
+    remove() { __papz_detach(this.__nid); }
+    matches(sel) { return Boolean(__papz_dom_mut(this.__nid, 'matches', String(sel), '')); }
+    closest(sel) {
+      let cur = this;
+      while (cur && cur.nodeType === 1) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    getBoundingClientRect() {
+      const [x, y, width, height] = __papz_get_box(this.__nid);
+      return { x, y, left: x, top: y, right: x + width, bottom: y + height, width, height };
+    }
+    getClientRects() { return [this.getBoundingClientRect()]; }
+    scrollIntoView() {}
+    focus() { __papz_dom_mut(this.__nid, 'focus', '', ''); globalThis.document.activeElement = this; }
+    click() { this.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true })); }
+    querySelector(sel) {
+      const ids = __papz_query(this.__nid, String(sel), true);
+      return ids.length ? wrapNode(ids[0]) : null;
+    }
+    querySelectorAll(sel) {
+      return __papz_query(this.__nid, String(sel), false).map(id => wrapNode(id)).filter(Boolean);
+    }
+  }
 
-    const inst = new DomNode(id);
+  const wrapNode = (id, knownTag, knownType) => {
+    if (id === null || id === undefined || id < 0 || id === 0xFFFFFFFF) return null;
+    const hit = wrappers.get(id);
+    if (hit !== undefined) return hit;
+    let tag = knownTag;
+    let ntype = knownType;
+    if (tag === undefined) {
+      const info = __papz_node_info(id);
+      if (!info) return null;
+      const sep = info.indexOf(':');
+      ntype = Number(info.slice(0, sep));
+      tag = info.slice(sep + 1);
+    }
+    const inst = new DomNode(id, tag, ntype);
     wrappers.set(id, inst);
     return inst;
   };
@@ -1781,7 +1973,7 @@ const DOM_BRIDGE_JS: &str = r#"
     constructor(formEl) {
       this._p = [];
       if (formEl && formEl.__nid !== undefined) {
-        const pairs = JSON.parse(__papz_form_entries(formEl.__nid, 0xFFFFFFFF) || '[]');
+        const pairs = JSON.parse(__papz_form_entries(formEl.__nid, null) || '[]');
         for (const [k, v] of pairs) this._p.push([String(k), String(v)]);
       }
     }
@@ -1891,16 +2083,25 @@ const DOM_BRIDGE_JS: &str = r#"
     error: (...a) => __papz_log('error', a.map(String).join(' ')),
   };
 
-  const makeWebStorage = (kind) => ({
-    get length() { return JSON.parse(__papz_storage_op(kind, 'keys', '', '') || '[]').length; },
-    key(i) { return JSON.parse(__papz_storage_op(kind, 'keys', '', '') || '[]')[i] ?? null; },
-    getItem(k) { return __papz_storage_op(kind, 'get', String(k), '') ?? null; },
-    setItem(k, v) { __papz_storage_op(kind, 'set', String(k), String(v)); },
-    removeItem(k) { __papz_storage_op(kind, 'remove', String(k), ''); },
-    clear() { __papz_storage_op(kind, 'clear', '', ''); },
+  const makeWebStorage = (kind, map) => ({
+    get length() { return map.size; },
+    key(i) { let idx = 0; for (const k of map.keys()) { if (idx === i) return k; idx++; } return null; },
+    getItem(k) { const sk = String(k); return map.has(sk) ? map.get(sk) : null; },
+    setItem(k, v) {
+      const sk = String(k), sv = String(v);
+      if (map.size < 4096 || map.has(sk)) {
+        map.set(sk, sv);
+        __papz_storage_op(kind, 'set', sk, sv);
+      }
+    },
+    removeItem(k) {
+      const sk = String(k);
+      if (map.delete(sk)) __papz_storage_op(kind, 'remove', sk, '');
+    },
+    clear() { map.clear(); __papz_storage_op(kind, 'clear', '', ''); },
   });
-  globalThis.localStorage = makeWebStorage('local');
-  globalThis.sessionStorage = makeWebStorage('session');
+  globalThis.localStorage = makeWebStorage('local', localMap);
+  globalThis.sessionStorage = makeWebStorage('session', sessionMap);
 
   globalThis.history = {
     get length() { return meta.historyLen || 1; },
@@ -1910,19 +2111,19 @@ const DOM_BRIDGE_JS: &str = r#"
       const uStr = (url === undefined || url === null) ? '' : String(url);
       const res = __papz_history_op('push', sJson, uStr);
       if (res && res.startsWith('ERR:')) throw new Error(res.slice(4));
-      globalThis.__papz_refresh_meta();
+      globalThis.__papz_refresh_meta(true);
     },
     replaceState(state, _unused = '', url) {
       const sJson = state === undefined ? 'null' : JSON.stringify(state);
       const uStr = (url === undefined || url === null) ? '' : String(url);
       const res = __papz_history_op('replace', sJson, uStr);
       if (res && res.startsWith('ERR:')) throw new Error(res.slice(4));
-      globalThis.__papz_refresh_meta();
+      globalThis.__papz_refresh_meta(true);
     },
     go(delta = 0) {
       const res = JSON.parse(__papz_history_op('go', String(Number(delta) || 0), '') || '{}');
       if (res.moved && res.sameDoc) {
-        globalThis.__papz_refresh_meta();
+        globalThis.__papz_refresh_meta(true);
         globalThis.dispatchEvent(new globalThis.PopStateEvent('popstate', { state: res.state ?? null }));
       }
     },
@@ -1955,9 +2156,16 @@ const DOM_BRIDGE_JS: &str = r#"
     const ids = __papz_query(0, String(sel), true);
     return ids.length ? wrapNode(ids[0]) : null;
   };
-  doc.querySelectorAll = (sel) => __papz_query(0, String(sel), false).map(wrapNode).filter(Boolean);
-  doc.createElement = (tag) => wrapNode(__papz_dom_mut(0, 'createElement', String(tag), ''));
-  doc.createTextNode = (txt) => wrapNode(__papz_dom_mut(0, 'createTextNode', String(txt ?? ''), ''));
+  doc.querySelectorAll = (sel) => __papz_query(0, String(sel), false).map(id => wrapNode(id)).filter(Boolean);
+  doc.createElement = (tag) => {
+    const t = String(tag);
+    const id = __papz_create_el(t);
+    return (id === null || id === undefined) ? null : wrapNode(id, t.toUpperCase(), 1);
+  };
+  doc.createTextNode = (txt) => {
+    const id = __papz_create_text(String(txt ?? ''));
+    return (id === null || id === undefined) ? null : wrapNode(id, '#TEXT', 3);
+  };
   doc.createRange = () => ({
     _el: null,
     selectNodeContents(node) { this._el = (node && node.parentElement) || node; },
@@ -1978,7 +2186,8 @@ const DOM_BRIDGE_JS: &str = r#"
   globalThis.document = doc;
 
   globalThis.getComputedStyle = (el) => {
-    const n = el && readNode(el.__nid, true);
+    const raw = (el && el.__nid !== undefined) ? __papz_get_style(el.__nid) : null;
+    const n = raw ? JSON.parse(raw) : null;
     return {
       display: (n && n.display) || 'block',
       visibility: (n && n.visibility) || 'visible',
@@ -1991,9 +2200,11 @@ const DOM_BRIDGE_JS: &str = r#"
     };
   };
 
-  globalThis.__papz_refresh_meta = () => {
-    nodeCache.clear();
+  let scrollPropsBound = false;
+  globalThis.__papz_refresh_meta = (force = false) => {
+    if (!force && !__papz_meta_changed()) return;
     meta = JSON.parse(__papz_doc_meta());
+    syncStorageMaps(meta.origin || 'null');
     const locParts = parseUrlComponents(meta.url);
     globalThis.location = {
       href: locParts.href,
@@ -2009,12 +2220,17 @@ const DOM_BRIDGE_JS: &str = r#"
     };
     globalThis.innerWidth = meta.vw;
     globalThis.innerHeight = meta.vh;
-    const docEl = wrapNode(meta.htmlId);
+    const docEl = wrapNode(meta.htmlId, 'HTML', 1);
     if (docEl) {
-      docEl.scrollWidth = meta.scrollW;
-      docEl.scrollHeight = meta.scrollH;
       docEl.clientWidth = meta.vw;
       docEl.clientHeight = meta.vh;
+      if (!scrollPropsBound) {
+        scrollPropsBound = true;
+        Object.defineProperties(docEl, {
+          scrollWidth: { get() { return __papz_scroll_dims()[0]; }, configurable: true },
+          scrollHeight: { get() { return __papz_scroll_dims()[1]; }, configurable: true },
+        });
+      }
     }
     if (meta.focusedId) doc.activeElement = wrapNode(meta.focusedId);
     const refMap = new Map();
@@ -2058,6 +2274,6 @@ const DOM_BRIDGE_JS: &str = r#"
     return { dispatched: true, defaultPrevented: ev.defaultPrevented };
   };
 
-  globalThis.__papz_refresh_meta();
+  globalThis.__papz_refresh_meta(true);
 })();
 "#;

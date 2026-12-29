@@ -61,16 +61,13 @@ fn handle_tabs(args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> ToolFutur
 
         match action {
             "list" => {
-                let mut mgr = ctx.lock().await;
-                let _ = mgr.ensure_ready_engine().await?;
-                let _ = mgr.sync_active_tab_metadata().await;
+                let _ = BrowserContextManager::ensure_ready_engine_shared(&ctx).await?;
+                BrowserContextManager::flush_engine_telemetry_shared(&ctx).await;
             }
             "new" | "create" => {
-                {
-                    let mut mgr = ctx.lock().await;
-                    let _ = mgr.ensure_ready_engine().await?;
-                    mgr.create_tab_in_context("about:blank", isolated).await?;
-                }
+                let _ = BrowserContextManager::ensure_ready_engine_shared(&ctx).await?;
+                BrowserContextManager::create_tab_in_context_shared(&ctx, "about:blank", isolated)
+                    .await?;
                 if let Some(raw_url) = url {
                     if let Some(err_msg) = navigate_current_tab(raw_url, &ctx).await? {
                         let mut resp = ToolResponse::new();
@@ -82,15 +79,13 @@ fn handle_tabs(args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> ToolFutur
             }
             "select" => {
                 let idx = index.ok_or_else(|| anyhow!("Tab index is required for select"))?;
-                let mut mgr = ctx.lock().await;
-                mgr.select_tab(idx).await?;
-                let _ = mgr.sync_active_tab_metadata().await;
+                BrowserContextManager::select_tab_shared(&ctx, idx).await?;
+                BrowserContextManager::flush_engine_telemetry_shared(&ctx).await;
                 include_snapshot = true;
             }
             "close" => {
-                let mut mgr = ctx.lock().await;
-                mgr.close_tab(index).await?;
-                let _ = mgr.sync_active_tab_metadata().await;
+                BrowserContextManager::close_tab_shared(&ctx, index).await?;
+                BrowserContextManager::flush_engine_telemetry_shared(&ctx).await;
             }
             other => return Err(anyhow!("unsupported browser_tabs action: {other}")),
         }

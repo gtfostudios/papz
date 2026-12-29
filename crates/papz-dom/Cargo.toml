@@ -11,4 +11,5 @@ description = "#![forbid(unsafe_code)] 16-byte German ByteView strings, 32-byte 
 papz-layout = { path = "../papz-layout" }
 papz-math = { path = "../papz-math" }
 papz-sec = { path = "../papz-sec" }
+papz-simd = { path = "../papz-simd" }
 papz-style = { path = "../papz-style" }

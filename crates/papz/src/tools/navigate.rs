@@ -376,10 +376,10 @@ fn handle_navigate_back(
             return Ok(resp.to_mcp_result());
         }
 
+        BrowserContextManager::flush_engine_telemetry_shared(&ctx).await;
+        let tabs_arc = { ctx.lock().await.shared_tabs.clone() };
         let (headers, modal) = {
-            let mut mgr = ctx.lock().await;
-            let _ = mgr.sync_active_tab_metadata().await;
-            let st = mgr.shared_tabs.lock().await;
+            let st = tabs_arc.lock().await;
             (
                 st.headers(),
                 st.current().and_then(|t| t.pending_dialog.clone()),
@@ -428,10 +428,10 @@ fn handle_navigate_forward(
             return Ok(resp.to_mcp_result());
         }
 
+        BrowserContextManager::flush_engine_telemetry_shared(&ctx).await;
+        let tabs_arc = { ctx.lock().await.shared_tabs.clone() };
         let (headers, modal) = {
-            let mut mgr = ctx.lock().await;
-            let _ = mgr.sync_active_tab_metadata().await;
-            let st = mgr.shared_tabs.lock().await;
+            let st = tabs_arc.lock().await;
             (
                 st.headers(),
                 st.current().and_then(|t| t.pending_dialog.clone()),
@@ -472,10 +472,10 @@ fn handle_reload(_args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> ToolFu
             return Ok(resp.to_mcp_result());
         }
 
+        BrowserContextManager::flush_engine_telemetry_shared(&ctx).await;
+        let tabs_arc = { ctx.lock().await.shared_tabs.clone() };
         let (headers, modal) = {
-            let mut mgr = ctx.lock().await;
-            let _ = mgr.sync_active_tab_metadata().await;
-            let st = mgr.shared_tabs.lock().await;
+            let st = tabs_arc.lock().await;
             (
                 st.headers(),
                 st.current().and_then(|t| t.pending_dialog.clone()),

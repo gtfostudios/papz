@@ -1,6 +1,6 @@
 //! Clean-room `#![forbid(unsafe_code)]` TrueType (`head`, `maxp`, `hhea`, `hmtx`, `cmap`,
-//! `loca`, `glyf`) quadratic Bezier outline parser and 4x vertically supersampled non-zero
-//! winding scanline glyph rasterizer.
+//! `loca`, `glyf`) quadratic Bezier outline parser, exact signed-area analytic scanline
+//! coverage rasterizer, and `128 KiB` subpixel glyph alpha-mask atlas cache.
 //!
 //! Zero external font/shaping crates: renders crisp anti-aliased outlines whenever a host `.ttf`
 //! font is discovered (or provided via `PAPZ_FONT_PATH`), while preserving `papz-paint`'s zero-font
@@ -9,7 +9,11 @@
 use papz_style::RgbaColor;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+static NEXT_FONT_ID: AtomicU32 = AtomicU32::new(1);
+const MAX_ATLAS_BYTES: usize = 128 * 1024;
 
 const ON_CURVE_POINT: u8 = 0x01;
 const X_SHORT_VECTOR: u8 = 0x02;
@@ -94,6 +98,7 @@ impl Affine2d {
 /// Parsed TrueType font holding `cmap`, `hmtx`, `loca`, and raw `glyf` outline tables.
 #[derive(Debug, Clone)]
 pub struct TrueTypeFont {
+    pub(crate) font_id: u32,
     data: Vec<u8>,
     pub units_per_em: u16,
     pub ascender: i16,
@@ -227,6 +232,7 @@ impl TrueTypeFont {
             .unwrap_or_default();
 
         Some(Self {
+            font_id: NEXT_FONT_ID.fetch_add(1, Ordering::Relaxed),
             data,
             units_per_em,
             ascender,
@@ -527,8 +533,383 @@ impl TrueTypeFont {
     }
 }
 
-/// Rasterizes `text` using `font`'s TrueType `glyf` outlines onto `(width, height)` RGBA8 `pixels`
-/// with 4x vertical supersampling and analytical horizontal span coverage (`#![forbid(unsafe_code)]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphCacheKey {
+    font_id: u32,
+    glyph_id: u16,
+    size_q4: u16,
+    subpx_x_q2: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedGlyphMask {
+    dx: i16,
+    dy: i16,
+    width: u16,
+    height: u16,
+    atlas_offset: u32,
+}
+
+#[derive(Default)]
+struct GlyphMaskAtlas {
+    entries: HashMap<GlyphCacheKey, CachedGlyphMask>,
+    bytes: Vec<u8>,
+    edges_scratch: Vec<OutlineEdge>,
+    area_scratch: Vec<f32>,
+    delta_scratch: Vec<f32>,
+}
+
+/// Pre-positioned glyph mask ready for lock-free multi-threaded band blitting.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PositionedGlyph {
+    pub x0: i32,
+    pub y0: i32,
+    pub width: u16,
+    pub height: u16,
+    pub atlas_offset: u32,
+    pub color: [u8; 4],
+}
+
+fn global_glyph_atlas() -> &'static Mutex<GlyphMaskAtlas> {
+    static ATLAS: OnceLock<Mutex<GlyphMaskAtlas>> = OnceLock::new();
+    ATLAS.get_or_init(|| {
+        Mutex::new(GlyphMaskAtlas {
+            entries: HashMap::with_capacity(512),
+            bytes: Vec::with_capacity(MAX_ATLAS_BYTES),
+            edges_scratch: Vec::with_capacity(96),
+            area_scratch: Vec::with_capacity(128),
+            delta_scratch: Vec::with_capacity(129),
+        })
+    })
+}
+
+impl GlyphMaskAtlas {
+    fn get_or_rasterize(
+        &mut self,
+        font: &TrueTypeFont,
+        gid: u16,
+        px_size: f32,
+        subpx_x_q2: u8,
+    ) -> CachedGlyphMask {
+        let size_q4 = (px_size * 16.0).round().clamp(128.0, 3072.0) as u16;
+        let key = GlyphCacheKey {
+            font_id: font.font_id,
+            glyph_id: gid,
+            size_q4,
+            subpx_x_q2,
+        };
+        if let Some(&hit) = self.entries.get(&key) {
+            return hit;
+        }
+
+        let quantized_px = f32::from(size_q4) / 16.0;
+        let scale = quantized_px / f32::from(font.units_per_em);
+        let sub_dx = f32::from(subpx_x_q2) * 0.25;
+
+        self.edges_scratch.clear();
+        let xf = Affine2d {
+            a: scale,
+            b: 0.0,
+            c: 0.0,
+            d: -scale,
+            dx: sub_dx,
+            dy: 0.0,
+        };
+        if gid == 0
+            || !font.collect_glyph_edges(gid, xf, 0, &mut self.edges_scratch)
+            || self.edges_scratch.is_empty()
+        {
+            let empty = CachedGlyphMask {
+                dx: 0,
+                dy: 0,
+                width: 0,
+                height: 0,
+                atlas_offset: 0,
+            };
+            self.entries.insert(key, empty);
+            return empty;
+        }
+
+        let mut min_fx = f32::INFINITY;
+        let mut min_fy = f32::INFINITY;
+        let mut max_fx = f32::NEG_INFINITY;
+        let mut max_fy = f32::NEG_INFINITY;
+        for e in &self.edges_scratch {
+            min_fx = min_fx.min(e.x0).min(e.x1);
+            min_fy = min_fy.min(e.y0).min(e.y1);
+            max_fx = max_fx.max(e.x0).max(e.x1);
+            max_fy = max_fy.max(e.y0).max(e.y1);
+        }
+        if !min_fx.is_finite() {
+            let empty = CachedGlyphMask {
+                dx: 0,
+                dy: 0,
+                width: 0,
+                height: 0,
+                atlas_offset: 0,
+            };
+            self.entries.insert(key, empty);
+            return empty;
+        }
+
+        let gx0 = min_fx.floor() as i32;
+        let gy0 = min_fy.floor() as i32;
+        let gx1 = max_fx.ceil() as i32;
+        let gy1 = max_fy.ceil() as i32;
+        let gw = (gx1 - gx0).clamp(0, 256) as usize;
+        let gh = (gy1 - gy0).clamp(0, 256) as usize;
+        let mask_bytes = gw * gh;
+
+        if mask_bytes == 0 || mask_bytes > MAX_ATLAS_BYTES {
+            let empty = CachedGlyphMask {
+                dx: 0,
+                dy: 0,
+                width: 0,
+                height: 0,
+                atlas_offset: 0,
+            };
+            self.entries.insert(key, empty);
+            return empty;
+        }
+
+        if self.bytes.len() + mask_bytes > MAX_ATLAS_BYTES {
+            self.entries.clear();
+            self.bytes.clear();
+        }
+
+        let atlas_offset = self.bytes.len() as u32;
+        self.bytes.resize(self.bytes.len() + mask_bytes, 0);
+        if self.area_scratch.len() < gw + 1 {
+            self.area_scratch.resize(gw + 1, 0.0);
+            self.delta_scratch.resize(gw + 2, 0.0);
+        }
+
+        // Exact single-pass signed-area trapezoidal scanline coverage (`O(edges + gw)`, 0 sorts).
+        for row in 0..gh {
+            let py0 = (gy0 + row as i32) as f32;
+            let py1 = py0 + 1.0;
+            self.area_scratch[..gw].fill(0.0);
+            self.delta_scratch[..=gw].fill(0.0);
+
+            for e in &self.edges_scratch {
+                let (ey_min, ey_max, sign) = if e.y0 < e.y1 {
+                    (e.y0, e.y1, 1.0f32)
+                } else {
+                    (e.y1, e.y0, -1.0f32)
+                };
+                if ey_max <= py0 || ey_min >= py1 {
+                    continue;
+                }
+                let y_top = ey_min.max(py0);
+                let y_bot = ey_max.min(py1);
+                let dy = y_bot - y_top;
+                if dy <= 1e-6 {
+                    continue;
+                }
+                let inv_edy = 1.0 / (e.y1 - e.y0);
+                let x_top = e.x0
+                    + ((if sign > 0.0 { y_top } else { y_bot }) - e.y0) * (e.x1 - e.x0) * inv_edy;
+                let x_bot = e.x0
+                    + ((if sign > 0.0 { y_bot } else { y_top }) - e.y0) * (e.x1 - e.x0) * inv_edy;
+
+                let xl = (x_top.min(x_bot) - gx0 as f32).clamp(0.0, gw as f32);
+                let xr = (x_top.max(x_bot) - gx0 as f32).clamp(0.0, gw as f32);
+                let signed_dy = dy * sign;
+
+                let col0 = (xl.floor() as usize).min(gw.saturating_sub(1));
+                let col1 = ((xr.ceil() as usize).saturating_sub(1)).min(gw.saturating_sub(1));
+
+                if col0 == col1 || (xr - xl) <= 1e-5 {
+                    let xm = 0.5 * (xl + xr);
+                    self.area_scratch[col0] +=
+                        signed_dy * (((col0 + 1) as f32 - xm).clamp(0.0, 1.0));
+                    self.delta_scratch[col0 + 1] += signed_dy;
+                } else {
+                    let inv_dx = 1.0 / (xr - xl);
+                    for col in col0..=col1 {
+                        let seg_l = xl.max(col as f32);
+                        let seg_r = xr.min((col + 1) as f32);
+                        if seg_r > seg_l {
+                            let frac = (seg_r - seg_l) * inv_dx;
+                            let sub_dy = signed_dy * frac;
+                            let xm = 0.5 * (seg_l + seg_r);
+                            self.area_scratch[col] += sub_dy * ((col + 1) as f32 - xm);
+                            self.delta_scratch[col + 1] += sub_dy;
+                        }
+                    }
+                }
+            }
+
+            let row_dst_start = (atlas_offset as usize) + row * gw;
+            let mut winding = 0.0f32;
+            for col in 0..gw {
+                winding += self.delta_scratch[col];
+                let cov = (winding + self.area_scratch[col]).abs().min(1.0);
+                self.bytes[row_dst_start + col] = (cov * 255.0 + 0.5) as u8;
+            }
+        }
+
+        let entry = CachedGlyphMask {
+            dx: gx0.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            dy: gy0.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            width: gw as u16,
+            height: gh as u16,
+            atlas_offset,
+        };
+        self.entries.insert(key, entry);
+        entry
+    }
+}
+
+/// Resolves and caches all glyph masks for `lines` in a single lock pass, returning positioned
+/// glyph blits + a cloned snapshot of the active `<= 128 KiB` atlas buffer for lock-free
+/// parallel band rasterization.
+pub(crate) fn prepare_glyph_batch(
+    lines: &[(f32, f32, &str, RgbaColor, f32)],
+    fb_width: u32,
+    fb_height: u32,
+    font: &TrueTypeFont,
+) -> (Vec<PositionedGlyph>, Vec<u8>) {
+    let Ok(mut atlas) = global_glyph_atlas().lock() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut blits = Vec::with_capacity(lines.len() * 16);
+    let mut total_chars = 0usize;
+    for &(_, _, txt, _, _) in lines {
+        total_chars += txt.len();
+    }
+    // If a gigantic document overflows 128 KiB mid-frame, ensure all offsets in `blits` stay coherent.
+    if total_chars > 2048 && atlas.bytes.len() > MAX_ATLAS_BYTES / 2 {
+        atlas.entries.clear();
+        atlas.bytes.clear();
+    }
+
+    let fbw = fb_width as i32;
+    let fbh = fb_height as i32;
+    for &(x, y, text, color, font_size_px) in lines {
+        if color.a == 0 || text.is_empty() {
+            continue;
+        }
+        let px_size = font_size_px.clamp(8.0, 192.0);
+        let scale = px_size / f32::from(font.units_per_em);
+        let base_y = (y
+            + (f32::from(font.ascender).max(f32::from(font.units_per_em) * 0.78)) * scale)
+            .round() as i32;
+        let mut pen_x = x.max(0.0);
+        let rgba = [color.r, color.g, color.b, color.a];
+
+        for ch in text.chars() {
+            if pen_x >= fb_width as f32 {
+                break;
+            }
+            if ch.is_control() {
+                continue;
+            }
+            let gid = font.glyph_id(ch);
+            let adv = font.glyph_advance_px(gid, px_size);
+            if ch.is_whitespace() || gid == 0 {
+                pen_x += adv;
+                continue;
+            }
+            let pen_xi = pen_x.floor() as i32;
+            let subpx_q2 = ((pen_x - pen_x.floor()) * 4.0).floor().clamp(0.0, 3.0) as u8;
+            let before_len = atlas.bytes.len();
+            let mask = atlas.get_or_rasterize(font, gid, px_size, subpx_q2);
+            if atlas.bytes.len() < before_len {
+                // Atlas wrapped mid-batch: restart cleanly once so earlier offsets remain valid.
+                blits.clear();
+                return prepare_glyph_batch_fresh(&mut atlas, lines, fb_width, fb_height, font);
+            }
+            if mask.width > 0 && mask.height > 0 {
+                let x0 = pen_xi + i32::from(mask.dx);
+                let y0 = base_y + i32::from(mask.dy);
+                if x0 < fbw
+                    && y0 < fbh
+                    && x0 + i32::from(mask.width) > 0
+                    && y0 + i32::from(mask.height) > 0
+                {
+                    blits.push(PositionedGlyph {
+                        x0,
+                        y0,
+                        width: mask.width,
+                        height: mask.height,
+                        atlas_offset: mask.atlas_offset,
+                        color: rgba,
+                    });
+                }
+            }
+            pen_x += adv;
+        }
+    }
+
+    (blits, atlas.bytes.clone())
+}
+
+fn prepare_glyph_batch_fresh(
+    atlas: &mut GlyphMaskAtlas,
+    lines: &[(f32, f32, &str, RgbaColor, f32)],
+    fb_width: u32,
+    fb_height: u32,
+    font: &TrueTypeFont,
+) -> (Vec<PositionedGlyph>, Vec<u8>) {
+    atlas.entries.clear();
+    atlas.bytes.clear();
+    let mut blits = Vec::with_capacity(lines.len() * 16);
+    let fbw = fb_width as i32;
+    let fbh = fb_height as i32;
+    for &(x, y, text, color, font_size_px) in lines {
+        if color.a == 0 || text.is_empty() {
+            continue;
+        }
+        let px_size = font_size_px.clamp(8.0, 192.0);
+        let scale = px_size / f32::from(font.units_per_em);
+        let base_y = (y
+            + (f32::from(font.ascender).max(f32::from(font.units_per_em) * 0.78)) * scale)
+            .round() as i32;
+        let mut pen_x = x.max(0.0);
+        let rgba = [color.r, color.g, color.b, color.a];
+        for ch in text.chars() {
+            if pen_x >= fb_width as f32 {
+                break;
+            }
+            if ch.is_control() {
+                continue;
+            }
+            let gid = font.glyph_id(ch);
+            let adv = font.glyph_advance_px(gid, px_size);
+            if ch.is_whitespace() || gid == 0 {
+                pen_x += adv;
+                continue;
+            }
+            let pen_xi = pen_x.floor() as i32;
+            let subpx_q2 = ((pen_x - pen_x.floor()) * 4.0).floor().clamp(0.0, 3.0) as u8;
+            let mask = atlas.get_or_rasterize(font, gid, px_size, subpx_q2);
+            if mask.width > 0 && mask.height > 0 {
+                let x0 = pen_xi + i32::from(mask.dx);
+                let y0 = base_y + i32::from(mask.dy);
+                if x0 < fbw
+                    && y0 < fbh
+                    && x0 + i32::from(mask.width) > 0
+                    && y0 + i32::from(mask.height) > 0
+                {
+                    blits.push(PositionedGlyph {
+                        x0,
+                        y0,
+                        width: mask.width,
+                        height: mask.height,
+                        atlas_offset: mask.atlas_offset,
+                        color: rgba,
+                    });
+                }
+            }
+            pen_x += adv;
+        }
+    }
+    (blits, atlas.bytes.clone())
+}
+
+/// Rasterizes `text` using `font`'s cached TrueType `glyf` alpha masks onto `(fb_width, fb_height)`
+/// RGBA8 `pixels` (`#![forbid(unsafe_code)]`).
 ///
 /// Returns `(min_x, min_y, max_x, max_y)` of dirtied pixels if any pixels were drawn.
 #[allow(clippy::too_many_arguments)]
@@ -546,15 +927,19 @@ pub(crate) fn rasterize_truetype_line(
     if color.a == 0 || text.is_empty() || fb_width == 0 || fb_height == 0 {
         return None;
     }
+    let Ok(mut atlas) = global_glyph_atlas().lock() else {
+        return None;
+    };
     let px_size = font_size_px.clamp(8.0, 192.0);
     let scale = px_size / f32::from(font.units_per_em);
-    let baseline_y =
-        y + (f32::from(font.ascender).max(f32::from(font.units_per_em) * 0.78)) * scale;
+    let base_y = (y + (f32::from(font.ascender).max(f32::from(font.units_per_em) * 0.78)) * scale)
+        .round() as i32;
 
     let mut pen_x = x.max(0.0);
-    let mut edges = Vec::with_capacity(64);
-    let mut hits = Vec::with_capacity(16);
     let mut dirty_bounds: Option<(u32, u32, u32, u32)> = None;
+    let rgba = [color.r, color.g, color.b, color.a];
+    let fbw = fb_width as i32;
+    let fbh = fb_height as i32;
 
     for ch in text.chars() {
         if pen_x >= fb_width as f32 {
@@ -565,117 +950,52 @@ pub(crate) fn rasterize_truetype_line(
         }
         let gid = font.glyph_id(ch);
         let adv = font.glyph_advance_px(gid, px_size);
-        if ch.is_whitespace() {
+        if ch.is_whitespace() || gid == 0 {
             pen_x += adv;
             continue;
         }
 
-        edges.clear();
-        let screen_xf = Affine2d {
-            a: scale,
-            b: 0.0,
-            c: 0.0,
-            d: -scale,
-            dx: pen_x,
-            dy: baseline_y,
-        };
-        if gid == 0 || !font.collect_glyph_edges(gid, screen_xf, 0, &mut edges) || edges.is_empty()
-        {
+        let pen_xi = pen_x.floor() as i32;
+        let subpx_q2 = ((pen_x - pen_x.floor()) * 4.0).floor().clamp(0.0, 3.0) as u8;
+        let mask = atlas.get_or_rasterize(font, gid, px_size, subpx_q2);
+        if mask.width == 0 || mask.height == 0 {
             pen_x += adv;
             continue;
         }
 
-        let mut min_fx = f32::INFINITY;
-        let mut min_fy = f32::INFINITY;
-        let mut max_fx = f32::NEG_INFINITY;
-        let mut max_fy = f32::NEG_INFINITY;
-        for e in &edges {
-            min_fx = min_fx.min(e.x0).min(e.x1);
-            min_fy = min_fy.min(e.y0).min(e.y1);
-            max_fx = max_fx.max(e.x0).max(e.x1);
-            max_fy = max_fy.max(e.y0).max(e.y1);
-        }
-        if !min_fx.is_finite() || max_fx <= 0.0 || max_fy <= 0.0 {
-            pen_x += adv;
-            continue;
-        }
+        let gx0 = pen_xi + i32::from(mask.dx);
+        let gy0 = base_y + i32::from(mask.dy);
+        let gx1 = gx0 + i32::from(mask.width);
+        let gy1 = gy0 + i32::from(mask.height);
 
-        let x0 = (min_fx.floor().max(0.0) as u32).min(fb_width);
-        let y0 = (min_fy.floor().max(0.0) as u32).min(fb_height);
-        let x1 = (max_fx.ceil().max(0.0) as u32).min(fb_width);
-        let y1 = (max_fy.ceil().max(0.0) as u32).min(fb_height);
-        if x0 >= x1 || y0 >= y1 {
-            pen_x += adv;
-            continue;
-        }
-
-        let span_w = (x1 - x0) as usize;
-        let mut row_cov = vec![0.0f32; span_w];
-
-        // 4x vertical supersampling + exact horizontal subpixel span integration.
-        for py in y0..y1 {
-            row_cov.fill(0.0);
-            for sub in 0..4u8 {
-                let scan_y = (py as f32) + (f32::from(sub) + 0.5) * 0.25;
-                hits.clear();
-                for e in &edges {
-                    if (e.y0 <= scan_y && e.y1 > scan_y) || (e.y1 <= scan_y && e.y0 > scan_y) {
-                        let t = (scan_y - e.y0) / (e.y1 - e.y0);
-                        let ix = e.x0 + t * (e.x1 - e.x0);
-                        let dir: i32 = if e.y1 > e.y0 { 1 } else { -1 };
-                        hits.push((ix, dir));
-                    }
-                }
-                if hits.len() < 2 {
-                    continue;
-                }
-                hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-                let mut winding = 0i32;
-                let mut span_start = 0.0f32;
-                for &(ix, dir) in &hits {
-                    let prev = winding;
-                    winding += dir;
-                    if prev == 0 && winding != 0 {
-                        span_start = ix;
-                    } else if prev != 0 && winding == 0 {
-                        let s0 = span_start.max(x0 as f32);
-                        let s1 = ix.min(x1 as f32);
-                        if s1 > s0 {
-                            let first_px = (s0.floor() as u32).max(x0);
-                            let last_px = ((s1.ceil() as u32).min(x1)).saturating_sub(1);
-                            for px in first_px..=last_px {
-                                let left = (px as f32).max(s0);
-                                let right = ((px + 1) as f32).min(s1);
-                                if right > left {
-                                    row_cov[(px - x0) as usize] += (right - left) * 0.25;
-                                }
-                            }
-                        }
-                    }
-                }
+        let cx0 = gx0.max(0);
+        let cy0 = gy0.max(0);
+        let cx1 = gx1.min(fbw);
+        let cy1 = gy1.min(fbh);
+        if cx0 < cx1 && cy0 < cy1 {
+            let gw = usize::from(mask.width);
+            let span = (cx1 - cx0) as usize;
+            let src_dx = (cx0 - gx0) as usize;
+            for py in cy0..cy1 {
+                let m_row = (mask.atlas_offset as usize) + ((py - gy0) as usize) * gw + src_dx;
+                let dst_off = (((py as u32) * fb_width + (cx0 as u32)) as usize) * 4;
+                papz_simd::blend_alpha_mask_rgba(
+                    &mut pixels[dst_off..dst_off + span * 4],
+                    &atlas.bytes[m_row..m_row + span],
+                    rgba,
+                );
             }
-
-            for (dx, &cov) in row_cov.iter().enumerate() {
-                if cov <= 0.004 {
-                    continue;
+            let ux0 = cx0 as u32;
+            let uy0 = cy0 as u32;
+            let ux1 = cx1 as u32;
+            let uy1 = cy1 as u32;
+            dirty_bounds = Some(match dirty_bounds {
+                Some((bx0, by0, bx1, by1)) => {
+                    (bx0.min(ux0), by0.min(uy0), bx1.max(ux1), by1.max(uy1))
                 }
-                let alpha = (cov.clamp(0.0, 1.0) * (f32::from(color.a) / 255.0)).clamp(0.0, 1.0);
-                let idx = (((py * fb_width) + x0 + (dx as u32)) as usize) * 4;
-                if let Some(dst) = pixels.get_mut(idx..idx + 4) {
-                    let inv = 1.0 - alpha;
-                    dst[0] = (f32::from(color.r) * alpha + f32::from(dst[0]) * inv).round() as u8;
-                    dst[1] = (f32::from(color.g) * alpha + f32::from(dst[1]) * inv).round() as u8;
-                    dst[2] = (f32::from(color.b) * alpha + f32::from(dst[2]) * inv).round() as u8;
-                    dst[3] = 255;
-                }
-            }
+                None => (ux0, uy0, ux1, uy1),
+            });
         }
-
-        dirty_bounds = Some(match dirty_bounds {
-            Some((bx0, by0, bx1, by1)) => (bx0.min(x0), by0.min(y0), bx1.max(x1), by1.max(y1)),
-            None => (x0, y0, x1, y1),
-        });
         pen_x += adv;
     }
 

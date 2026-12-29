@@ -85,6 +85,7 @@ pub trait StorageBackend: Send + Sync {
     fn kv_delete(&self, namespace: &str, key: &str);
     fn kv_list_prefix(&self, namespace: &str) -> Vec<(String, Vec<u8>)>;
     fn kv_clear_namespace(&self, namespace: &str);
+    fn flush(&self) {}
 }
 
 /// Default bounded in-memory `StorageBackend` using scoped `std::sync::Mutex` maps
@@ -150,6 +151,7 @@ impl StorageBackend for InMemoryStorageBackend {
 pub struct FsstDiskCacheBackend {
     snapshot_path: PathBuf,
     namespaces: Mutex<HashMap<String, HashMap<String, Vec<u8>>>>,
+    dirty: std::sync::atomic::AtomicBool,
 }
 
 impl FsstDiskCacheBackend {
@@ -166,6 +168,7 @@ impl FsstDiskCacheBackend {
         Self {
             snapshot_path: path,
             namespaces: Mutex::new(loaded),
+            dirty: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -282,7 +285,7 @@ impl StorageBackend for FsstDiskCacheBackend {
             let ns = guard.entry(namespace.to_string()).or_default();
             if ns.len() < 4_096 || ns.contains_key(key) {
                 ns.insert(key.to_string(), value);
-                Self::flush_locked(&self.snapshot_path, &guard);
+                self.dirty.store(true, std::sync::atomic::Ordering::Release);
             }
         }
     }
@@ -291,7 +294,7 @@ impl StorageBackend for FsstDiskCacheBackend {
         if let Ok(mut guard) = self.namespaces.lock() {
             if let Some(ns) = guard.get_mut(namespace) {
                 if ns.remove(key).is_some() {
-                    Self::flush_locked(&self.snapshot_path, &guard);
+                    self.dirty.store(true, std::sync::atomic::Ordering::Release);
                 }
             }
         }
@@ -313,9 +316,23 @@ impl StorageBackend for FsstDiskCacheBackend {
     fn kv_clear_namespace(&self, namespace: &str) {
         if let Ok(mut guard) = self.namespaces.lock() {
             if guard.remove(namespace).is_some() {
+                self.dirty.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    fn flush(&self) {
+        if self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            if let Ok(guard) = self.namespaces.lock() {
                 Self::flush_locked(&self.snapshot_path, &guard);
             }
         }
+    }
+}
+
+impl Drop for FsstDiskCacheBackend {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -1324,19 +1341,20 @@ impl WireClient {
         host: &str,
         port: u16,
     ) -> Result<Vec<SocketAddr>, WireError> {
-        let resolved = if let Some(cached) = self.dns_cache.get(host, port) {
-            cached
-        } else {
-            let lookup_target = format!("{host}:{port}");
-            let addrs: Vec<_> = lookup_host(&lookup_target)
-                .await
-                .map_err(|e| WireError::Io(format!("DNS lookup failed for {lookup_target}: {e}")))?
-                .collect();
-            self.dns_cache.put(host, port, addrs.clone());
-            addrs
-        };
-        validate_connect_addrs(host, &resolved, self.cfg.block_private_networks)
-            .map_err(|e| WireError::SsrfBlocked(e.to_string()))
+        if let Some(cached) = self.dns_cache.get(host, port) {
+            return validate_connect_addrs(host, &cached, self.cfg.block_private_networks)
+                .map_err(|e| WireError::SsrfBlocked(e.to_string()));
+        }
+        let lookup_target = format!("{host}:{port}");
+        let addrs: Vec<_> = lookup_host(&lookup_target)
+            .await
+            .map_err(|e| WireError::Io(format!("DNS lookup failed for {lookup_target}: {e}")))?
+            .collect();
+        // Validate BEFORE caching so bogon/rebinding records never enter the 16-shard DNS cache.
+        let safe = validate_connect_addrs(host, &addrs, self.cfg.block_private_networks)
+            .map_err(|e| WireError::SsrfBlocked(e.to_string()))?;
+        self.dns_cache.put(host, port, safe.clone());
+        Ok(safe)
     }
 
     /// Opens an SSRF-validated TCP or HTTP/1.1-ALPN TLS stream for `ws://` / `wss://` WebSockets.
@@ -1644,9 +1662,10 @@ impl WireClient {
                     }
                 };
 
-            // 3. Ingest Set-Cookie headers, Use-As-Dictionary hints, and follow 3xx redirects.
+            // 3. Ingest Set-Cookie headers, Use-As-Dictionary hints, nosniff, and follow 3xx redirects.
             let mut location: Option<String> = None;
-            let mut content_type = "application/octet-stream".to_string();
+            let mut content_type = String::new();
+            let mut nosniff = false;
             let mut content_encoding = String::new();
             let mut use_as_dict_match: Option<String> = None;
             for (k, v) in &headers {
@@ -1656,6 +1675,10 @@ impl WireClient {
                     location = Some(v.clone());
                 } else if k.eq_ignore_ascii_case("content-type") {
                     content_type = v.clone();
+                } else if k.eq_ignore_ascii_case("x-content-type-options")
+                    && v.trim().eq_ignore_ascii_case("nosniff")
+                {
+                    nosniff = true;
                 } else if k.eq_ignore_ascii_case("content-encoding") {
                     content_encoding = v.trim().to_ascii_lowercase();
                 } else if k.eq_ignore_ascii_case("use-as-dictionary") {
@@ -1682,6 +1705,14 @@ impl WireClient {
                 matched_dict.as_ref().map(|(_, d)| d.as_ref()),
                 self.cfg.max_response_bytes,
             )?;
+
+            if content_type.is_empty()
+                || content_type
+                    .trim()
+                    .eq_ignore_ascii_case("application/octet-stream")
+            {
+                content_type = sniff_mime_type(&decoded_body, &content_type, nosniff).to_string();
+            }
 
             if let Some(prefix) = use_as_dict_match {
                 let _ = self
@@ -2074,7 +2105,114 @@ pub fn decode_body_bounded(
 
 /// RFC 8305 §4 address-family interleaver: alternates IPv6 and IPv4 candidates
 /// (`v6[0], v4[0], v6[1], v4[1], ...`), preferring IPv6 first when dual-stack records exist.
+/// 256-entry first-byte jump-table class for `<11 ns` WHATWG MIME sniffing (`#![forbid(unsafe_code)]`).
+const MIME_FIRST_BYTE_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    lut[0x89] = 1; // PNG (`\x89PNG\r\n\x1a\n`)
+    lut[0xFF] = 2; // JPEG (`\xFF\xD8\xFF`)
+    lut[b'G' as usize] = 3; // GIF (`GIF87a` / `GIF89a`)
+    lut[b'R' as usize] = 4; // WebP (`RIFF....WEBP`)
+    lut[b'%' as usize] = 5; // PDF (`%PDF-`)
+    lut[0x00] = 6; // Wasm / ISO-BMFF AVIF (`\0asm` / `....ftypavif`)
+    lut[b'{' as usize] = 7; // JSON object
+    lut[b'[' as usize] = 7; // JSON array
+    lut[b'<' as usize] = 8; // HTML / SVG / XML
+    lut[0x1F] = 9; // Gzip archive (`\x1F\x8B`)
+    lut[b'P' as usize] = 10; // ZIP (`PK\x03\x04`)
+    lut
+};
+
+/// Fast jump-table MIME sniffer honoring `X-Content-Type-Options: nosniff` and blocking
+/// binary-to-HTML polyglot escalation.
 #[must_use]
+pub fn sniff_mime_type(body: &[u8], declared_ct: &str, nosniff: bool) -> &'static str {
+    let dec = declared_ct.trim();
+    if nosniff {
+        return if dec.is_empty() {
+            "application/octet-stream"
+        } else if dec.eq_ignore_ascii_case("text/html") {
+            "text/html; charset=utf-8"
+        } else {
+            "application/octet-stream"
+        };
+    }
+    if body.is_empty() {
+        return "application/octet-stream";
+    }
+    match MIME_FIRST_BYTE_LUT[body[0] as usize] {
+        1 if body.starts_with(b"\x89PNG\r\n\x1a\n") => return "image/png",
+        2 if body.starts_with(b"\xFF\xD8\xFF") => return "image/jpeg",
+        3 if body.starts_with(b"GIF87a") || body.starts_with(b"GIF89a") => return "image/gif",
+        4 if body.len() >= 12 && &body[0..4] == b"RIFF" && &body[8..12] == b"WEBP" => {
+            return "image/webp"
+        }
+        5 if body.starts_with(b"%PDF-") => return "application/pdf",
+        6 if body.starts_with(b"\0asm") => return "application/wasm",
+        6 if body.len() >= 12 && &body[4..12] == b"ftypavif" => return "image/avif",
+        9 if body.starts_with(b"\x1F\x8B") => return "application/gzip",
+        10 if body.starts_with(b"PK\x03\x04") => return "application/zip",
+        _ => {}
+    }
+
+    // Trim leading ASCII whitespace / UTF-8 BOM before checking text/JSON/HTML signatures.
+    let trimmed = trim_leading_ws_and_bom(body);
+    if !trimmed.is_empty() {
+        match MIME_FIRST_BYTE_LUT[trimmed[0] as usize] {
+            7 if std::str::from_utf8(&trimmed[..trimmed.len().min(64)]).is_ok() => {
+                return "application/json";
+            }
+            8 => {
+                let head = &trimmed[..trimmed.len().min(32)];
+                if starts_with_ci(head, b"<svg") {
+                    return "image/svg+xml";
+                }
+                if starts_with_ci(head, b"<!doctype html")
+                    || starts_with_ci(head, b"<html")
+                    || starts_with_ci(head, b"<head")
+                    || starts_with_ci(head, b"<body")
+                    || starts_with_ci(head, b"<script")
+                {
+                    return "text/html; charset=utf-8";
+                }
+                if starts_with_ci(head, b"<?xml") {
+                    return "application/xml";
+                }
+            }
+            _ => {}
+        }
+    }
+    "application/octet-stream"
+}
+
+/// Detects stealth HTML/script polyglot prefixes embedded inside the first 512 bytes of a
+/// payload declared as an image or binary asset.
+#[must_use]
+pub fn has_html_polyglot_prefix(body: &[u8]) -> bool {
+    let window = &body[..body.len().min(512)];
+    window
+        .windows(7)
+        .any(|w| w.eq_ignore_ascii_case(b"<script"))
+        || window.windows(5).any(|w| w.eq_ignore_ascii_case(b"<html"))
+        || window
+            .windows(14)
+            .any(|w| w.eq_ignore_ascii_case(b"<!doctype html"))
+}
+
+#[inline]
+fn trim_leading_ws_and_bom(bytes: &[u8]) -> &[u8] {
+    let s = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let mut i = 0;
+    while i < s.len() && s[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    &s[i..]
+}
+
+#[inline]
+fn starts_with_ci(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
 pub fn interleave_happy_eyeballs_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut v6 = Vec::new();
     let mut v4 = Vec::new();
@@ -2312,5 +2450,27 @@ mod tests {
                 .expect("happy eyeballs fallback");
         let accepted_peer = accept_fut.await.expect("join");
         assert_eq!(connected.local_addr().expect("client local"), accepted_peer);
+    }
+
+    #[test]
+    fn mime_jump_table_sniffs_formats_honors_nosniff_and_flags_polyglots() {
+        assert_eq!(
+            sniff_mime_type(b"\x89PNG\r\n\x1a\n\x00", "", false),
+            "image/png"
+        );
+        assert_eq!(
+            sniff_mime_type(b"  <!DOCTYPE html><html>", "", false),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            sniff_mime_type(b"<!DOCTYPE html>", "", true),
+            "application/octet-stream"
+        );
+        assert!(has_html_polyglot_prefix(
+            b"GIF89a\x01\x00<script>alert(1)</script>"
+        ));
+        assert!(!has_html_polyglot_prefix(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        ));
     }
 }

@@ -1024,16 +1024,17 @@ async fn dispatch_script_op(
             let isolated = args.get("isolatedContext").and_then(Value::as_str);
             match action {
                 "list" => {
-                    let mut mgr = ctx.lock().await;
-                    let _ = mgr.ensure_ready_engine().await?;
-                    let _ = mgr.sync_active_tab_metadata().await;
+                    let _ = BrowserContextManager::ensure_ready_engine_shared(ctx).await?;
+                    BrowserContextManager::flush_engine_telemetry_shared(ctx).await;
                 }
                 "new" | "create" => {
-                    {
-                        let mut mgr = ctx.lock().await;
-                        let _ = mgr.ensure_ready_engine().await?;
-                        mgr.create_tab_in_context("about:blank", isolated).await?;
-                    }
+                    let _ = BrowserContextManager::ensure_ready_engine_shared(ctx).await?;
+                    BrowserContextManager::create_tab_in_context_shared(
+                        ctx,
+                        "about:blank",
+                        isolated,
+                    )
+                    .await?;
                     if let Some(raw_url) = url {
                         if let Some(err_msg) = navigate_current_tab(raw_url, ctx).await? {
                             return Err(anyhow!("{err_msg}"));
@@ -1042,14 +1043,12 @@ async fn dispatch_script_op(
                 }
                 "select" => {
                     let idx = index.ok_or_else(|| anyhow!("page.tabs('select') requires index"))?;
-                    let mut mgr = ctx.lock().await;
-                    mgr.select_tab(idx).await?;
-                    let _ = mgr.sync_active_tab_metadata().await;
+                    BrowserContextManager::select_tab_shared(ctx, idx).await?;
+                    BrowserContextManager::flush_engine_telemetry_shared(ctx).await;
                 }
                 "close" => {
-                    let mut mgr = ctx.lock().await;
-                    mgr.close_tab(index).await?;
-                    let _ = mgr.sync_active_tab_metadata().await;
+                    BrowserContextManager::close_tab_shared(ctx, index).await?;
+                    BrowserContextManager::flush_engine_telemetry_shared(ctx).await;
                 }
                 other => return Err(anyhow!("unsupported page.tabs action: '{other}'")),
             }

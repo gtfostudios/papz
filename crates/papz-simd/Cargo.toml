@@ -1,0 +1,10 @@
+[package]
+name = "papz-simd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Zero-dependency runtime-dispatched SIMD leaf kernels (AVX2, SSSE3/SSE2, ARMv8 NEON + DotProd, and portable SWAR fallback) for papz"
+
+[dependencies]

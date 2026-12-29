@@ -52,6 +52,10 @@ pub static BROWSER_SNAPSHOT: ToolDef = ToolDef {
                     "type": "integer",
                     "minimum": 200,
                     "description": "Optional character budget cap; cleanly truncates on a line boundary."
+                },
+                "includeHidden": {
+                    "type": "boolean",
+                    "description": "Include visually camouflaged or zero-opacity nodes normally stripped by the prompt-injection filter (QA debugging)."
                 }
             },
             "additionalProperties": false
@@ -260,6 +264,10 @@ fn handle_snapshot(args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> ToolF
                 .map(|d| d as usize),
             boxes: args.get("boxes").and_then(Value::as_bool).unwrap_or(false),
             preserve_refs: false,
+            include_hidden: args
+                .get("includeHidden")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         };
         let filename = args.get("filename").and_then(Value::as_str);
         let diff_mode = args.get("diff").and_then(Value::as_bool).unwrap_or(false);

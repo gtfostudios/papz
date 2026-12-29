@@ -38,6 +38,7 @@ http_max_response_bytes = 16_777_216
 block_ads_and_trackers = true
 enable_http2 = true
 enable_shared_dictionaries = true  # RFC 9842 dcz / dcb
+park_idle_tab_secs = 30            # LZ4-compress idle background tabs after 30s (0 disables)
 # storage_snapshot_path = "/tmp/papz/builtin-localstorage.fsst"  # optional persistent Zstd + FSST+ localStorage snapshot
 
 [security]
@@ -47,6 +48,9 @@ allow_domains = []            # e.g. ["example.com", "*.example.com", "localhost
 allow_file_urls = false
 allow_unrestricted_file_access = false
 block_private_networks = false # set true on public-facing fetch/scrape agents
+sandbox = "auto"               # "auto" (Linux Landlock + W^X seccomp-bpf), "strict", or "off" (--no-sandbox)
+allow_tcp_ports = []           # optional outbound TCP port allowlist when Landlock ABI v4+ is active (e.g. [80, 443])
+filter_hidden_prompt_injection = true # strip opacity:0, font-size:0, zero-area clips, offscreen & <1.15:1 contrast traps
 
 [qa]
 base_url = "http://localhost:3000"

@@ -9,7 +9,9 @@ description = "#![forbid(unsafe_code)] 64x64 dirty-tile RGBA framebuffer, lossle
 
 [dependencies]
 bytes = "1"
+crc32fast = "1"
 papz-layout = { path = "../papz-layout" }
 papz-math = { path = "../papz-math" }
+papz-simd = { path = "../papz-simd" }
 papz-style = { path = "../papz-style" }
 sqwsh = { git = "https://github.com/gtfostudios/sqwsh.git", default-features = false, features = ["http-codecs"] }

@@ -14,6 +14,7 @@ pub struct SnapshotOptions {
     pub max_depth: Option<usize>,
     pub boxes: bool,
     pub preserve_refs: bool,
+    pub include_hidden: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -378,6 +379,7 @@ pub async fn capture_snapshot_yaml_engine(
         opts.max_depth,
         opts.boxes,
         opts.preserve_refs,
+        opts.include_hidden,
     ) {
         return fut.await;
     }
@@ -615,6 +617,7 @@ pub async fn capture_snapshot_with_oopifs(
         max_depth: opts.max_depth,
         boxes: opts.boxes,
         preserve_refs: true,
+        include_hidden: opts.include_hidden,
     };
     for (child_sid, url) in child_sessions {
         if let Ok(sub_yaml) = capture_snapshot_yaml(

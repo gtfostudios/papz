@@ -195,7 +195,7 @@ fn handle_verify_element_visible(
             ..SnapshotOptions::default()
         };
         let found = if engine
-            .native_snapshot_yaml(&sid, None, None, false, true)
+            .native_snapshot_yaml(&sid, None, None, false, true, false)
             .is_some()
         {
             let yaml =

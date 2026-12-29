@@ -94,9 +94,13 @@ pub struct CliArgs {
     #[arg(long)]
     pub storage_state: Option<PathBuf>,
 
-    /// Disable the Chromium OS sandbox (passes `--no-sandbox`; also honored via `PLAYWRIGHT_MCP_SANDBOX=false`).
+    /// Disable the OS sandbox (`--no-sandbox` for Chromium and `[security] sandbox = "off"` for `--browser builtin`).
     #[arg(long)]
     pub no_sandbox: bool,
+
+    /// Include visually camouflaged or zero-opacity DOM nodes in `browser_snapshot` (disables default OWASP LLM01 filter for QA).
+    #[arg(long)]
+    pub include_hidden: bool,
 
     /// Optional CLI QA subcommand (omit to run the MCP stdio server).
     #[command(subcommand)]
@@ -174,7 +178,36 @@ impl Default for BuiltinSettings {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SandboxMode {
+    #[default]
+    Auto,
+    Strict,
+    Off,
+}
+
+impl SandboxMode {
+    pub fn from_config_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "true" | "1" => Ok(Self::Auto),
+            "strict" | "required" => Ok(Self::Strict),
+            "off" | "none" | "false" | "0" => Ok(Self::Off),
+            other => bail!(
+                "unsupported security.sandbox mode '{other}' (expected 'auto', 'strict', or 'off')"
+            ),
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_sandbox_str() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct TomlSecuritySection {
     pub read_only: bool,
@@ -183,7 +216,29 @@ pub struct TomlSecuritySection {
     pub allow_file_urls: bool,
     pub allow_unrestricted_file_access: bool,
     pub block_private_networks: bool,
+    #[serde(default = "default_sandbox_str")]
+    pub sandbox: String,
+    pub allow_tcp_ports: Vec<u16>,
+    #[serde(default = "default_true")]
+    pub filter_hidden_prompt_injection: bool,
     pub code_mode_max_output_bytes: Option<usize>,
+}
+
+impl Default for TomlSecuritySection {
+    fn default() -> Self {
+        Self {
+            read_only: false,
+            read_only_allow_eval: false,
+            allow_domains: Vec::new(),
+            allow_file_urls: false,
+            allow_unrestricted_file_access: false,
+            block_private_networks: false,
+            sandbox: default_sandbox_str(),
+            allow_tcp_ports: Vec::new(),
+            filter_hidden_prompt_injection: true,
+            code_mode_max_output_bytes: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
@@ -240,6 +295,9 @@ pub struct ResolvedConfig {
     pub read_only_allow_eval: bool,
     pub allowed_domains: Vec<String>,
     pub block_private_networks: bool,
+    pub sandbox: SandboxMode,
+    pub allow_tcp_ports: Vec<u16>,
+    pub filter_hidden_prompt_injection: bool,
     pub builtin: BuiltinSettings,
 }
 
@@ -284,6 +342,9 @@ impl Default for ResolvedConfig {
             read_only_allow_eval: false,
             allowed_domains: Vec::new(),
             block_private_networks: false,
+            sandbox: SandboxMode::Auto,
+            allow_tcp_ports: Vec::new(),
+            filter_hidden_prompt_injection: true,
             builtin: BuiltinSettings::default(),
         }
     }
@@ -333,6 +394,7 @@ impl TomlConfigFile {
         if self.builtin.http_max_response_bytes < 4_096 {
             bail!("builtin.http_max_response_bytes must be at least 4096 bytes");
         }
+        let _ = SandboxMode::from_config_str(&self.security.sandbox)?;
         Ok(())
     }
 }
@@ -394,6 +456,10 @@ impl ResolvedConfig {
             isolated: raw.browser.isolated.unwrap_or(true),
             builtin: raw.builtin.clone(),
             block_private_networks: raw.security.block_private_networks,
+            sandbox: SandboxMode::from_config_str(&raw.security.sandbox)?,
+            allow_tcp_ports: raw.security.allow_tcp_ports.clone(),
+            filter_hidden_prompt_injection: !args.include_hidden
+                && raw.security.filter_hidden_prompt_injection,
             ..base_defaults
         };
         if !raw.browser.args.is_empty() {
@@ -401,11 +467,18 @@ impl ResolvedConfig {
         }
         let env_sandbox_off = std::env::var("PLAYWRIGHT_MCP_SANDBOX")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"));
-        if (args.no_sandbox || env_sandbox_off)
-            && !cfg.launch_args.iter().any(|a| a == "--no-sandbox")
-        {
-            cfg.launch_args.push("--no-sandbox".to_string());
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"))
+            || std::env::var("PAPZ_SANDBOX").ok().is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "off" | "false" | "0"
+                )
+            });
+        if args.no_sandbox || env_sandbox_off {
+            cfg.sandbox = SandboxMode::Off;
+            if !cfg.launch_args.iter().any(|a| a == "--no-sandbox") {
+                cfg.launch_args.push("--no-sandbox".to_string());
+            }
         }
         cfg.chromium_path = args
             .chromium
@@ -1194,6 +1267,7 @@ block_private_networks = true
             allow_file_urls: false,
             storage_state: None,
             no_sandbox: false,
+            include_hidden: false,
             command: None,
         };
         let cfg = ResolvedConfig::from_cli(&cli).expect("parse toml config");
