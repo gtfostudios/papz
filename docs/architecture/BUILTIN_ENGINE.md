@@ -1,6 +1,6 @@
 # `papz` Built-In Zero-Copy Rust Browser Engine Specification
 
-> **Target Milestone:** `papz v0.2.0` (`BrowserKind::Builtin`, `--browser builtin`)
+> **Target Milestone:** `papz v0.2.1` (`BrowserKind::Builtin`, `--browser builtin`)
 > **License:** `MIT OR Apache-2.0`
 > **Safety Posture:** `#![forbid(unsafe_code)]` across all network, HTML, DOM, CSS, layout, paint, PDF, and foundation crates (C99 FFI isolated strictly inside the QuickJS-ng `rquickjs` script crate).
 > **Related Docs:** [README.md](../../README.md) | [CONFIGURATION.md](../../CONFIGURATION.md) | [Standards Matrix](../standards/STANDARDS_MATRIX.md) | [BENCHMARKS.md](../../BENCHMARKS.md) | [TESTING.md](../../TESTING.md) | [SECURITY.md](../../SECURITY.md)
@@ -85,10 +85,10 @@ Before wiring `papz-builtin`, four existing `v0.1.1` internal bypasses in `crate
          |
          |  (Materialized ONLY on screenshot, annotate, visual-regression, contrast, pdf)
          v
-  [ STAGE 3: DEMAND-DRIVEN RASTER & VECTOR PDF (< 8 ms) ]
+  [ STAGE 3: DEMAND-DRIVEN RASTER & VECTOR PDF (< 13 ms) ]
     - 64x64 RGBA TileFramebuffer with dirty-tile bitset + SimdRowHasher row dedup
-    - Pure-Rust box/border/glyph painting + reading-order IoU (0.55) Set-of-Mark labels
-    - piccy PNG/JPEG/WebP/AVIF encode + SSIMULACRA2 perceptual diff
+    - Clean-room TrueType glyf 4x supersampled scanline outlines (5x7 zero-font fallback)
+    - Lossless PNG encode/decode + 8x8 SSIM thermal diff heatmaps + HTML diff report
     - Clean-room PDF 1.7 vector box + BT/Tf/Tm/Tj/ET selectable text stream emitter
 ```
 

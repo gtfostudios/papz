@@ -25,6 +25,7 @@ use sqwsh::http::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -41,6 +42,10 @@ const MAX_CACHE_ENTRY_BYTES: usize = 512 * 1024;
 const DNS_SHARD_COUNT: usize = 16;
 const DNS_TTL: Duration = Duration::from_secs(60);
 const MAX_RECORDED_EXCHANGES: usize = 512;
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+const H2_POOL_IDLE_TTL: Duration = Duration::from_secs(45);
+const H2_POOL_MAX_ORIGINS: usize = 32;
+const H2_POOL_MAX_PER_ORIGIN: usize = 4;
 
 #[derive(Debug)]
 pub enum WireError {
@@ -1119,6 +1124,11 @@ impl Default for WireClientConfig {
     }
 }
 
+struct PooledH2Entry {
+    session: h2::H2ClientSession<TlsStream<TcpStream>>,
+    idle_since: Instant,
+}
+
 pub struct WireClient {
     cfg: WireClientConfig,
     pub cookies: Arc<CookieJar>,
@@ -1128,6 +1138,7 @@ pub struct WireClient {
     pub storage: Arc<dyn StorageBackend>,
     ad_filter: DomainBlockFilter,
     exchanges: Mutex<VecDeque<WireExchangeRecord>>,
+    h2_pool: Mutex<HashMap<String, Vec<PooledH2Entry>>>,
 }
 
 /// Unified SSRF-validated async TCP or TLS stream used by WebSocket upgrades (`ws://` / `wss://`).
@@ -1189,6 +1200,7 @@ impl WireClient {
             storage: Arc::new(InMemoryStorageBackend::new()),
             ad_filter: DomainBlockFilter::default(),
             exchanges: Mutex::new(VecDeque::new()),
+            h2_pool: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1196,6 +1208,81 @@ impl WireClient {
     pub fn with_storage(mut self, storage: Arc<dyn StorageBackend>) -> Self {
         self.storage = storage;
         self
+    }
+
+    /// Configures persistent atomic Zstd + FSST+ disk storage (`FsstDiskCacheBackend`) for
+    /// `localStorage` and dictionary snapshots.
+    #[must_use]
+    pub fn with_fsst_disk_cache(self, snapshot_path: impl AsRef<Path>) -> Self {
+        self.with_storage(Arc::new(FsstDiskCacheBackend::open(snapshot_path)))
+    }
+
+    /// Returns the count of live idle HTTP/2 connections currently pooled for `origin`.
+    #[must_use]
+    pub fn pooled_h2_count(&self, origin: &str) -> usize {
+        let now = Instant::now();
+        self.h2_pool
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.get(origin).map(|list| {
+                    list.iter()
+                        .filter(|e| {
+                            e.session.is_reusable()
+                                && now.saturating_duration_since(e.idle_since) < H2_POOL_IDLE_TTL
+                        })
+                        .count()
+                })
+            })
+            .unwrap_or(0)
+    }
+
+    fn take_pooled_h2(&self, origin: &str) -> Option<h2::H2ClientSession<TlsStream<TcpStream>>> {
+        let now = Instant::now();
+        let mut pool = self.h2_pool.lock().ok()?;
+        let entries = pool.get_mut(origin)?;
+        while let Some(entry) = entries.pop() {
+            if entry.session.is_reusable()
+                && now.saturating_duration_since(entry.idle_since) < H2_POOL_IDLE_TTL
+            {
+                if entries.is_empty() {
+                    pool.remove(origin);
+                }
+                return Some(entry.session);
+            }
+        }
+        pool.remove(origin);
+        None
+    }
+
+    fn return_pooled_h2(&self, origin: String, session: h2::H2ClientSession<TlsStream<TcpStream>>) {
+        if !session.is_reusable() {
+            return;
+        }
+        let now = Instant::now();
+        let Ok(mut pool) = self.h2_pool.lock() else {
+            return;
+        };
+        pool.retain(|_, list| {
+            list.retain(|e| {
+                e.session.is_reusable()
+                    && now.saturating_duration_since(e.idle_since) < H2_POOL_IDLE_TTL
+            });
+            !list.is_empty()
+        });
+        if !pool.contains_key(&origin) && pool.len() >= H2_POOL_MAX_ORIGINS {
+            if let Some(evict_key) = pool.keys().next().cloned() {
+                pool.remove(&evict_key);
+            }
+        }
+        let list = pool.entry(origin).or_default();
+        if list.len() >= H2_POOL_MAX_PER_ORIGIN {
+            list.remove(0);
+        }
+        list.push(PooledH2Entry {
+            session,
+            idle_since: now,
+        });
     }
 
     #[must_use]
@@ -1267,25 +1354,7 @@ impl WireClient {
         let safe_addrs = self
             .resolve_and_validate_addrs(&parsed.host, parsed.port)
             .await?;
-        let mut tcp_opt = None;
-        let mut last_err = None;
-        for addr in safe_addrs {
-            match TcpStream::connect(addr).await {
-                Ok(s) => {
-                    let _ = s.set_nodelay(true);
-                    tcp_opt = Some(s);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        let tcp = tcp_opt.ok_or_else(|| {
-            WireError::Io(
-                last_err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "WebSocket TCP connect failed".into()),
-            )
-        })?;
+        let tcp = connect_happy_eyeballs(&safe_addrs, HAPPY_EYEBALLS_DELAY).await?;
         if parsed.scheme == "wss" {
             let connector = shared_ws_tls_connector()?;
             let server_name = ServerName::try_from(parsed.host.clone())
@@ -1427,31 +1496,6 @@ impl WireClient {
                 }
             }
 
-            // 1. Resolve via 16-shard DNS cache + enforce connect-time SSRF guard.
-            let safe_addrs = self
-                .resolve_and_validate_addrs(&parsed.host, parsed.port)
-                .await?;
-
-            let mut tcp_opt = None;
-            let mut last_err = None;
-            for addr in safe_addrs {
-                match TcpStream::connect(addr).await {
-                    Ok(s) => {
-                        let _ = s.set_nodelay(true);
-                        tcp_opt = Some(s);
-                        break;
-                    }
-                    Err(e) => last_err = Some(e),
-                }
-            }
-            let tcp = tcp_opt.ok_or_else(|| {
-                WireError::Io(
-                    last_err
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "connect failed".into()),
-                )
-            })?;
-
             let matched_dict = self.shared_dicts.match_for(&parsed);
             let accept_enc = if matched_dict.is_some() {
                 "dcz, dcb, zstd, br, gzip, deflate"
@@ -1459,18 +1503,18 @@ impl WireClient {
                 "zstd, br, gzip, deflate"
             };
 
-            // 2. Execute over HTTPS (ALPN `h2` or `http/1.1`) or plain HTTP/1.1.
-            let (protocol, status, status_text, headers, raw_body) = if parsed.scheme == "https" {
-                let connector = shared_tls_connector()?;
-                let server_name = ServerName::try_from(parsed.host.clone())
-                    .map_err(|_| WireError::InvalidUrl(parsed.host.clone()))?;
-                let mut tls = connector
-                    .connect(server_name, tcp)
-                    .await
-                    .map_err(|e| WireError::Io(format!("TLS handshake failed: {e}")))?;
+            // 1. Resolve via 16-shard DNS cache + enforce connect-time SSRF guard on every hop
+            //    (even before reusing a pooled TLS ALPN `h2` session to prevent DNS-rebinding bypass).
+            let safe_addrs = self
+                .resolve_and_validate_addrs(&parsed.host, parsed.port)
+                .await?;
 
-                let negotiated_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-                if negotiated_h2 {
+            // 2. Check per-origin pooled ALPN `h2` session first (scoped lock dropped before `.await`),
+            //    falling back to RFC 8305 Happy Eyeballs v2 staggered IPv6/IPv4 connect on miss or stale idle EOF.
+            let origin_key = parsed.origin();
+            let mut pooled_outcome = None;
+            if parsed.scheme == "https" {
+                if let Some(mut session) = self.take_pooled_h2(&origin_key) {
                     let h2_hdr_pairs = self.build_h2_headers(
                         &current_method,
                         &parsed,
@@ -1483,62 +1527,122 @@ impl WireClient {
                         .iter()
                         .map(|(k, v)| (k.as_str(), v.as_str()))
                         .collect();
-                    let h2_res = h2::exchange_async(
-                        &mut tls,
-                        &h2_refs,
-                        current_body,
-                        current_method == "HEAD",
-                        self.cfg.max_response_bytes,
-                    )
-                    .await?;
-                    (
-                        "h2".to_string(),
-                        h2_res.status,
-                        http_reason_phrase(h2_res.status).to_string(),
-                        h2_res.headers,
-                        h2_res.raw_body,
-                    )
-                } else {
-                    let req_bytes = self.serialize_http1_request(
-                        &current_method,
-                        &parsed,
-                        accept_enc,
-                        matched_dict.as_ref().map(|(h, _)| h.as_str()),
-                        extra_headers,
-                        current_body,
-                    );
-                    tls.write_all(&req_bytes)
+                    match session
+                        .send_request(
+                            &h2_refs,
+                            current_body,
+                            current_method == "HEAD",
+                            self.cfg.max_response_bytes,
+                        )
                         .await
-                        .map_err(|e| WireError::Io(e.to_string()))?;
-                    tls.flush()
-                        .await
-                        .map_err(|e| WireError::Io(e.to_string()))?;
-                    let (st, st_txt, hdrs, raw) =
-                        read_http1_response(&mut tls, self.cfg.max_response_bytes).await?;
-                    ("http/1.1".to_string(), st, st_txt, hdrs, raw)
+                    {
+                        Ok(h2_res) => {
+                            self.return_pooled_h2(origin_key.clone(), session);
+                            pooled_outcome = Some((
+                                "h2".to_string(),
+                                h2_res.status,
+                                http_reason_phrase(h2_res.status).to_string(),
+                                h2_res.headers,
+                                h2_res.raw_body,
+                            ));
+                        }
+                        Err(e) => {
+                            if !matches!(current_method.as_str(), "GET" | "HEAD") {
+                                return Err(e);
+                            }
+                            // Idempotent GET/HEAD on stale idle socket: reconnect transparently below.
+                        }
+                    }
                 }
-            } else {
-                let mut stream = tcp;
-                let req_bytes = self.serialize_http1_request(
-                    &current_method,
-                    &parsed,
-                    accept_enc,
-                    matched_dict.as_ref().map(|(h, _)| h.as_str()),
-                    extra_headers,
-                    current_body,
-                );
-                stream
-                    .write_all(&req_bytes)
-                    .await
-                    .map_err(|e| WireError::Io(e.to_string()))?;
-                stream
-                    .flush()
-                    .await
-                    .map_err(|e| WireError::Io(e.to_string()))?;
-                let (st, st_txt, hdrs, raw) =
-                    read_http1_response(&mut stream, self.cfg.max_response_bytes).await?;
-                ("http/1.1".to_string(), st, st_txt, hdrs, raw)
-            };
+            }
+
+            let (protocol, status, status_text, headers, raw_body) =
+                if let Some(reused) = pooled_outcome {
+                    reused
+                } else {
+                    let tcp = connect_happy_eyeballs(&safe_addrs, HAPPY_EYEBALLS_DELAY).await?;
+                    if parsed.scheme == "https" {
+                        let connector = shared_tls_connector()?;
+                        let server_name = ServerName::try_from(parsed.host.clone())
+                            .map_err(|_| WireError::InvalidUrl(parsed.host.clone()))?;
+                        let mut tls = connector
+                            .connect(server_name, tcp)
+                            .await
+                            .map_err(|e| WireError::Io(format!("TLS handshake failed: {e}")))?;
+
+                        let negotiated_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+                        if negotiated_h2 {
+                            let h2_hdr_pairs = self.build_h2_headers(
+                                &current_method,
+                                &parsed,
+                                accept_enc,
+                                matched_dict.as_ref().map(|(h, _)| h.as_str()),
+                                extra_headers,
+                                current_body,
+                            );
+                            let h2_refs: Vec<(&str, &str)> = h2_hdr_pairs
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), v.as_str()))
+                                .collect();
+                            let mut session = h2::H2ClientSession::new(tls);
+                            let h2_res = session
+                                .send_request(
+                                    &h2_refs,
+                                    current_body,
+                                    current_method == "HEAD",
+                                    self.cfg.max_response_bytes,
+                                )
+                                .await?;
+                            self.return_pooled_h2(origin_key, session);
+                            (
+                                "h2".to_string(),
+                                h2_res.status,
+                                http_reason_phrase(h2_res.status).to_string(),
+                                h2_res.headers,
+                                h2_res.raw_body,
+                            )
+                        } else {
+                            let req_bytes = self.serialize_http1_request(
+                                &current_method,
+                                &parsed,
+                                accept_enc,
+                                matched_dict.as_ref().map(|(h, _)| h.as_str()),
+                                extra_headers,
+                                current_body,
+                            );
+                            tls.write_all(&req_bytes)
+                                .await
+                                .map_err(|e| WireError::Io(e.to_string()))?;
+                            tls.flush()
+                                .await
+                                .map_err(|e| WireError::Io(e.to_string()))?;
+                            let (st, st_txt, hdrs, raw) =
+                                read_http1_response(&mut tls, self.cfg.max_response_bytes).await?;
+                            ("http/1.1".to_string(), st, st_txt, hdrs, raw)
+                        }
+                    } else {
+                        let mut stream = tcp;
+                        let req_bytes = self.serialize_http1_request(
+                            &current_method,
+                            &parsed,
+                            accept_enc,
+                            matched_dict.as_ref().map(|(h, _)| h.as_str()),
+                            extra_headers,
+                            current_body,
+                        );
+                        stream
+                            .write_all(&req_bytes)
+                            .await
+                            .map_err(|e| WireError::Io(e.to_string()))?;
+                        stream
+                            .flush()
+                            .await
+                            .map_err(|e| WireError::Io(e.to_string()))?;
+                        let (st, st_txt, hdrs, raw) =
+                            read_http1_response(&mut stream, self.cfg.max_response_bytes).await?;
+                        ("http/1.1".to_string(), st, st_txt, hdrs, raw)
+                    }
+                };
 
             // 3. Ingest Set-Cookie headers, Use-As-Dictionary hints, and follow 3xx redirects.
             let mut location: Option<String> = None;
@@ -1968,6 +2072,124 @@ pub fn decode_body_bounded(
     Ok(out.to_vec())
 }
 
+/// RFC 8305 §4 address-family interleaver: alternates IPv6 and IPv4 candidates
+/// (`v6[0], v4[0], v6[1], v4[1], ...`), preferring IPv6 first when dual-stack records exist.
+#[must_use]
+pub fn interleave_happy_eyeballs_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut v6 = Vec::new();
+    let mut v4 = Vec::new();
+    for &addr in addrs {
+        if addr.is_ipv6() {
+            v6.push(addr);
+        } else {
+            v4.push(addr);
+        }
+    }
+    let mut out = Vec::with_capacity(addrs.len());
+    let mut i6 = 0usize;
+    let mut i4 = 0usize;
+    while i6 < v6.len() || i4 < v4.len() {
+        if i6 < v6.len() {
+            out.push(v6[i6]);
+            i6 += 1;
+        }
+        if i4 < v4.len() {
+            out.push(v4[i4]);
+            i4 += 1;
+        }
+    }
+    out
+}
+
+/// RFC 8305 §5 Happy Eyeballs v2 staggered connection racer (`250 ms` Connection Attempt Delay).
+///
+/// Fast-paths single-address targets with zero extra allocations, and cancels losing sockets
+/// automatically by dropping their `Connect` futures as soon as the first TCP handshake completes.
+///
+/// # Errors
+/// Returns [`WireError::Io`] if `addrs` is empty or every candidate connection attempt fails.
+pub async fn connect_happy_eyeballs(
+    addrs: &[SocketAddr],
+    stagger_delay: Duration,
+) -> Result<TcpStream, WireError> {
+    if addrs.is_empty() {
+        return Err(WireError::Io("no resolved socket addresses".into()));
+    }
+    if addrs.len() == 1 {
+        let tcp = TcpStream::connect(addrs[0])
+            .await
+            .map_err(|e| WireError::Io(e.to_string()))?;
+        let _ = tcp.set_nodelay(true);
+        return Ok(tcp);
+    }
+
+    let ordered = interleave_happy_eyeballs_addrs(addrs);
+    type ConnectFut = Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send>>;
+    let mut in_flight: Vec<ConnectFut> = Vec::with_capacity(ordered.len().min(4));
+    let mut next_idx = 1usize;
+    in_flight.push(Box::pin(TcpStream::connect(ordered[0])));
+    let mut stagger_timer: Option<Pin<Box<tokio::time::Sleep>>> =
+        (next_idx < ordered.len()).then(|| Box::pin(tokio::time::sleep(stagger_delay)));
+    let mut last_err: Option<std::io::Error> = None;
+
+    std::future::poll_fn(|cx| {
+        loop {
+            let mut progressed = false;
+            let mut idx = 0usize;
+            while idx < in_flight.len() {
+                match in_flight[idx].as_mut().poll(cx) {
+                    Poll::Ready(Ok(tcp)) => {
+                        let _ = tcp.set_nodelay(true);
+                        return Poll::Ready(Ok(tcp));
+                    }
+                    Poll::Ready(Err(e)) => {
+                        last_err = Some(e);
+                        drop(in_flight.swap_remove(idx));
+                        progressed = true;
+                        // RFC 8305 §5: immediate failure launches the next candidate immediately.
+                        if in_flight.is_empty() && next_idx < ordered.len() {
+                            let target = ordered[next_idx];
+                            next_idx += 1;
+                            in_flight.push(Box::pin(TcpStream::connect(target)));
+                            stagger_timer = (next_idx < ordered.len())
+                                .then(|| Box::pin(tokio::time::sleep(stagger_delay)));
+                        }
+                    }
+                    Poll::Pending => {
+                        idx += 1;
+                    }
+                }
+            }
+
+            if next_idx < ordered.len() {
+                if let Some(timer) = stagger_timer.as_mut() {
+                    if timer.as_mut().poll(cx).is_ready() {
+                        let target = ordered[next_idx];
+                        next_idx += 1;
+                        in_flight.push(Box::pin(TcpStream::connect(target)));
+                        stagger_timer = (next_idx < ordered.len())
+                            .then(|| Box::pin(tokio::time::sleep(stagger_delay)));
+                        progressed = true;
+                    }
+                }
+            }
+
+            if in_flight.is_empty() && next_idx >= ordered.len() {
+                return Poll::Ready(Err(WireError::Io(
+                    last_err
+                        .take()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "connect failed".into()),
+                )));
+            }
+            if !progressed {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2057,5 +2279,38 @@ mod tests {
             Some(b"abc123xyz".as_slice())
         );
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_v2_interleaves_families_and_races_fallback_connect() {
+        let a_v4_1: SocketAddr = "198.51.100.1:443".parse().expect("v4 1");
+        let a_v4_2: SocketAddr = "198.51.100.2:443".parse().expect("v4 2");
+        let a_v6_1: SocketAddr = "[2001:db8::1]:443".parse().expect("v6 1");
+        let a_v6_2: SocketAddr = "[2001:db8::2]:443".parse().expect("v6 2");
+
+        let interleaved = interleave_happy_eyeballs_addrs(&[a_v4_1, a_v4_2, a_v6_1, a_v6_2]);
+        assert_eq!(interleaved, vec![a_v6_1, a_v4_1, a_v6_2, a_v4_2]);
+
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let live_addr = live_listener.local_addr().expect("local_addr");
+        // Closed ephemeral port fails immediately with ECONNREFUSED and triggers instant fallback.
+        let closed_probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("probe");
+        let closed_addr = closed_probe.local_addr().expect("closed_addr");
+        drop(closed_probe);
+
+        let accept_fut = tokio::spawn(async move {
+            let (_sock, peer) = live_listener.accept().await.expect("accept");
+            peer
+        });
+        let connected =
+            connect_happy_eyeballs(&[closed_addr, live_addr], Duration::from_millis(50))
+                .await
+                .expect("happy eyeballs fallback");
+        let accepted_peer = accept_fut.await.expect("join");
+        assert_eq!(connected.local_addr().expect("client local"), accepted_peer);
     }
 }

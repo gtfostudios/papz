@@ -5,11 +5,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ttf_glyf;
+
+pub use ttf_glyf::{system_default_truetype_font, TrueTypeFont};
+
 use bytes::BytesMut;
 use papz_layout::LayoutRect;
 use papz_math::fast_hash_bytes;
 use papz_style::RgbaColor;
-use sqwsh::http::{HttpCompressionPreset, HttpEncoder, HttpEncoding};
+use sqwsh::http::{
+    HttpCompressionPreset, HttpDecodeLimits, HttpDecoder, HttpEncoder, HttpEncoding,
+};
 
 pub const TILE_SIZE: u32 = 64;
 
@@ -166,6 +172,42 @@ impl TileFramebuffer {
             }
             pen_x += 6 * sc;
         }
+    }
+
+    /// Renders `text` using a TrueType `glyf` outline font (`font` or auto-discovered host `.ttf`),
+    /// seamlessly falling back to the zero-font 5x7 bitmap renderer when no `.ttf` is installed
+    /// or when none of the characters map to TrueType outlines.
+    pub fn draw_text_styled(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        color: RgbaColor,
+        font_size_px: f32,
+        font: Option<&TrueTypeFont>,
+    ) {
+        let resolved_font: Option<&TrueTypeFont> = match font {
+            Some(f) => Some(f),
+            None => system_default_truetype_font(),
+        };
+        if let Some(ttf) = resolved_font {
+            if let Some((x0, y0, x1, y1)) = ttf_glyf::rasterize_truetype_line(
+                &mut self.pixels,
+                self.width,
+                self.height,
+                x,
+                y,
+                text,
+                color,
+                font_size_px,
+                ttf,
+            ) {
+                self.mark_rect_dirty(x0, y0, x1, y1);
+                return;
+            }
+        }
+        let fallback_scale = ((font_size_px / 12.0).round() as u32).clamp(1, 3);
+        self.draw_text_line(x, y + 2.0, text, color, fallback_scale);
     }
 
     #[must_use]
@@ -331,6 +373,424 @@ pub fn compute_rgba_ssim(a: &[u8], b: &[u8], width: u32, height: u32) -> Option<
     } else {
         (ssim_sum / (block_count as f64)).clamp(0.0, 1.0)
     })
+}
+
+/// Per-image `8x8` SSIM visual-regression diff result including a lossless thermal heatmap PNG.
+#[derive(Debug, Clone)]
+pub struct SsimDiffResult {
+    pub mean_ssim: f64,
+    pub min_block_ssim: f64,
+    pub changed_blocks: u32,
+    pub total_blocks: u32,
+    pub width: u32,
+    pub height: u32,
+    pub heatmap_png: Vec<u8>,
+}
+
+/// Summary card entry rendered into `visual-regression-report.html`.
+#[derive(Debug, Clone)]
+pub struct VisualDiffHtmlEntry {
+    pub route_label: String,
+    pub viewport: String,
+    pub mean_ssim: f64,
+    pub changed_blocks: u32,
+    pub total_blocks: u32,
+    pub passed: bool,
+    pub baseline_rel: String,
+    pub current_rel: String,
+    pub heatmap_rel: String,
+}
+
+/// Decodes an 8-bit lossless PNG (Color Types `0`, `2`, `4`, `6`; Filter Types `0..=4`) into
+/// `(width, height, rgba8_pixels)` in pure `#![forbid(unsafe_code)]` Rust via `sqwsh` zlib.
+#[must_use]
+pub fn decode_png_rgba(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut pos = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut color_type = 0u8;
+    let mut saw_ihdr = false;
+    let mut idat_compressed = Vec::new();
+
+    while pos + 12 <= png_bytes.len() {
+        let len = u32::from_be_bytes([
+            png_bytes[pos],
+            png_bytes[pos + 1],
+            png_bytes[pos + 2],
+            png_bytes[pos + 3],
+        ]) as usize;
+        let kind = &png_bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(len)?;
+        if data_end + 4 > png_bytes.len() {
+            return None;
+        }
+        let chunk = &png_bytes[data_start..data_end];
+        match kind {
+            b"IHDR" => {
+                if chunk.len() < 13 {
+                    return None;
+                }
+                width = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                height = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                let bit_depth = chunk[8];
+                color_type = chunk[9];
+                let interlace = chunk[12];
+                if width == 0
+                    || height == 0
+                    || width > 8_192
+                    || height > 8_192
+                    || bit_depth != 8
+                    || !matches!(color_type, 0 | 2 | 4 | 6)
+                    || interlace != 0
+                {
+                    return None;
+                }
+                saw_ihdr = true;
+            }
+            b"IDAT" => {
+                if idat_compressed.len().saturating_add(chunk.len()) > 32 * 1024 * 1024 {
+                    return None;
+                }
+                idat_compressed.extend_from_slice(chunk);
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = data_end + 4;
+    }
+
+    if !saw_ihdr || idat_compressed.is_empty() {
+        return None;
+    }
+    let bpp: usize = match color_type {
+        0 => 1,
+        4 => 2,
+        2 => 3,
+        6 => 4,
+        _ => return None,
+    };
+    let stride = (width as usize).checked_mul(bpp)?;
+    let expected_raw = (height as usize).checked_mul(stride + 1)?;
+    if expected_raw > 128 * 1024 * 1024 {
+        return None;
+    }
+
+    let limits = HttpDecodeLimits {
+        max_output_bytes: (expected_raw + 64) as u64,
+        max_ratio: 4096.0,
+        ratio_grace_bytes: (expected_raw + 64) as u64,
+    };
+    let mut dec = HttpDecoder::new(HttpEncoding::Deflate, limits).ok()?;
+    let mut raw = BytesMut::with_capacity(expected_raw);
+    dec.push_chunk(&idat_compressed, &mut raw).ok()?;
+    dec.finish(&mut raw).ok()?;
+    if raw.len() < expected_raw {
+        return None;
+    }
+
+    let mut prev_row = vec![0u8; stride];
+    let mut cur_row = vec![0u8; stride];
+    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+
+    for y in 0..(height as usize) {
+        let row_off = y * (stride + 1);
+        let filter = raw[row_off];
+        let src = &raw[row_off + 1..row_off + 1 + stride];
+        for i in 0..stride {
+            let left = if i >= bpp { cur_row[i - bpp] } else { 0 };
+            let up = prev_row[i];
+            let up_left = if i >= bpp { prev_row[i - bpp] } else { 0 };
+            cur_row[i] = match filter {
+                0 => src[i],
+                1 => src[i].wrapping_add(left),
+                2 => src[i].wrapping_add(up),
+                3 => src[i].wrapping_add(((u16::from(left) + u16::from(up)) / 2) as u8),
+                4 => src[i].wrapping_add(paeth_predictor(left, up, up_left)),
+                _ => return None,
+            };
+        }
+        match color_type {
+            6 => rgba.extend_from_slice(&cur_row),
+            2 => {
+                for rgb in cur_row.as_chunks::<3>().0 {
+                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
+            }
+            4 => {
+                for ga in cur_row.as_chunks::<2>().0 {
+                    rgba.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
+                }
+            }
+            0 => {
+                for &g in &cur_row {
+                    rgba.extend_from_slice(&[g, g, g, 255]);
+                }
+            }
+            _ => return None,
+        }
+        prev_row.copy_from_slice(&cur_row);
+    }
+    Some((width, height, rgba))
+}
+
+#[inline]
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let p = i32::from(a) + i32::from(b) - i32::from(c);
+    let pa = (p - i32::from(a)).abs();
+    let pb = (p - i32::from(b)).abs();
+    let pc = (p - i32::from(c)).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// Computes `8x8`-block SSIM across two RGBA8 buffers and emits a lossless PNG diff heatmap
+/// highlighting structural & chromatic regressions over a dimmed ghost of `current`.
+#[must_use]
+pub fn compute_rgba_ssim_heatmap(
+    baseline: &[u8],
+    current: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<SsimDiffResult> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if width == 0 || height == 0 || baseline.len() != expected || current.len() != expected {
+        return None;
+    }
+    const C1: f64 = (0.01 * 255.0) * (0.01 * 255.0);
+    const C2: f64 = (0.03 * 255.0) * (0.03 * 255.0);
+
+    let mut heat_fb = TileFramebuffer::new(width, height, RgbaColor::WHITE);
+    let blocks_x = width.div_ceil(8);
+    let blocks_y = height.div_ceil(8);
+    let mut ssim_sum = 0.0f64;
+    let mut min_ssim = 1.0f64;
+    let mut total_blocks = 0u32;
+    let mut changed_blocks = 0u32;
+
+    for by in 0..blocks_y {
+        for bx in 0..blocks_x {
+            let x0 = bx * 8;
+            let y0 = by * 8;
+            let x1 = (x0 + 8).min(width);
+            let y1 = (y0 + 8).min(height);
+            let n = f64::from((x1 - x0) * (y1 - y0));
+            if n <= 0.0 {
+                continue;
+            }
+
+            let mut sum_a = 0.0f64;
+            let mut sum_b = 0.0f64;
+            let mut max_chan_diff = 0u8;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = ((y * width + x) as usize) * 4;
+                    let la = 0.299 * f64::from(baseline[idx])
+                        + 0.587 * f64::from(baseline[idx + 1])
+                        + 0.114 * f64::from(baseline[idx + 2]);
+                    let lb = 0.299 * f64::from(current[idx])
+                        + 0.587 * f64::from(current[idx + 1])
+                        + 0.114 * f64::from(current[idx + 2]);
+                    sum_a += la;
+                    sum_b += lb;
+                    let dr = baseline[idx].abs_diff(current[idx]);
+                    let dg = baseline[idx + 1].abs_diff(current[idx + 1]);
+                    let db = baseline[idx + 2].abs_diff(current[idx + 2]);
+                    max_chan_diff = max_chan_diff.max(dr).max(dg).max(db);
+                }
+            }
+            let mu_a = sum_a / n;
+            let mu_b = sum_b / n;
+            let mut var_a = 0.0f64;
+            let mut var_b = 0.0f64;
+            let mut cov = 0.0f64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = ((y * width + x) as usize) * 4;
+                    let da = (0.299 * f64::from(baseline[idx])
+                        + 0.587 * f64::from(baseline[idx + 1])
+                        + 0.114 * f64::from(baseline[idx + 2]))
+                        - mu_a;
+                    let db = (0.299 * f64::from(current[idx])
+                        + 0.587 * f64::from(current[idx + 1])
+                        + 0.114 * f64::from(current[idx + 2]))
+                        - mu_b;
+                    var_a += da * da;
+                    var_b += db * db;
+                    cov += da * db;
+                }
+            }
+            var_a /= n;
+            var_b /= n;
+            cov /= n;
+            let block_ssim = (((2.0 * mu_a * mu_b + C1) * (2.0 * cov + C2))
+                / ((mu_a * mu_a + mu_b * mu_b + C1) * (var_a + var_b + C2)))
+                .clamp(0.0, 1.0);
+
+            ssim_sum += block_ssim;
+            min_ssim = min_ssim.min(block_ssim);
+            total_blocks += 1;
+
+            let is_changed = block_ssim < 0.992 || max_chan_diff > 16;
+            if is_changed {
+                changed_blocks += 1;
+            }
+
+            let overlay: Option<(u8, u8, u8, f32)> = if !is_changed {
+                None
+            } else if block_ssim < 0.75 || max_chan_diff > 96 {
+                Some((229, 0, 79, 0.74)) // Crimson high-delta regression
+            } else if block_ssim < 0.93 || max_chan_diff > 48 {
+                Some((255, 87, 34, 0.65)) // Deep orange medium delta
+            } else {
+                Some((255, 179, 0, 0.55)) // Amber minor shift
+            };
+
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = ((y * width + x) as usize) * 4;
+                    let luma = (0.299 * f32::from(current[idx])
+                        + 0.587 * f32::from(current[idx + 1])
+                        + 0.114 * f32::from(current[idx + 2]))
+                    .round() as u8;
+                    // Dimmed high-key grayscale ghost of current screenshot for visual context
+                    let ghost = ((u16::from(luma) + 255 * 2) / 3) as u8;
+                    let (r, g, b) = if let Some((hr, hg, hb, a)) = overlay {
+                        let inv = 1.0 - a;
+                        (
+                            (f32::from(hr) * a + f32::from(ghost) * inv).round() as u8,
+                            (f32::from(hg) * a + f32::from(ghost) * inv).round() as u8,
+                            (f32::from(hb) * a + f32::from(ghost) * inv).round() as u8,
+                        )
+                    } else {
+                        (ghost, ghost, ghost)
+                    };
+                    heat_fb.pixels[idx] = r;
+                    heat_fb.pixels[idx + 1] = g;
+                    heat_fb.pixels[idx + 2] = b;
+                    heat_fb.pixels[idx + 3] = 255;
+                }
+            }
+        }
+    }
+
+    let mean_ssim = if total_blocks == 0 {
+        1.0
+    } else {
+        (ssim_sum / f64::from(total_blocks)).clamp(0.0, 1.0)
+    };
+    Some(SsimDiffResult {
+        mean_ssim,
+        min_block_ssim: min_ssim,
+        changed_blocks,
+        total_blocks,
+        width,
+        height,
+        heatmap_png: heat_fb.encode_png(),
+    })
+}
+
+/// Decodes two PNG screenshots, normalizes mismatched viewport heights onto a union canvas,
+/// and computes an `8x8` SSIM score + lossless diff heatmap PNG.
+#[must_use]
+pub fn compare_png_ssim_heatmap(baseline_png: &[u8], current_png: &[u8]) -> Option<SsimDiffResult> {
+    let (wa, ha, rgba_a) = decode_png_rgba(baseline_png)?;
+    let (wb, hb, rgba_b) = decode_png_rgba(current_png)?;
+    if wa == wb && ha == hb {
+        return compute_rgba_ssim_heatmap(&rgba_a, &rgba_b, wa, ha);
+    }
+    let uw = wa.max(wb);
+    let uh = ha.max(hb);
+    let norm_a = blit_onto_canvas(&rgba_a, wa, ha, uw, uh);
+    let norm_b = blit_onto_canvas(&rgba_b, wb, hb, uw, uh);
+    compute_rgba_ssim_heatmap(&norm_a, &norm_b, uw, uh)
+}
+
+fn blit_onto_canvas(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    let row_src = (sw as usize) * 4;
+    let row_dst = (dw as usize) * 4;
+    for y in 0..(sh as usize) {
+        let s0 = y * row_src;
+        let d0 = y * row_dst;
+        dst[d0..d0 + row_src].copy_from_slice(&src[s0..s0 + row_src]);
+    }
+    dst
+}
+
+/// Generates a self-contained static HTML visual-regression report comparing Baseline, Current,
+/// and `8x8` SSIM thermal heatmaps side by side.
+#[must_use]
+pub fn render_visual_regression_html(entries: &[VisualDiffHtmlEntry], threshold: f64) -> String {
+    let mut out = String::with_capacity(2048 + entries.len() * 768);
+    let pass_count = entries.iter().filter(|e| e.passed).count();
+    out.push_str(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+        <title>papz Visual Regression SSIM Report</title>\
+        <style>\
+        body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:24px;background:#f8fafc;color:#0f172a}\
+        header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid #cbd5e1;padding-bottom:12px;margin-bottom:20px}\
+        .card{background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:16px;margin-bottom:20px}\
+        .meta{display:flex;gap:12px;align-items:center;margin-bottom:12px;font-size:14px}\
+        .badge{padding:2px 8px;border-radius:4px;font-weight:600;font-size:12px}\
+        .pass{background:#dcfce7;color:#166534}.fail{background:#fee2e2;color:#991b1b}\
+        .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}\
+        figure{margin:0}figcaption{font-size:12px;color:#475569;margin-bottom:4px;font-weight:600}\
+        img{width:100%;height:auto;border:1px solid #e2e8f0;border-radius:4px;background:#fff}\
+        </style></head><body>",
+    );
+    out.push_str(&format!(
+        "<header><h1>papz 8x8 SSIM Visual Regression</h1>\
+        <div><strong>{pass_count} / {}</strong> passed (threshold {:.4})</div></header>",
+        entries.len(),
+        threshold
+    ));
+    for e in entries {
+        let (cls, label) = if e.passed {
+            ("pass", "PASS")
+        } else {
+            ("fail", "DIFF")
+        };
+        out.push_str(&format!(
+            "<section class=\"card\"><div class=\"meta\">\
+            <span class=\"badge {cls}\">{label}</span>\
+            <strong>{}</strong><span>({})</span>\
+            <span>SSIM: <code>{:.4}</code></span>\
+            <span>Changed 8x8 blocks: <code>{} / {}</code></span>\
+            </div><div class=\"grid\">\
+            <figure><figcaption>Baseline</figcaption><img src=\"{}\" alt=\"Baseline\"></figure>\
+            <figure><figcaption>Current</figcaption><img src=\"{}\" alt=\"Current\"></figure>\
+            <figure><figcaption>8x8 SSIM Heatmap</figcaption><img src=\"{}\" alt=\"SSIM Heatmap\"></figure>\
+            </div></section>",
+            escape_html(&e.route_label),
+            escape_html(&e.viewport),
+            e.mean_ssim,
+            e.changed_blocks,
+            e.total_blocks,
+            escape_html(&e.baseline_rel),
+            escape_html(&e.current_rel),
+            escape_html(&e.heatmap_rel),
+        ));
+    }
+    out.push_str("</body></html>");
+    out
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn relative_luminance(c: RgbaColor) -> f64 {
@@ -638,5 +1098,198 @@ mod tests {
             RgbaColor::WHITE,
         );
         assert!((ratio - 21.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn rasterizes_truetype_glyf_outlines_and_generates_png_ssim_heatmaps() {
+        // 1. Build a synthetic valid TrueType font (`head`, `maxp`, `hhea`, `hmtx`, `cmap`, `loca`, `glyf`)
+        //    whose glyph 1 ('A') has a closed rectangular contour (100,0)->(100,700)->(500,700)->(500,0).
+        let ttf_bytes = build_synthetic_glyf_ttf();
+        let font = TrueTypeFont::from_bytes(ttf_bytes).expect("parse synthetic glyf ttf");
+        assert_eq!(font.glyph_id('A'), 1);
+
+        let mut fb_a = TileFramebuffer::new(128, 64, RgbaColor::WHITE);
+        fb_a.draw_text_styled(8.0, 8.0, "AAA", RgbaColor::BLACK, 28.0, Some(&font));
+        let non_white = fb_a
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] < 250)
+            .count();
+        assert!(
+            non_white >= 120,
+            "TrueType glyf scanline rasterizer must fill glyph interior (got {non_white} px)"
+        );
+
+        // Also test live system `.ttf` outline rendering when present on the host!
+        if let Some(sys_ttf) = system_default_truetype_font() {
+            let mut fb_sys = TileFramebuffer::new(240, 64, RgbaColor::WHITE);
+            fb_sys.draw_text_styled(
+                8.0,
+                8.0,
+                "Hello papz!",
+                RgbaColor::BLACK,
+                22.0,
+                Some(sys_ttf),
+            );
+            let sys_ink = fb_sys
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] < 250)
+                .count();
+            assert!(sys_ink >= 80, "system TTF rendered {sys_ink} ink pixels");
+        }
+
+        // 2. Round-trip lossless PNG encode -> `decode_png_rgba` -> `compare_png_ssim_heatmap`.
+        let png_a = fb_a.encode_png();
+        let (dw, dh, decoded_a) = decode_png_rgba(&png_a).expect("decode png");
+        assert_eq!((dw, dh), (128, 64));
+        assert_eq!(decoded_a, fb_a.pixels);
+
+        let mut fb_b = TileFramebuffer::new(128, 64, RgbaColor::WHITE);
+        fb_b.draw_text_styled(8.0, 8.0, "AAA", RgbaColor::BLACK, 28.0, Some(&font));
+        fb_b.fill_rect(
+            LayoutRect {
+                x: 80.0,
+                y: 12.0,
+                width: 32.0,
+                height: 32.0,
+            },
+            RgbaColor {
+                r: 220,
+                g: 20,
+                b: 60,
+                a: 255,
+            },
+        );
+        let png_b = fb_b.encode_png();
+
+        let ident = compare_png_ssim_heatmap(&png_a, &png_a).expect("ident ssim");
+        assert!((ident.mean_ssim - 1.0).abs() < 1e-6);
+        assert_eq!(ident.changed_blocks, 0);
+
+        let diff = compare_png_ssim_heatmap(&png_a, &png_b).expect("diff ssim");
+        assert!(diff.mean_ssim < 0.96, "mean_ssim={}", diff.mean_ssim);
+        assert!(diff.changed_blocks >= 16);
+        assert_eq!(probe_image_dimensions(&diff.heatmap_png), Some((128, 64)));
+
+        let html = render_visual_regression_html(
+            &[VisualDiffHtmlEntry {
+                route_label: "/dashboard".into(),
+                viewport: "desktop".into(),
+                mean_ssim: diff.mean_ssim,
+                changed_blocks: diff.changed_blocks,
+                total_blocks: diff.total_blocks,
+                passed: false,
+                baseline_rel: "baseline/root_desktop.png".into(),
+                current_rel: "root_desktop.png".into(),
+                heatmap_rel: "root_desktop_diff.png".into(),
+            }],
+            0.985,
+        );
+        assert!(html.contains("8x8 SSIM Heatmap"));
+        assert!(html.contains("root_desktop_diff.png"));
+    }
+
+    fn build_synthetic_glyf_ttf() -> Vec<u8> {
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm = 1000
+        head[50..52].copy_from_slice(&1i16.to_be_bytes()); // indexToLocFormat = 1 (long u32 loca)
+
+        let mut maxp = vec![0u8; 6];
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes()); // numGlyphs = 2 (.notdef + 'A')
+
+        let mut hhea = vec![0u8; 36];
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascender
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descender
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes()); // numOfLongHorMetrics = 2
+
+        let mut hmtx = Vec::new();
+        hmtx.extend_from_slice(&500u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        hmtx.extend_from_slice(&650u16.to_be_bytes());
+        hmtx.extend_from_slice(&100i16.to_be_bytes());
+
+        // Format 4 cmap mapping 'A' (65) -> gid 1.
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&32u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&65u16.to_be_bytes());
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&65u16.to_be_bytes());
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&(-64i16).to_be_bytes());
+        cmap.extend_from_slice(&1i16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+
+        // Simple glyph 1: 1 contour of 4 on-curve points: (100,0) -> (100,700) -> (500,700) -> (500,0)
+        let mut glyf = Vec::new();
+        glyf.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours = 1
+        glyf.extend_from_slice(&100i16.to_be_bytes()); // xMin
+        glyf.extend_from_slice(&0i16.to_be_bytes()); // yMin
+        glyf.extend_from_slice(&500i16.to_be_bytes()); // xMax
+        glyf.extend_from_slice(&700i16.to_be_bytes()); // yMax
+        glyf.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0] = 3 (4 points)
+        glyf.extend_from_slice(&0u16.to_be_bytes()); // instructionLength = 0
+                                                     // 4 flags, all ON_CURVE (0x01) with 16-bit signed deltas (0x00)
+        glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        // X deltas: +100, 0, +400, 0
+        for dx in [100i16, 0, 400, 0] {
+            glyf.extend_from_slice(&dx.to_be_bytes());
+        }
+        // Y deltas: 0, +700, 0, -700
+        for dy in [0i16, 700, 0, -700] {
+            glyf.extend_from_slice(&dy.to_be_bytes());
+        }
+
+        // Long loca: gid 0 -> 0..0 (empty), gid 1 -> 0..glyf.len()
+        let mut loca = Vec::new();
+        loca.extend_from_slice(&0u32.to_be_bytes());
+        loca.extend_from_slice(&0u32.to_be_bytes());
+        loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+
+        let tables: [(&[u8; 4], &[u8]); 7] = [
+            (b"head", &head),
+            (b"maxp", &maxp),
+            (b"hhea", &hhea),
+            (b"hmtx", &hmtx),
+            (b"cmap", &cmap),
+            (b"loca", &loca),
+            (b"glyf", &glyf),
+        ];
+        let mut ttf = Vec::new();
+        ttf.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttf.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        ttf.extend_from_slice(&64u16.to_be_bytes());
+        ttf.extend_from_slice(&2u16.to_be_bytes());
+        ttf.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut cursor = 12 + tables.len() * 16;
+        for (tag, bytes) in tables {
+            ttf.extend_from_slice(tag);
+            ttf.extend_from_slice(&0u32.to_be_bytes());
+            ttf.extend_from_slice(&(cursor as u32).to_be_bytes());
+            ttf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            cursor += bytes.len();
+        }
+        for (_, bytes) in tables {
+            ttf.extend_from_slice(bytes);
+        }
+        ttf
     }
 }

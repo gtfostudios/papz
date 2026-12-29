@@ -186,12 +186,21 @@ pub struct ShotArgs {
 
 #[derive(Debug, Args)]
 pub struct VisualRegressionArgs {
-    /// Optional explicit routes (overrides visualRoutes from papz-qa.json).
+    /// Optional explicit routes (overrides visualRoutes from papz-qa.toml).
     pub routes: Vec<String>,
     #[arg(long)]
     pub base_url: Option<String>,
     #[arg(long)]
     pub out_dir: Option<PathBuf>,
+    /// Optional baseline PNG directory for `8x8` SSIM heatmap & HTML visual diff reporting.
+    #[arg(long)]
+    pub baseline_dir: Option<PathBuf>,
+    /// Write or refresh baseline PNG snapshots (`--baseline-dir` or `<out_dir>/baseline`).
+    #[arg(long)]
+    pub update_baseline: bool,
+    /// Minimum `8x8` structural similarity score (`0.0..=1.0`) required to pass baseline comparison.
+    #[arg(long, default_value_t = 0.985)]
+    pub ssim_threshold: f64,
     #[arg(long, default_value_t = 4)]
     pub concurrency: usize,
     #[arg(long)]
@@ -1067,8 +1076,10 @@ struct VisualRow {
     route_label: String,
     viewport: String,
     overflow: String,
+    ssim_label: String,
     errors: usize,
     status: &'static str,
+    diff_entry: Option<papz_paint::VisualDiffHtmlEntry>,
 }
 
 async fn run_visual_regression(
@@ -1082,6 +1093,17 @@ async fn run_visual_regression(
         .out_dir
         .unwrap_or_else(|| root.join("reports/screenshots"));
     tokio::fs::create_dir_all(&out_dir).await?;
+    let baseline_dir = args.baseline_dir.clone().or_else(|| {
+        let candidate = out_dir.join("baseline");
+        (args.update_baseline || candidate.is_dir()).then_some(candidate)
+    });
+    if args.update_baseline {
+        if let Some(ref bdir) = baseline_dir {
+            tokio::fs::create_dir_all(bdir).await?;
+        }
+    }
+    let ssim_threshold = args.ssim_threshold.clamp(0.0, 1.0);
+    let update_baseline = args.update_baseline;
 
     let routes: Vec<(String, String)> = if !args.routes.is_empty() {
         args.routes.iter().map(|r| (r.clone(), r.clone())).collect()
@@ -1137,7 +1159,12 @@ async fn run_visual_regression(
                     s
                 }
             };
-            let file_path = out_dir.join(format!("{safe_slug}_{vp_name}.png"));
+            let file_name = format!("{safe_slug}_{vp_name}.png");
+            let diff_name = format!("{safe_slug}_{vp_name}_diff.png");
+            let file_path = out_dir.join(&file_name);
+            let diff_path = out_dir.join(&diff_name);
+            let base_dir_c = baseline_dir.clone();
+            let out_dir_c = out_dir.clone();
             let r_label = route_label.clone();
             let v_name = vp_name.to_string();
 
@@ -1153,8 +1180,10 @@ async fn run_visual_regression(
                             route_label: r_label,
                             viewport: v_name,
                             overflow: "ERROR".to_string(),
+                            ssim_label: "ERR".to_string(),
                             errors: 1,
                             status: "FAIL",
+                            diff_entry: None,
                         };
                     }
                 };
@@ -1177,7 +1206,55 @@ async fn run_visual_regression(
                         let _ = sess
                             .save_png(&tab.session_id, &file_path, false, timeout)
                             .await;
-                        let passed = !has_overflow && cap.console_errors.is_empty();
+
+                        let mut ssim_ok = true;
+                        let mut ssim_label = "n/a".to_string();
+                        let mut diff_entry = None;
+
+                        if let Some(ref bdir) = base_dir_c {
+                            let base_file = bdir.join(&file_name);
+                            if update_baseline {
+                                if let Ok(cur_bytes) = tokio::fs::read(&file_path).await {
+                                    let _ = tokio::fs::write(&base_file, &cur_bytes).await;
+                                    ssim_label = "SAVED".to_string();
+                                }
+                            } else if let (Ok(base_bytes), Ok(cur_bytes)) = (
+                                tokio::fs::read(&base_file).await,
+                                tokio::fs::read(&file_path).await,
+                            ) {
+                                if let Some(diff) =
+                                    papz_paint::compare_png_ssim_heatmap(&base_bytes, &cur_bytes)
+                                {
+                                    let _ = tokio::fs::write(&diff_path, &diff.heatmap_png).await;
+                                    ssim_ok = diff.mean_ssim >= ssim_threshold;
+                                    ssim_label = format!("{:.4}", diff.mean_ssim);
+                                    let base_rel = base_file
+                                        .strip_prefix(&out_dir_c)
+                                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                        .unwrap_or_else(|_| {
+                                            base_file.to_string_lossy().into_owned()
+                                        });
+                                    diff_entry = Some(papz_paint::VisualDiffHtmlEntry {
+                                        route_label: r_label.clone(),
+                                        viewport: v_name.clone(),
+                                        mean_ssim: diff.mean_ssim,
+                                        changed_blocks: diff.changed_blocks,
+                                        total_blocks: diff.total_blocks,
+                                        passed: ssim_ok && !has_overflow,
+                                        baseline_rel: base_rel,
+                                        current_rel: file_name,
+                                        heatmap_rel: diff_name,
+                                    });
+                                } else {
+                                    ssim_label = "DECODE_ERR".to_string();
+                                    ssim_ok = false;
+                                }
+                            } else {
+                                ssim_label = "NO_BASE".to_string();
+                            }
+                        }
+
+                        let passed = !has_overflow && cap.console_errors.is_empty() && ssim_ok;
                         VisualRow {
                             route_label: r_label,
                             viewport: v_name,
@@ -1186,16 +1263,26 @@ async fn run_visual_regression(
                             } else {
                                 "✅ OK".to_string()
                             },
+                            ssim_label,
                             errors: cap.console_errors.len(),
-                            status: if passed { "PASS" } else { "WARN" },
+                            status: if passed {
+                                "PASS"
+                            } else if !ssim_ok {
+                                "FAIL"
+                            } else {
+                                "WARN"
+                            },
+                            diff_entry,
                         }
                     }
                     Err(_) => VisualRow {
                         route_label: r_label,
                         viewport: v_name,
                         overflow: "ERROR".to_string(),
+                        ssim_label: "ERR".to_string(),
                         errors: 1,
                         status: "FAIL",
+                        diff_entry: None,
                     },
                 };
 
@@ -1208,12 +1295,22 @@ async fn run_visual_regression(
     let results = join_all(futs).await;
     proc.shutdown().await;
 
+    let diff_cards: Vec<papz_paint::VisualDiffHtmlEntry> = results
+        .iter()
+        .filter_map(|r| r.diff_entry.clone())
+        .collect();
+    if !diff_cards.is_empty() {
+        let report_html = papz_paint::render_visual_regression_html(&diff_cards, ssim_threshold);
+        let report_path = out_dir.join("visual-regression-report.html");
+        let _ = tokio::fs::write(&report_path, report_html).await;
+    }
+
     let mut total_issues = 0usize;
     println!(
-        "{:<25} | {:<10} | {:<12} | {:<8} | Status",
-        "Route", "Viewport", "Scroll Fit", "Errors"
+        "{:<25} | {:<10} | {:<12} | {:<10} | {:<6} | Status",
+        "Route", "Viewport", "Scroll Fit", "8x8 SSIM", "Errors"
     );
-    println!("{}", "-".repeat(70));
+    println!("{}", "-".repeat(82));
     for r in &results {
         if r.status != "PASS" {
             total_issues += 1;
@@ -1224,8 +1321,8 @@ async fn run_visual_regression(
             _ => "❌ FAIL",
         };
         println!(
-            "{:<25} | {:<10} | {:<12} | {:<8} | {icon}",
-            r.route_label, r.viewport, r.overflow, r.errors
+            "{:<25} | {:<10} | {:<12} | {:<10} | {:<6} | {icon}",
+            r.route_label, r.viewport, r.overflow, r.ssim_label, r.errors
         );
     }
     println!();

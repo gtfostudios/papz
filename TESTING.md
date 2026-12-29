@@ -1,6 +1,6 @@
 # `papz` Verification, Conformance & Benchmark Evidence (`TESTING.md`)
 
-> **Version Verified:** `papz v0.2.0` (10-crate `#![forbid(unsafe_code)]` workspace, in-process `--browser builtin` engine, TOML v1.1 config, 2-tool Code Mode, MV3 Relay, and 4 external browser backends)
+> **Version Verified:** `papz v0.2.1` (10-crate `#![forbid(unsafe_code)]` workspace, in-process `--browser builtin` engine, TOML v1.1 config, 2-tool Code Mode, MV3 Relay, and 4 external browser backends)
 > **Verification Date:** `2026-12-29`
 > **Status:** Pre-1.0 development head (`v1.0.0` requires broad multi-site soak testing and explicit maintainer sign-off).
 > **Companion Docs:** [README.md](README.md) | [CONFIGURATION.md](CONFIGURATION.md) | [Standards Matrix](docs/standards/STANDARDS_MATRIX.md) | [Built-In Engine Spec](docs/architecture/BUILTIN_ENGINE.md) | [COMPATIBILITY.md](COMPATIBILITY.md) | [SECURITY.md](SECURITY.md) | [INSTALL.md](INSTALL.md) | [BENCHMARKS.md](BENCHMARKS.md) | [TODO.md](TODO.md) | [CHANGELOG.md](CHANGELOG.md)
@@ -15,10 +15,10 @@ Every performance, memory, security, and tool-parity claim made for `papz` is ba
 | :--- | :--- | :---: | :--- |
 | **Formatting, Linting & `#![forbid(unsafe_code)]`** | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, secret scanner | **PASS (`0` warnings, `0` leaks)** | All 10 workspace crates (`#![forbid(unsafe_code)]` on all 9 pure-Rust foundation and browser crates) + 25 test targets |
 | **Upstream MCP Tool Contract Parity** | `@playwright/mcp` 83-tool schema & behavior audit | **`82 / 83` PASS** + `5` built-in audit/annotate/Code-Mode tools (`87` total) | 1 intentional security refusal documented in [COMPATIBILITY.md](COMPATIBILITY.md) |
-| **Deterministic Workspace Unit Suite** | `cargo test --workspace --lib --release` | **`73 / 73` PASS** | TOML v1.1 config, IDNA2008, RFC 7541 HPACK, RFC 9113 HTTP/2, `sqwsh` `zstd`/`br` + RFC 9842 `dcz`/`dcb`, `FsstDiskCacheBackend`, 16B `ByteView`, 32B `NodeSlot` `u32` Arena, SFNT font metrics, `TaffyArenaTree`, `SpinelessDirtyQueue`, WCAG contrast, SSIM, relay auth, dangling-symlink sandbox |
-| **Offline Standards & Live Built-In Integration Suites** | `cargo test -p papz --test html5_conformance --test builtin_integration --release` | **`7 / 7` PASS (`0.06s`)** | WHATWG HTML5 rawtext/RCDATA/optional-tags/table-foster-parenting, CSS Selectors Level 4 (`+`, `~`, `:nth-child`), specificity/vars/`@media`, Spineless relayout equivalence, external `<link>`/`<script src>`, 64B `<img>` header probes, persistent `addEventListener`, `fetch()`, `WebSocket`, HAR 1.2, WCAG/layout audits, Set-of-Mark PNG, selectable PDF 1.7, and 1-call `--mode code` |
+| **Deterministic Workspace Unit Suite** | `cargo test --workspace --lib --release` | **`77 / 77` PASS** | TOML v1.1 config, IDNA2008, RFC 7541 HPACK, pooled RFC 9113 HTTP/2 (`H2ClientSession`), RFC 8305 Happy Eyeballs v2, `sqwsh` `zstd`/`br` + RFC 9842 `dcz`/`dcb`, `FsstDiskCacheBackend`, 16B `ByteView`, 32B `NodeSlot` `u32` Arena, `windows-1252`/`iso-8859-1` charsets, `<form>` serialization, SFNT & TrueType `glyf` scanline rasterizer, `TaffyArenaTree`, `SpinelessDirtyQueue`, WCAG contrast, PNG `8x8` SSIM heatmaps, relay auth, dangling-symlink sandbox |
+| **Offline Standards & Live Built-In Integration Suites** | `cargo test -p papz --test html5_conformance --test builtin_integration --release` | **`9 / 9` PASS** | WHATWG HTML5 rawtext/RCDATA/optional-tags/table-foster-parenting, CSS Selectors Level 4 (`+`, `~`, `:nth-child`), specificity/vars/`@media`, Spineless relayout equivalence, multi-route SPA `pushState`/`popstate` + `CustomEvent` + `FormData` + `<form>` submit + `FsstDiskCacheBackend` `localStorage` vs. per-tab `sessionStorage` + `iso-8859-1`, external `<link>`/`<script src>`, 64B `<img>` header probes, `fetch()`, `WebSocket`, HAR 1.2, WCAG/layout audits, Set-of-Mark PNG, `papz visual-regression` `8x8` SSIM heatmaps + HTML report, selectable PDF 1.7, and 1-call `--mode code` |
 | **Live External Multi-Browser & Security Suites** | `cargo test -p papz --tests --release` | **`25 / 25` suites PASS** | Live Chromium CDP (`phase0` to `phase8`), Firefox BiDi, WebKit HTTP, Servo HTTP, Direct Attach, MV3 Relay, QuickJS sandbox, 2-tool Code Mode, and adversarial `security_integration` |
-| **Full-Stack Process-Tree Measurements (`Pss` / `VmRSS`)** | Live `/proc/<pid>/smaps_rollup` & `/proc/<pid>/status` across `builtin` (`1` & `16` tabs), `chromium`, `firefox`, `servo` | **`8.14 MiB Pss` (`1` tab) / `17.41 MiB Pss` (`16` tabs)** | **27x less physical RAM** and **119x faster** cold nav+snapshot than headless Chromium (`220.88 MiB Pss`, `284.27 ms`) |
+| **Full-Stack Process-Tree Measurements (`Pss` / `VmRSS`)** | Live `/proc/<pid>/smaps_rollup` & `/proc/<pid>/status` across `builtin` (`aarch64` & `x86_64`, `1` & `16` tabs), `chromium`, `firefox`, `servo` | **`8.18 MiB Pss` (`aarch64` 1 tab) / `37.35 MiB Pss` (`aarch64` 16 tabs)** | **27.0x less physical RAM** and **40.8x faster** cold nav+snapshot than headless Chromium (`220.88 MiB Pss`, `284.27 ms`) on the exact same ARM64 host |
 
 ---
 
@@ -28,7 +28,7 @@ Every performance, memory, security, and tool-parity claim made for `papz` is ba
 | :--- | :--- | :--- |
 | **CPU** | `Intel Core i9-14900K` (`32` logical threads) | `4x ARM Cortex-A76` (`Raspberry Pi 5`) |
 | **OS / Kernel** | Linux `6.18.58.1-microsoft-standard-WSL2 x86_64` | Linux `7.0.0-1024-raspi aarch64` |
-| **Binary Footprint & Idle RAM (`v0.2.0`)** | `14 MiB` stripped (`4.45 MiB` idle `Pss`, `6.65 MiB` idle `VmRSS`) | `6.76 MiB` (`v0.1.1` driver-only baseline, `4.88 MiB` idle `VmRSS`) |
+| **Binary Footprint & Idle RAM (`v0.2.1`)** | `14.47 MiB` stripped (`4.41 MiB` idle `Pss`, `6.69 MiB` idle `VmRSS`) | `12.07 MiB` stripped (`5.51 MiB` idle `Pss`, `8.59 MiB` idle `VmRSS`) |
 | **Browsers Verified** | Zero external browsers installed (`papz doctor --json` auto-selects `builtin`, `"ok": true`, `0 ms` handshake) | `Google Chrome for Testing 159.0.8154.6` (`chrome-headless-shell`), `Mozilla Firefox 162.0.2`, `Servo 0.9.0-d3c09dcb1` |
 
 ---
@@ -60,8 +60,10 @@ Measured against a local loopback HTML5 + CSS Grid/Flexbox + JS document, summin
 
 | Engine (`papz --browser <engine>`) | Extra Engine Disk | MCP `initialize` | Cold Nav + ARIA Snapshot | Screenshot | Procs / Threads | Tree `VmRSS` (Snap / Shot) | Tree `Pss` (Snap / Shot) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`builtin` (`papz v0.2.0`, 1 tab, `x86_64`)** | **`0 MiB`** | **`2.31 ms`** | **`2.38 ms`** | **`3.58 ms`** | **`1` / `3`** | **`10.34` / `10.65 MiB`** | **`8.14` / `8.45 MiB`** |
-| **`builtin` (`papz v0.2.0`, 16 active tabs, `x86_64`)** | **`0 MiB`** | **`2.31 ms`** | **`48.16 ms` (`16` tabs)** | **`3.58 ms`** | **`1` / `18`** | **`19.61 MiB`** | **`17.41 MiB`** |
+| **`builtin` (`papz v0.2.1`, 1 tab, `aarch64`)** | **`0 MiB`** | **`4.21 ms`** | **`6.96 ms`** | **`12.12 ms`** | **`1` / `3`** | **`12.59` / `12.77 MiB`** | **`8.18` / `8.25 MiB`** |
+| **`builtin` (`papz v0.2.1`, 16 active tabs, `aarch64`)** | **`0 MiB`** | **`4.21 ms`** | **`120.25 ms` (`16` tabs)** | **`12.12 ms`** | **`1` / `18`** | **`41.77 MiB`** | **`37.35 MiB`** |
+| **`builtin` (`papz v0.2.1`, 1 tab, `x86_64`)** | **`0 MiB`** | **`1.97 ms`** | **`2.86 ms`** | **`5.83 ms`** | **`1` / `3`** | **`11.05` / `12.17 MiB`** | **`8.77` / `9.89 MiB`** |
+| **`builtin` (`papz v0.2.1`, 16 active tabs, `x86_64`)** | **`0 MiB`** | **`1.97 ms`** | **`60.39 ms` (`16` tabs)** | **`5.83 ms`** | **`1` / `18`** | **`22.20 MiB`** | **`19.93 MiB`** |
 | **`chromium`** (`chrome-headless-shell 159.0.8154.6`, `aarch64`) | `283 MiB` | `4.43 ms` | `284.27 ms` | `44.59 ms` | `9` / `61` | `474.83` / `481.59 MiB` | `220.88` / `226.50 MiB` |
 | **`servo`** (`Servo 0.9.0-d3c09dcb1`, `aarch64`) | `131 MiB` | `5.69 ms` | `3,128.38 ms` | `40.25 ms` | `2` / `58` | `354.04` / `359.91 MiB` | `347.63` / `353.49 MiB` |
 | **`firefox`** (`Mozilla Firefox 162.0.2`, `aarch64`) | `308 MiB` | `5.51 ms` | `4,007.99 ms` | `71.32 ms` | `10` / `212` | `1,040.84` / `1,049.98 MiB` | `532.09` / `539.74 MiB` |

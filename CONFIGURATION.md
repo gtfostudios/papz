@@ -1,6 +1,6 @@
 # `papz` Configuration Reference (`CONFIGURATION.md`)
 
-> **Applies to:** `papz v0.1.1` and the `v0.2.0` TOML v1.1 + Built-In Engine architecture
+> **Applies to:** `papz v0.2.1` TOML v1.1 + Built-In Engine architecture
 > **Related Docs:** [README.md](README.md) | [Built-In Engine Spec](docs/architecture/BUILTIN_ENGINE.md) | [Standards Matrix](docs/standards/STANDARDS_MATRIX.md) | [COMPATIBILITY.md](COMPATIBILITY.md) | [INSTALL.md](INSTALL.md) | [SECURITY.md](SECURITY.md) | [TESTING.md](TESTING.md) | [BENCHMARKS.md](BENCHMARKS.md)
 
 `papz` uses **TOML v1.1** ([config/papz.example.toml](config/papz.example.toml)) for all human-edited configuration files, while keeping strict RFC 8259 JSON strictly for MCP JSON-RPC frames and external protocol payloads.
@@ -55,7 +55,7 @@ Every numeric key carries an explicit unit suffix (`_ms`, `_secs`, `_bytes`, `_k
 
 ---
 
-## 4. `[builtin]` Section (In-Process Rust Browser Engine, `v0.2.0`)
+## 4. `[builtin]` Section (In-Process Rust Browser Engine, `v0.2.1`)
 
 Controls per-tab memory ceilings, wire protocols, and lazy stage budgets for `engine = "builtin"`:
 
@@ -73,6 +73,7 @@ Controls per-tab memory ceilings, wire protocols, and lazy stage budgets for `en
 | **`enable_shared_dictionaries`** | `bool` | `true` | Enables RFC 9842 `dcz` (Zstd) and `dcb` (Brotli) shared-dictionary `Content-Encoding` alongside `zstd`, `br`, `gzip`, and `deflate`. |
 | **`block_ads_and_trackers`** | `bool` | `true` | Sub-10ns `BinaryFuse8` / reversed-label domain filter dropping third-party ad, telemetry, and cryptomining subresources before DNS resolution. |
 | **`park_idle_tab_secs`** | `u64` | `30` | Compresses inactive tab text slabs in RAM with `FSST+` / `LZ4` after `N` seconds idle (`0` disables). |
+| **`storage_snapshot_path`** | `string` (optional) | Unset (in-memory) | Optional file path for persistent atomic Zstd + `FSST+` `localStorage` snapshots (`FsstDiskCacheBackend`). Per-tab `sessionStorage` always stays ephemeral in RAM. |
 
 ---
 

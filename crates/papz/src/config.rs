@@ -151,6 +151,7 @@ pub struct BuiltinSettings {
     pub enable_shared_dictionaries: bool,
     pub block_ads_and_trackers: bool,
     pub park_idle_tab_secs: u64,
+    pub storage_snapshot_path: Option<PathBuf>,
 }
 
 impl Default for BuiltinSettings {
@@ -168,6 +169,7 @@ impl Default for BuiltinSettings {
             enable_shared_dictionaries: true,
             block_ads_and_trackers: true,
             park_idle_tab_secs: 30,
+            storage_snapshot_path: None,
         }
     }
 }

@@ -4,6 +4,20 @@ All notable changes to `papz` are documented here.
 
 ---
 
+## [0.2.1] (2026-12-29)
+
+### Added
+- **HTTP/2 Origin Connection Pooling & RFC 8305 Happy Eyeballs v2 (`papz-wire`):** Added persistent per-origin `H2ClientSession` stream multiplexing (`1, 3, 5, ...`) preserving RFC 7541 HPACK dynamic tables and connection flow-control windows across subresource bursts, paired with RFC 8305 Happy Eyeballs v2 staggered IPv6/IPv4 TCP connection racing (`250 ms` attempt delay, instant fallback on connection refusal).
+- **Real-World SPA History, URL, FormData & Form Submit Serialization (`papz-builtin`, `papz-dom`):** Added same-origin `history.pushState`, `history.replaceState`, `history.back()`, `history.forward()`, `history.go()`, `PopStateEvent` (`popstate` on `window` without reloading or resetting QuickJS-ng), full `URL` + live `URLSearchParams`, `FormData(form)` backed by `ArenaDom::collect_form_entries`, `CustomEvent` / `SubmitEvent`, and native HTML `<form>` `GET`/`POST` `application/x-www-form-urlencoded` submission.
+- **Persistent `FsstDiskCacheBackend` `localStorage` vs. Isolated Per-Tab `sessionStorage` (`papz-builtin`, `config.rs`):** Separated per-tab `sessionStorage` from origin-shared `localStorage` and exposed `[builtin] storage_snapshot_path` in `papz.toml` for atomic Zstd + FSST+ disk persistence.
+- **WHATWG Legacy Charset Decoding (`papz-dom`):** Added `decode_html_bytes` and `ArenaDom::parse_html_bytes` supporting UTF-8/UTF-16 BOM stripping, HTTP `Content-Type` and `<meta charset>` prescanning, and `windows-1252` / `iso-8859-1` / `latin1` single-byte decoding while keeping zero-copy `Cow::Borrowed` fast paths for valid UTF-8.
+- **Clean-Room TrueType `glyf` Outline Scanline Rasterizer & `8x8` SSIM Diff Heatmaps (`papz-paint`, `qa.rs`):** Added a `#![forbid(unsafe_code)]` TrueType (`head`, `maxp`, `hhea`, `hmtx`, `cmap`, `loca`, `glyf`) simple and composite outline parser with 4x vertically supersampled non-zero winding scanline alpha rasterization (`PAPZ_FONT_PATH` + host `.ttf` auto-discovery with zero-font 5x7 bitmap fallback), plus pure-Rust 8-bit PNG decoding (`decode_png_rgba`), `8x8` SSIM thermal diff heatmap PNGs, and side-by-side `visual-regression-report.html` output (`papz visual-regression --update-baseline`, `--baseline-dir`, `--ssim-threshold`).
+
+### Benchmarks
+- **Live ARM64 (`aarch64`) Cortex-A76 Cross-Benchmarks ([BENCHMARKS.md](BENCHMARKS.md), [TESTING.md](TESTING.md)):** Cross-compiled `aarch64-unknown-linux-gnu` (`12.07 MiB` stripped single binary) and measured `4.21 ms` MCP cold start (`5.51 MiB` idle `Pss`), **`6.96 ms` cold navigation + ARIA snapshot at `8.18 MiB Pss`** (**27.0x less physical RAM** and **40.8x faster** than headless Chromium on the exact same Raspberry Pi 5), **`12.12 ms` TrueType `glyf` PNG screenshot at `8.25 MiB Pss`** (**3.7x faster** than Chromium), **`37.35 MiB Pss` across 16 concurrent active tabs** (`120.25 ms` total, `7.52 ms/tab`), and **`1.30 s` for a 12-viewport `8x8` SSIM visual-regression pass**.
+
+---
+
 ## [0.2.0] (2026-12-29)
 
 ### Added

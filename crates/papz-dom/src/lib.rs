@@ -16,6 +16,7 @@ use papz_style::{ComputedStyle, DisplayMode, MediaContext, RgbaColor, Sides, Sty
 use selectors::{
     matches_compound as eval_compound, matches_selector_chain, tokenize_selector_chain,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub const NONE_ID: u32 = u32::MAX;
@@ -501,6 +502,14 @@ impl ArenaDom {
         };
         let _root = dom.alloc_element(TagAtom::Document, None);
         dom
+    }
+
+    /// Decodes raw HTTP bytes using `Content-Type` / `<meta charset>` (UTF-8 fast path with
+    /// WHATWG `windows-1252` / `iso-8859-1` single-byte fallback) and parses into `ArenaDom`.
+    #[must_use]
+    pub fn parse_html_bytes(raw: &[u8], content_type: &str, max_nodes: u32) -> Self {
+        let html = decode_html_bytes(raw, content_type);
+        Self::parse_html(&html, max_nodes)
     }
 
     /// Parses an HTML5 document into a contiguous `u32` Arena DOM with WHATWG rawtext/RCDATA
@@ -1292,6 +1301,255 @@ impl ArenaDom {
     #[must_use]
     pub fn matches_compound(&self, node: u32, compound: &str) -> bool {
         eval_compound(self, node, compound)
+    }
+
+    /// Finds the nearest enclosing `<form>` ancestor of `node` (inclusive).
+    #[must_use]
+    pub fn enclosing_form(&self, mut node: u32) -> Option<u32> {
+        while node != 0 && node != NONE_ID {
+            let slot = self.slots.get(node as usize)?;
+            if slot.atom == TagAtom::Form {
+                return Some(node);
+            }
+            node = slot.parent;
+        }
+        None
+    }
+
+    /// If `node` (or an ancestor `<button>`) is an enabled submit control inside a `<form>`,
+    /// returns `(form_id, submitter_id)`.
+    #[must_use]
+    pub fn form_submit_target(&self, mut node: u32) -> Option<(u32, u32)> {
+        while node != 0 && node != NONE_ID {
+            let slot = *self.slots.get(node as usize)?;
+            if slot.atom == TagAtom::Button {
+                if self.is_control_disabled(node) {
+                    return None;
+                }
+                let ty = self
+                    .get_attribute(node, "type")
+                    .unwrap_or_else(|| "submit".to_string())
+                    .to_ascii_lowercase();
+                if ty == "submit" || ty.is_empty() {
+                    return self.enclosing_form(node).map(|f| (f, node));
+                }
+                return None;
+            }
+            if slot.atom == TagAtom::Input {
+                if self.is_control_disabled(node) {
+                    return None;
+                }
+                let ty = self
+                    .get_attribute(node, "type")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if ty == "submit" || ty == "image" {
+                    return self.enclosing_form(node).map(|f| (f, node));
+                }
+                return None;
+            }
+            if slot.atom == TagAtom::A || slot.atom == TagAtom::Form {
+                break;
+            }
+            node = slot.parent;
+        }
+        None
+    }
+
+    fn is_control_disabled(&self, mut node: u32) -> bool {
+        if self.get_attribute(node, "disabled").is_some() {
+            return true;
+        }
+        while node != 0 && node != NONE_ID {
+            let Some(slot) = self.slots.get(node as usize) else {
+                break;
+            };
+            if slot.atom == TagAtom::Custom
+                && self.tag_name(node).eq_ignore_ascii_case("fieldset")
+                && self.get_attribute(node, "disabled").is_some()
+            {
+                return true;
+            }
+            node = slot.parent;
+        }
+        false
+    }
+
+    /// Collects WHATWG HTML §4.10.21 submittable `(name, value)` entries for `<form>` in tree order.
+    #[must_use]
+    pub fn collect_form_entries(
+        &self,
+        form_id: u32,
+        submitter: Option<u32>,
+    ) -> Vec<(String, String)> {
+        let mut entries = Vec::new();
+        self.walk_form_controls(form_id, submitter, &mut entries);
+        entries
+    }
+
+    fn walk_form_controls(
+        &self,
+        node: u32,
+        submitter: Option<u32>,
+        out: &mut Vec<(String, String)>,
+    ) {
+        let Some(&slot) = self.slots.get(node as usize) else {
+            return;
+        };
+        if (slot.flags & FLAG_ALIVE) == 0 || slot.atom == TagAtom::Template {
+            return;
+        }
+
+        if node != 0 && !self.is_control_disabled(node) {
+            match slot.atom {
+                TagAtom::Input => {
+                    if let Some(name) = self.get_attribute(node, "name").filter(|n| !n.is_empty()) {
+                        let ty = self
+                            .get_attribute(node, "type")
+                            .unwrap_or_else(|| "text".to_string())
+                            .to_ascii_lowercase();
+                        match ty.as_str() {
+                            "button" | "reset" | "file" | "image" => {}
+                            "submit" => {
+                                if submitter == Some(node) {
+                                    let val = self
+                                        .form_values
+                                        .get(&node)
+                                        .cloned()
+                                        .or_else(|| self.get_attribute(node, "value"))
+                                        .unwrap_or_default();
+                                    out.push((name, val));
+                                }
+                            }
+                            "checkbox" | "radio" => {
+                                let checked =
+                                    self.checked_states.get(&node).copied().unwrap_or_else(|| {
+                                        self.get_attribute(node, "checked").is_some()
+                                    });
+                                if checked {
+                                    let val = self
+                                        .form_values
+                                        .get(&node)
+                                        .cloned()
+                                        .or_else(|| self.get_attribute(node, "value"))
+                                        .unwrap_or_else(|| "on".to_string());
+                                    out.push((name, val));
+                                }
+                            }
+                            _ => {
+                                let val = self
+                                    .form_values
+                                    .get(&node)
+                                    .cloned()
+                                    .or_else(|| self.get_attribute(node, "value"))
+                                    .unwrap_or_default();
+                                out.push((name, val));
+                            }
+                        }
+                    }
+                    return;
+                }
+                TagAtom::Textarea => {
+                    if let Some(name) = self.get_attribute(node, "name").filter(|n| !n.is_empty()) {
+                        let val = self
+                            .form_values
+                            .get(&node)
+                            .cloned()
+                            .unwrap_or_else(|| self.text_content(node));
+                        out.push((name, val));
+                    }
+                    return;
+                }
+                TagAtom::Select => {
+                    if let Some(name) = self.get_attribute(node, "name").filter(|n| !n.is_empty()) {
+                        if let Some(explicit_val) = self.form_values.get(&node) {
+                            out.push((name, explicit_val.clone()));
+                        } else {
+                            let is_multi = self.get_attribute(node, "multiple").is_some();
+                            let mut options = Vec::new();
+                            self.collect_select_options(node, &mut options);
+                            let mut pushed = false;
+                            for opt_id in &options {
+                                let selected =
+                                    self.checked_states.get(opt_id).copied().unwrap_or_else(|| {
+                                        self.get_attribute(*opt_id, "selected").is_some()
+                                    });
+                                if selected {
+                                    let val =
+                                        self.get_attribute(*opt_id, "value").unwrap_or_else(|| {
+                                            self.text_content(*opt_id).trim().to_string()
+                                        });
+                                    out.push((name.clone(), val));
+                                    pushed = true;
+                                    if !is_multi {
+                                        break;
+                                    }
+                                }
+                            }
+                            if !pushed && !is_multi {
+                                if let Some(&first_opt) = options.first() {
+                                    let val =
+                                        self.get_attribute(first_opt, "value").unwrap_or_else(
+                                            || self.text_content(first_opt).trim().to_string(),
+                                        );
+                                    out.push((name, val));
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                TagAtom::Button => {
+                    if submitter == Some(node) {
+                        let ty = self
+                            .get_attribute(node, "type")
+                            .unwrap_or_else(|| "submit".to_string())
+                            .to_ascii_lowercase();
+                        if ty == "submit" || ty.is_empty() {
+                            if let Some(name) =
+                                self.get_attribute(node, "name").filter(|n| !n.is_empty())
+                            {
+                                let val = self
+                                    .form_values
+                                    .get(&node)
+                                    .cloned()
+                                    .or_else(|| self.get_attribute(node, "value"))
+                                    .unwrap_or_default();
+                                out.push((name, val));
+                            }
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let mut ch = slot.first_child;
+        while ch != NONE_ID {
+            let next = self.slots[ch as usize].next_sibling;
+            // Do not cross into nested `<form>` elements if malformed markup produced one.
+            if self.slots[ch as usize].atom != TagAtom::Form {
+                self.walk_form_controls(ch, submitter, out);
+            }
+            ch = next;
+        }
+    }
+
+    fn collect_select_options(&self, node: u32, out: &mut Vec<u32>) {
+        let Some(&slot) = self.slots.get(node as usize) else {
+            return;
+        };
+        let mut ch = slot.first_child;
+        while ch != NONE_ID {
+            let c_slot = self.slots[ch as usize];
+            if c_slot.atom == TagAtom::OptionTag && self.get_attribute(ch, "disabled").is_none() {
+                out.push(ch);
+            } else {
+                self.collect_select_options(ch, out);
+            }
+            ch = c_slot.next_sibling;
+        }
     }
 
     /// Runs Stage-2 CSS cascade (specificity + custom properties + `@media` + `!important`)
@@ -2246,6 +2504,197 @@ fn yaml_quote(s: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// WHATWG Encoding Standard §5.2 `windows-1252` C1 extension table (`0x80..=0x9F`).
+/// Per WHATWG, `iso-8859-1`, `latin1`, and `windows-1252` labels all map to this table.
+const WINDOWS_1252_80_9F: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
+/// Decodes raw HTML/CSS/JS wire bytes into UTF-8 with zero-copy `Cow::Borrowed` for valid UTF-8
+/// and WHATWG `windows-1252` / `iso-8859-1` single-byte decoding when signaled by `Content-Type`,
+/// `<meta charset>`, or legacy non-UTF-8 byte sequences.
+#[must_use]
+pub fn decode_html_bytes<'a>(raw: &'a [u8], content_type: &str) -> Cow<'a, str> {
+    // 1. Byte-Order Mark (BOM) overrides HTTP and `<meta>` charset labels per WHATWG Encoding §4.2.
+    if let Some(stripped) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return match std::str::from_utf8(stripped) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => Cow::Owned(String::from_utf8_lossy(stripped).into_owned()),
+        };
+    }
+    if let Some(stripped) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = stripped
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        return Cow::Owned(String::from_utf16_lossy(&units));
+    }
+    if let Some(stripped) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = stripped
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
+            .collect();
+        return Cow::Owned(String::from_utf16_lossy(&units));
+    }
+
+    // 2. Check explicit HTTP `Content-Type` charset parameter, falling back to `<meta>` prescan.
+    let declared = extract_charset_from_header(content_type)
+        .or_else(|| sniff_meta_charset(&raw[..raw.len().min(1024)]));
+
+    if let Some(ref label) = declared {
+        if is_windows_1252_label(label) {
+            if raw.iter().all(u8::is_ascii) {
+                if let Ok(s) = std::str::from_utf8(raw) {
+                    return Cow::Borrowed(s);
+                }
+            }
+            return Cow::Owned(decode_windows_1252(raw));
+        }
+    }
+
+    // 3. Zero-copy UTF-8 fast path; gracefully fall back to `windows-1252` on invalid legacy bytes.
+    match std::str::from_utf8(raw) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => Cow::Owned(decode_windows_1252(raw)),
+    }
+}
+
+fn is_windows_1252_label(label: &str) -> bool {
+    matches!(
+        label,
+        "windows-1252"
+            | "cp1252"
+            | "x-cp1252"
+            | "iso-8859-1"
+            | "iso_8859-1"
+            | "iso8859-1"
+            | "iso88591"
+            | "latin1"
+            | "latin-1"
+            | "l1"
+            | "ascii"
+            | "us-ascii"
+    )
+}
+
+fn extract_charset_from_header(ct: &str) -> Option<String> {
+    for part in ct.split(';').skip(1) {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("charset") {
+                let clean = v
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .trim()
+                    .to_ascii_lowercase();
+                if !clean.is_empty() {
+                    return Some(clean);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sniff_meta_charset(prefix: &[u8]) -> Option<String> {
+    let ascii_lc: String = prefix
+        .iter()
+        .map(|&b| {
+            if b.is_ascii() {
+                (b as char).to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let mut search = ascii_lc.as_str();
+    while let Some(meta_pos) = search.find("<meta") {
+        let after = &search[meta_pos + 5..];
+        let end = after.find('>').unwrap_or(after.len());
+        let tag_body = &after[..end];
+        if let Some(cs_pos) = tag_body.find("charset") {
+            let rest = tag_body[cs_pos + 7..].trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let after_eq = after_eq.trim_start();
+                let val =
+                    if let Some(q) = after_eq.chars().next().filter(|&c| c == '"' || c == '\'') {
+                        let inner = &after_eq[1..];
+                        inner.split(q).next().unwrap_or("")
+                    } else {
+                        after_eq
+                            .split(|c: char| {
+                                c.is_ascii_whitespace() || c == ';' || c == '"' || c == '\''
+                            })
+                            .next()
+                            .unwrap_or("")
+                    };
+                let clean = val.trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+        search = &after[end..];
+    }
+    None
+}
+
+#[must_use]
+pub fn decode_windows_1252(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len() + raw.len() / 8);
+    for &b in raw {
+        if b < 0x80 {
+            out.push(b as char);
+        } else if b < 0xA0 {
+            out.push(WINDOWS_1252_80_9F[(b - 0x80) as usize]);
+        } else {
+            out.push(char::from(b));
+        }
+    }
+    out
+}
+
+/// Serializes `(name, value)` form entries as `application/x-www-form-urlencoded` (WHATWG URL §5.2).
+#[must_use]
+pub fn encode_urlencoded_pairs(pairs: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (idx, (k, v)) in pairs.iter().enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        push_urlencoded_component(&mut out, k);
+        out.push('=');
+        push_urlencoded_component(&mut out, v);
+    }
+    out
+}
+
+fn push_urlencoded_component(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in s.as_bytes() {
+        match b {
+            b' ' => out.push('+'),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2333,5 +2782,43 @@ mod tests {
         let c2 = dom.query_selector("#c2").expect("c2");
         assert!((dom.layout_boxes[&c1].width - 200.0).abs() <= 1.0);
         assert!((dom.layout_boxes[&c2].x - dom.layout_boxes[&c1].x - 216.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn decodes_windows_1252_iso_8859_1_charsets_and_serializes_forms() {
+        // 0x80 = '€', 0x93 = '“', 0x94 = '”', 0xE9 = 'é'
+        let raw_cp1252 = b"<html><head><title>Caf\xE9 \x8025</title></head><body><p>\x93Smart\x94</p></body></html>";
+        let decoded = decode_html_bytes(raw_cp1252, "text/html; charset=iso-8859-1");
+        assert!(decoded.contains("Café €25"));
+        assert!(decoded.contains("“Smart”"));
+
+        let dom = ArenaDom::parse_html_bytes(raw_cp1252, "text/html; charset=windows-1252", 1024);
+        assert_eq!(dom.document_title(), "Café €25");
+
+        // `<meta charset="latin1">` sniffed when HTTP header omits charset
+        let raw_meta = b"<!doctype html><html><head><meta charset=\"latin1\"></head><body>Cr\xE8me</body></html>";
+        let dom_meta = ArenaDom::parse_html_bytes(raw_meta, "text/html", 1024);
+        assert!(dom_meta.text_content(0).contains("Crème"));
+
+        // Form control collection + application/x-www-form-urlencoded serialization
+        let form_html = r#"<form id="f" action="/login" method="post">
+            <input name="user" value="alice smith" />
+            <input name="skip_disabled" value="no" disabled />
+            <input type="checkbox" name="remember" value="yes" checked />
+            <input type="checkbox" name="optin" value="1" />
+            <select name="role"><option value="viewer">Viewer</option><option value="admin" selected>Admin</option></select>
+            <textarea name="note">a+b=c</textarea>
+            <button id="sub" type="submit" name="intent" value="go">Go</button>
+        </form>"#;
+        let fdom = ArenaDom::parse_html(form_html, 1024);
+        let fid = fdom.query_selector("#f").expect("form");
+        let sub = fdom.query_selector("#sub").expect("sub");
+        assert_eq!(fdom.form_submit_target(sub), Some((fid, sub)));
+        let pairs = fdom.collect_form_entries(fid, Some(sub));
+        let encoded = encode_urlencoded_pairs(&pairs);
+        assert_eq!(
+            encoded,
+            "user=alice+smith&remember=yes&role=admin&note=a%2Bb%3Dc&intent=go"
+        );
     }
 }

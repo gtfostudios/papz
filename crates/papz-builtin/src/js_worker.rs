@@ -426,6 +426,7 @@ fn install_native_bindings(
             let Ok(mut st) = st_c.lock() else {
                 return "{}".to_string();
             };
+            st.ensure_layout();
             let html_id = (1..(st.dom.slots.len() as u32))
                 .find(|&id| st.dom.slots[id as usize].atom == TagAtom::Html)
                 .unwrap_or(0);
@@ -447,6 +448,11 @@ fn install_native_bindings(
             if st.title.is_empty() {
                 st.title = st.dom.document_title();
             }
+            let hist_state: Value = st
+                .history
+                .get(st.history_idx)
+                .and_then(|e| serde_json::from_str(&e.state_json).ok())
+                .unwrap_or(Value::Null);
             json!({
                 "url": st.url,
                 "origin": extract_origin(&st.url),
@@ -458,6 +464,8 @@ fn install_native_bindings(
                 "htmlId": html_id,
                 "bodyId": body_id,
                 "focusedId": st.focused_node,
+                "historyLen": st.history.len(),
+                "historyState": hist_state,
                 "refs": refs,
             })
             .to_string()
@@ -664,13 +672,42 @@ fn install_native_bindings(
             .map_err(|e| e.to_string())?;
     }
 
-    // 6. Web Storage (`localStorage` / `sessionStorage`) backed directly by `papz-wire::StorageBackend`
+    // 6. Web Storage: `localStorage` (`papz-wire::StorageBackend` / `FsstDiskCacheBackend`)
+    //    and isolated per-tab `sessionStorage` (`TabDocState::session_storage`).
     {
         let st_c = Arc::clone(doc_state);
         let wire_c = Arc::clone(wire);
         let f = Function::new(
             ctx.clone(),
-            move |op: String, key: String, val: String| -> Option<String> {
+            move |kind: String, op: String, key: String, val: String| -> Option<String> {
+                if kind == "session" {
+                    let mut st = st_c.lock().ok()?;
+                    let origin = extract_origin(&st.url);
+                    let bucket = st.session_storage.entry(origin).or_default();
+                    return match op.as_str() {
+                        "get" => bucket.get(&key).cloned(),
+                        "set" => {
+                            if bucket.len() < 1024 || bucket.contains_key(&key) {
+                                bucket.insert(key, val);
+                            }
+                            None
+                        }
+                        "remove" => {
+                            bucket.remove(&key);
+                            None
+                        }
+                        "clear" => {
+                            bucket.clear();
+                            None
+                        }
+                        "keys" => {
+                            let keys: Vec<&String> = bucket.keys().collect();
+                            serde_json::to_string(&keys).ok()
+                        }
+                        _ => None,
+                    };
+                }
+
                 let origin = st_c
                     .lock()
                     .ok()
@@ -708,7 +745,141 @@ fn install_native_bindings(
             },
         )
         .map_err(|e| e.to_string())?;
-        globals.set("__papz_ls_op", f).map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_storage_op", f)
+            .map_err(|e| e.to_string())?;
+    }
+
+    // 6b. History API (`pushState`, `replaceState`, `go`), URL resolution, and `<form>` entry serialization
+    {
+        let st_c = Arc::clone(doc_state);
+        let f_hist = Function::new(
+            ctx.clone(),
+            move |op: String, arg1: String, arg2: String| -> String {
+                let Ok(mut st) = st_c.lock() else {
+                    return "ERR:InvalidStateError".to_string();
+                };
+                match op.as_str() {
+                    "push" | "replace" => {
+                        let cur_origin = extract_origin(&st.url);
+                        let next_url = if arg2.is_empty() {
+                            st.url.clone()
+                        } else {
+                            resolve_url(&st.url, &arg2)
+                        };
+                        let next_origin = extract_origin(&next_url);
+                        if st.url != "about:blank" && cur_origin != next_origin {
+                            return "ERR:SecurityError: cross-origin history state URL".to_string();
+                        }
+                        let state_json = if arg1.is_empty() {
+                            "null".to_string()
+                        } else {
+                            arg1
+                        };
+                        let epoch = st.current_doc_epoch;
+                        st.url = next_url.clone();
+                        let cur_idx = st.history_idx;
+                        if op == "push" {
+                            let keep = cur_idx + 1;
+                            st.history.truncate(keep);
+                            st.history.push(crate::HistoryEntry {
+                                url: next_url,
+                                state_json,
+                                doc_epoch: epoch,
+                            });
+                            st.history_idx = st.history.len() - 1;
+                        } else if let Some(cur) = st.history.get_mut(cur_idx) {
+                            cur.url = next_url;
+                            cur.state_json = state_json;
+                        }
+                        "OK".to_string()
+                    }
+                    "go" => {
+                        let delta: isize = arg1.parse().unwrap_or(0);
+                        if delta == 0 {
+                            let cur_url = st.url.clone();
+                            st.pending_history_nav_url = Some(cur_url);
+                            return json!({ "moved": true, "sameDoc": false, "state": null })
+                                .to_string();
+                        }
+                        let target = (st.history_idx as isize) + delta;
+                        if target < 0 || (target as usize) >= st.history.len() {
+                            return json!({ "moved": false, "sameDoc": false, "state": null })
+                                .to_string();
+                        }
+                        let idx = target as usize;
+                        st.history_idx = idx;
+                        let entry = st.history[idx].clone();
+                        let same = entry.doc_epoch == st.current_doc_epoch;
+                        if same {
+                            st.url = entry.url;
+                            let parsed_state: Value =
+                                serde_json::from_str(&entry.state_json).unwrap_or(Value::Null);
+                            json!({ "moved": true, "sameDoc": true, "state": parsed_state })
+                                .to_string()
+                        } else {
+                            st.pending_history_nav_url = Some(entry.url);
+                            json!({ "moved": true, "sameDoc": false, "state": null }).to_string()
+                        }
+                    }
+                    _ => "ERR:Unsupported".to_string(),
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_history_op", f_hist)
+            .map_err(|e| e.to_string())?;
+
+        let st_url = Arc::clone(doc_state);
+        let f_url = Function::new(
+            ctx.clone(),
+            move |raw: String, base_opt: String| -> String {
+                let base = if base_opt.is_empty() {
+                    st_url
+                        .lock()
+                        .ok()
+                        .map(|s| s.url.clone())
+                        .unwrap_or_else(|| "http://localhost/".into())
+                } else {
+                    base_opt
+                };
+                resolve_url(&base, &raw)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_resolve_url", f_url)
+            .map_err(|e| e.to_string())?;
+
+        let st_form = Arc::clone(doc_state);
+        let f_entries = Function::new(
+            ctx.clone(),
+            move |form_nid: u32, submitter_nid: u32| -> String {
+                let Ok(st) = st_form.lock() else {
+                    return "[]".to_string();
+                };
+                let sub = (submitter_nid != NONE_ID).then_some(submitter_nid);
+                let pairs = st.dom.collect_form_entries(form_nid, sub);
+                serde_json::to_string(&pairs).unwrap_or_else(|_| "[]".into())
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_form_entries", f_entries)
+            .map_err(|e| e.to_string())?;
+
+        let st_qsub = Arc::clone(doc_state);
+        let f_qsub = Function::new(ctx.clone(), move |form_nid: u32, submitter_nid: u32| {
+            if let Ok(mut st) = st_qsub.lock() {
+                let sub = (submitter_nid != NONE_ID).then_some(submitter_nid);
+                st.pending_form_submit = Some((form_nid, sub));
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_queue_form_submit", f_qsub)
+            .map_err(|e| e.to_string())?;
     }
 
     // 7. `@media` query evaluator (`window.matchMedia`)
@@ -1061,11 +1232,11 @@ const DOM_BRIDGE_JS: &str = r#"
         }
         const inlineProp = node['on' + ev.type];
         if (typeof inlineProp === 'function') {
-          inlineProp.call(node, ev);
-        } else if (node.__nid && ev.type === 'click') {
-          const inlineCode = node.getAttribute && node.getAttribute('onclick');
+          if (inlineProp.call(node, ev) === false) ev.preventDefault();
+        } else if (node.__nid && (ev.type === 'click' || ev.type === 'submit' || ev.type === 'input' || ev.type === 'change')) {
+          const inlineCode = node.getAttribute && node.getAttribute('on' + ev.type);
           if (inlineCode) {
-            (new Function('event', inlineCode)).call(node, ev);
+            if ((new Function('event', inlineCode)).call(node, ev) === false) ev.preventDefault();
           }
         }
         if (ev.__stopped) break;
@@ -1092,6 +1263,24 @@ const DOM_BRIDGE_JS: &str = r#"
   };
   globalThis.CustomEvent = class CustomEvent extends globalThis.Event {
     constructor(type, opts = {}) { super(type, opts); this.detail = opts.detail ?? null; }
+    initCustomEvent(type, bubbles, cancelable, detail) {
+      this.type = String(type);
+      this.bubbles = Boolean(bubbles);
+      this.cancelable = Boolean(cancelable);
+      this.detail = detail ?? null;
+    }
+  };
+  globalThis.PopStateEvent = class PopStateEvent extends globalThis.Event {
+    constructor(type, opts = {}) {
+      super(type, { bubbles: opts.bubbles ?? false, cancelable: opts.cancelable ?? false });
+      this.state = opts.state ?? null;
+    }
+  };
+  globalThis.SubmitEvent = class SubmitEvent extends globalThis.Event {
+    constructor(type, opts = {}) {
+      super(type, { bubbles: opts.bubbles ?? true, cancelable: opts.cancelable ?? true });
+      this.submitter = opts.submitter ?? null;
+    }
   };
   globalThis.MouseEvent = class MouseEvent extends globalThis.Event {
     constructor(type, opts = {}) {
@@ -1160,6 +1349,22 @@ const DOM_BRIDGE_JS: &str = r#"
       get name() { return this.getAttribute('name') || ''; }
       get href() { return this.getAttribute('href') || ''; }
       set href(v) { this.setAttribute('href', v); }
+      get action() { return this.getAttribute('action') || meta.url || ''; }
+      set action(v) { this.setAttribute('action', v); }
+      get method() { return (this.getAttribute('method') || 'get').toLowerCase(); }
+      set method(v) { this.setAttribute('method', v); }
+      get elements() { return this.querySelectorAll('input, select, textarea, button'); }
+      submit() {
+        if (this.tagName === 'FORM') __papz_queue_form_submit(this.__nid, 0xFFFFFFFF);
+      }
+      requestSubmit(submitter = null) {
+        if (this.tagName !== 'FORM') return;
+        const ev = new globalThis.SubmitEvent('submit', { bubbles: true, cancelable: true, submitter });
+        if (this.dispatchEvent(ev)) {
+          const subId = (submitter && submitter.__nid !== undefined) ? submitter.__nid : 0xFFFFFFFF;
+          __papz_queue_form_submit(this.__nid, subId);
+        }
+      }
       get disabled() { return this.hasAttribute('disabled'); }
       set disabled(v) { if (v) this.setAttribute('disabled', ''); else this.removeAttribute('disabled'); }
       get hidden() { return this.hasAttribute('hidden'); }
@@ -1433,38 +1638,197 @@ const DOM_BRIDGE_JS: &str = r#"
     toJSON() { return Object.fromEntries(this._m); }
   };
 
+  const parseUrlComponents = (fullHref) => {
+    const raw = String(fullHref || '');
+    const m = raw.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/);
+    if (!m) {
+      return {
+        href: raw, origin: 'null', protocol: raw.split(':')[0] ? raw.split(':')[0] + ':' : '',
+        host: '', hostname: '', port: '', pathname: raw, search: '', hash: '',
+      };
+    }
+    const protocol = m[1].toLowerCase() + ':';
+    const authority = m[2];
+    let hostname = authority;
+    let port = '';
+    if (authority.startsWith('[')) {
+      const closeIdx = authority.indexOf(']');
+      hostname = closeIdx >= 0 ? authority.slice(0, closeIdx + 1) : authority;
+      if (closeIdx >= 0 && authority[closeIdx + 1] === ':') port = authority.slice(closeIdx + 2);
+    } else {
+      const colonIdx = authority.indexOf(':');
+      if (colonIdx >= 0) { hostname = authority.slice(0, colonIdx); port = authority.slice(colonIdx + 1); }
+    }
+    if ((protocol === 'http:' && port === '80') || (protocol === 'https:' && port === '443')) port = '';
+    const host = port ? `${hostname}:${port}` : hostname;
+    const pathname = m[3] || '/';
+    const search = (m[4] && m[4] !== '?') ? m[4] : '';
+    const hash = (m[5] && m[5] !== '#') ? m[5] : '';
+    const origin = (protocol === 'http:' || protocol === 'https:' || protocol === 'ws:' || protocol === 'wss:')
+      ? `${protocol}//${host}` : 'null';
+    return {
+      href: `${protocol}//${host}${pathname}${search}${hash}`,
+      origin, protocol, host, hostname, port, pathname, search, hash,
+    };
+  };
+
   globalThis.URLSearchParams = class URLSearchParams {
-    constructor(init = '') {
+    constructor(init = '', onMutate = null) {
       this._p = [];
-      const s = typeof init === 'string' ? init.replace(/^\?/, '') : '';
-      if (s) {
-        for (const pair of s.split('&')) {
-          if (!pair) continue;
-          const [k, v = ''] = pair.split('=');
-          this._p.push([decodeURIComponent(k.replace(/\+/g, ' ')), decodeURIComponent(v.replace(/\+/g, ' '))]);
+      this._onMutate = onMutate;
+      if (typeof init === 'string') {
+        const s = init.replace(/^\?/, '');
+        if (s) {
+          for (const pair of s.split('&')) {
+            if (!pair) continue;
+            const eq = pair.indexOf('=');
+            const k = eq >= 0 ? pair.slice(0, eq) : pair;
+            const v = eq >= 0 ? pair.slice(eq + 1) : '';
+            this._p.push([decodeURIComponent(k.replace(/\+/g, ' ')), decodeURIComponent(v.replace(/\+/g, ' '))]);
+          }
         }
+      } else if (Array.isArray(init)) {
+        for (const entry of init) {
+          if (Array.isArray(entry) && entry.length >= 2) this._p.push([String(entry[0]), String(entry[1])]);
+        }
+      } else if (init && typeof init[Symbol.iterator] === 'function') {
+        for (const [k, v] of init) this._p.push([String(k), String(v)]);
       } else if (init && typeof init === 'object') {
         for (const [k, v] of Object.entries(init)) this._p.push([String(k), String(v)]);
       }
     }
+    _sync() { if (typeof this._onMutate === 'function') this._onMutate(this.toString()); }
+    get size() { return this._p.length; }
     get(k) { const hit = this._p.find(e => e[0] === String(k)); return hit ? hit[1] : null; }
-    set(k, v) { this.delete(k); this._p.push([String(k), String(v)]); }
+    getAll(k) { const sk = String(k); return this._p.filter(e => e[0] === sk).map(e => e[1]); }
+    set(k, v) {
+      const sk = String(k), sv = String(v);
+      let replaced = false;
+      this._p = this._p.filter(e => {
+        if (e[0] !== sk) return true;
+        if (!replaced) { e[1] = sv; replaced = true; return true; }
+        return false;
+      });
+      if (!replaced) this._p.push([sk, sv]);
+      this._sync();
+    }
+    append(k, v) { this._p.push([String(k), String(v)]); this._sync(); }
+    has(k) { return this._p.some(e => e[0] === String(k)); }
+    delete(k) { this._p = this._p.filter(e => e[0] !== String(k)); this._sync(); }
+    sort() { this._p.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); this._sync(); }
+    forEach(cb, thisArg) { for (const [k, v] of this._p) cb.call(thisArg, v, k, this); }
+    *keys() { for (const [k] of this._p) yield k; }
+    *values() { for (const [, v] of this._p) yield v; }
+    *entries() { for (const pair of this._p) yield [pair[0], pair[1]]; }
+    [Symbol.iterator]() { return this.entries(); }
+    toString() {
+      return this._p
+        .map(([k, v]) => `${encodeURIComponent(k).replace(/%20/g, '+')}=${encodeURIComponent(v).replace(/%20/g, '+')}`)
+        .join('&');
+    }
+  };
+
+  globalThis.URL = class URL {
+    constructor(input, base) {
+      const baseStr = base !== undefined ? (base instanceof URL ? base.href : String(base)) : (meta.url || 'http://localhost/');
+      const resolved = __papz_resolve_url(String(input), baseStr);
+      if (!resolved || (!resolved.includes('://') && !resolved.startsWith('data:') && !resolved.startsWith('about:'))) {
+        throw new TypeError(`Invalid URL: ${input}`);
+      }
+      this._apply(parseUrlComponents(resolved));
+    }
+    _apply(parts) {
+      this._parts = parts;
+      this.searchParams = new globalThis.URLSearchParams(parts.search, (qs) => {
+        this._parts.search = qs ? `?${qs}` : '';
+        this._rebuildHref();
+      });
+    }
+    _rebuildHref() {
+      const p = this._parts;
+      if (p.host) p.href = `${p.protocol}//${p.host}${p.pathname}${p.search}${p.hash}`;
+    }
+    get href() { return this._parts.href; }
+    set href(v) { this._apply(parseUrlComponents(__papz_resolve_url(String(v), meta.url || 'http://localhost/'))); }
+    get origin() { return this._parts.origin; }
+    get protocol() { return this._parts.protocol; }
+    get host() { return this._parts.host; }
+    get hostname() { return this._parts.hostname; }
+    get port() { return this._parts.port; }
+    get pathname() { return this._parts.pathname; }
+    set pathname(v) { const s = String(v); this._parts.pathname = s.startsWith('/') ? s : '/' + s; this._rebuildHref(); }
+    get search() { return this._parts.search; }
+    set search(v) {
+      const s = String(v || '');
+      this._parts.search = (!s || s === '?') ? '' : (s.startsWith('?') ? s : '?' + s);
+      this.searchParams = new globalThis.URLSearchParams(this._parts.search, (qs) => {
+        this._parts.search = qs ? `?${qs}` : '';
+        this._rebuildHref();
+      });
+      this._rebuildHref();
+    }
+    get hash() { return this._parts.hash; }
+    set hash(v) {
+      const s = String(v || '');
+      this._parts.hash = (!s || s === '#') ? '' : (s.startsWith('#') ? s : '#' + s);
+      this._rebuildHref();
+    }
+    toString() { return this._parts.href; }
+    toJSON() { return this._parts.href; }
+  };
+
+  globalThis.FormData = class FormData {
+    constructor(formEl) {
+      this._p = [];
+      if (formEl && formEl.__nid !== undefined) {
+        const pairs = JSON.parse(__papz_form_entries(formEl.__nid, 0xFFFFFFFF) || '[]');
+        for (const [k, v] of pairs) this._p.push([String(k), String(v)]);
+      }
+    }
     append(k, v) { this._p.push([String(k), String(v)]); }
+    set(k, v) {
+      const sk = String(k), sv = String(v);
+      let replaced = false;
+      this._p = this._p.filter(e => {
+        if (e[0] !== sk) return true;
+        if (!replaced) { e[1] = sv; replaced = true; return true; }
+        return false;
+      });
+      if (!replaced) this._p.push([sk, sv]);
+    }
+    get(k) { const hit = this._p.find(e => e[0] === String(k)); return hit ? hit[1] : null; }
+    getAll(k) { const sk = String(k); return this._p.filter(e => e[0] === sk).map(e => e[1]); }
     has(k) { return this._p.some(e => e[0] === String(k)); }
     delete(k) { this._p = this._p.filter(e => e[0] !== String(k)); }
-    toString() { return this._p.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&'); }
+    forEach(cb, thisArg) { for (const [k, v] of this._p) cb.call(thisArg, v, k, this); }
+    *keys() { for (const [k] of this._p) yield k; }
+    *values() { for (const [, v] of this._p) yield v; }
+    *entries() { for (const pair of this._p) yield [pair[0], pair[1]]; }
+    [Symbol.iterator]() { return this.entries(); }
   };
 
   globalThis.AbortController = class AbortController {
     constructor() { this.signal = { aborted: false }; }
-    abort() { this.signal.aborted = true; }
+    abort() { this.signal = { aborted: true }; }
   };
 
   globalThis.fetch = async (input, init = {}) => {
-    const url = typeof input === 'string' ? input : String(input && input.url || '');
+    const url = (input instanceof globalThis.URL)
+      ? input.href
+      : (typeof input === 'string' ? input : String((input && input.url) || ''));
     const method = String(init.method || 'GET').toUpperCase();
     const hdrs = new globalThis.Headers(init.headers || {});
-    const body = init.body !== undefined && init.body !== null ? String(init.body) : null;
+    let body = null;
+    if (init.body !== undefined && init.body !== null) {
+      if (init.body instanceof globalThis.FormData || init.body instanceof globalThis.URLSearchParams) {
+        body = new globalThis.URLSearchParams(init.body).toString();
+        if (!hdrs.has('content-type')) {
+          hdrs.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
+        }
+      } else {
+        body = String(init.body);
+      }
+    }
     const raw = JSON.parse(__papz_fetch_sync(method, url, JSON.stringify(hdrs.toJSON()), body));
     if (raw.error) throw new Error(raw.error);
     const respHeaders = new globalThis.Headers(raw.headers || {});
@@ -1527,16 +1891,44 @@ const DOM_BRIDGE_JS: &str = r#"
     error: (...a) => __papz_log('error', a.map(String).join(' ')),
   };
 
-  const storageObj = {
-    get length() { return JSON.parse(__papz_ls_op('keys', '', '') || '[]').length; },
-    key(i) { return JSON.parse(__papz_ls_op('keys', '', '') || '[]')[i] ?? null; },
-    getItem(k) { return __papz_ls_op('get', String(k), '') ?? null; },
-    setItem(k, v) { __papz_ls_op('set', String(k), String(v)); },
-    removeItem(k) { __papz_ls_op('remove', String(k), ''); },
-    clear() { __papz_ls_op('clear', '', ''); },
+  const makeWebStorage = (kind) => ({
+    get length() { return JSON.parse(__papz_storage_op(kind, 'keys', '', '') || '[]').length; },
+    key(i) { return JSON.parse(__papz_storage_op(kind, 'keys', '', '') || '[]')[i] ?? null; },
+    getItem(k) { return __papz_storage_op(kind, 'get', String(k), '') ?? null; },
+    setItem(k, v) { __papz_storage_op(kind, 'set', String(k), String(v)); },
+    removeItem(k) { __papz_storage_op(kind, 'remove', String(k), ''); },
+    clear() { __papz_storage_op(kind, 'clear', '', ''); },
+  });
+  globalThis.localStorage = makeWebStorage('local');
+  globalThis.sessionStorage = makeWebStorage('session');
+
+  globalThis.history = {
+    get length() { return meta.historyLen || 1; },
+    get state() { return meta.historyState ?? null; },
+    pushState(state, _unused = '', url) {
+      const sJson = state === undefined ? 'null' : JSON.stringify(state);
+      const uStr = (url === undefined || url === null) ? '' : String(url);
+      const res = __papz_history_op('push', sJson, uStr);
+      if (res && res.startsWith('ERR:')) throw new Error(res.slice(4));
+      globalThis.__papz_refresh_meta();
+    },
+    replaceState(state, _unused = '', url) {
+      const sJson = state === undefined ? 'null' : JSON.stringify(state);
+      const uStr = (url === undefined || url === null) ? '' : String(url);
+      const res = __papz_history_op('replace', sJson, uStr);
+      if (res && res.startsWith('ERR:')) throw new Error(res.slice(4));
+      globalThis.__papz_refresh_meta();
+    },
+    go(delta = 0) {
+      const res = JSON.parse(__papz_history_op('go', String(Number(delta) || 0), '') || '{}');
+      if (res.moved && res.sameDoc) {
+        globalThis.__papz_refresh_meta();
+        globalThis.dispatchEvent(new globalThis.PopStateEvent('popstate', { state: res.state ?? null }));
+      }
+    },
+    back() { this.go(-1); },
+    forward() { this.go(1); },
   };
-  globalThis.localStorage = storageObj;
-  globalThis.sessionStorage = storageObj;
 
   globalThis.matchMedia = (q) => ({
     media: String(q),
@@ -1602,7 +1994,19 @@ const DOM_BRIDGE_JS: &str = r#"
   globalThis.__papz_refresh_meta = () => {
     nodeCache.clear();
     meta = JSON.parse(__papz_doc_meta());
-    globalThis.location = { href: meta.url, origin: meta.origin };
+    const locParts = parseUrlComponents(meta.url);
+    globalThis.location = {
+      href: locParts.href,
+      origin: locParts.origin,
+      protocol: locParts.protocol,
+      host: locParts.host,
+      hostname: locParts.hostname,
+      port: locParts.port,
+      pathname: locParts.pathname,
+      search: locParts.search,
+      hash: locParts.hash,
+      toString() { return locParts.href; },
+    };
     globalThis.innerWidth = meta.vw;
     globalThis.innerHeight = meta.vh;
     const docEl = wrapNode(meta.htmlId);
@@ -1622,6 +2026,21 @@ const DOM_BRIDGE_JS: &str = r#"
   };
 
   globalThis.__papz_dispatch_native = (nid, type, detail) => {
+    if (type === 'popstate') {
+      const ev = new globalThis.PopStateEvent('popstate', { state: detail.state ?? null });
+      globalThis.dispatchEvent(ev);
+      return { dispatched: true, defaultPrevented: ev.defaultPrevented };
+    }
+    if (nid === 0 && type === 'load') {
+      const ev = new globalThis.Event('load', { bubbles: false });
+      globalThis.dispatchEvent(ev);
+      return { dispatched: true, defaultPrevented: ev.defaultPrevented };
+    }
+    if (nid === 0 && type === 'DOMContentLoaded') {
+      const ev = new globalThis.Event('DOMContentLoaded', { bubbles: true });
+      globalThis.document.dispatchEvent(ev);
+      return { dispatched: true, defaultPrevented: ev.defaultPrevented };
+    }
     const el = wrapNode(nid);
     if (!el) return { dispatched: false, defaultPrevented: false };
     let ev;
@@ -1629,6 +2048,9 @@ const DOM_BRIDGE_JS: &str = r#"
       ev = new globalThis.MouseEvent(type, { bubbles: true, clientX: detail.x || 0, clientY: detail.y || 0 });
     } else if (type === 'keydown' || type === 'keyup') {
       ev = new globalThis.KeyboardEvent(type, { bubbles: true, key: detail.key || '' });
+    } else if (type === 'submit') {
+      const sub = detail.submitterId ? wrapNode(detail.submitterId) : null;
+      ev = new globalThis.SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: sub });
     } else {
       ev = new globalThis.Event(type, { bubbles: true });
     }

@@ -15,13 +15,14 @@ mod js_worker;
 use anyhow::{anyhow, Result};
 #[cfg(feature = "quickjs")]
 use js_worker::TabJsWorker;
-use papz_dom::{ArenaDom, TagAtom, NONE_ID};
+use papz_dom::{decode_html_bytes, encode_urlencoded_pairs, ArenaDom, TagAtom, NONE_ID};
 use papz_layout::probe_image_dimensions;
 use papz_paint::{render_selectable_pdf, PaintCommand, TileFramebuffer};
 use papz_style::RgbaColor;
 use papz_wire::{resolve_url, StoredCookie, WireClient, WireClientConfig, WireExchangeRecord};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,6 +35,7 @@ pub struct BuiltinConfig {
     pub js_heap_cap_bytes: usize,
     pub js_stack_cap_bytes: usize,
     pub js_timeout: Duration,
+    pub storage_snapshot_path: Option<PathBuf>,
     pub wire: WireClientConfig,
 }
 
@@ -46,6 +48,7 @@ impl Default for BuiltinConfig {
             js_heap_cap_bytes: 32 * 1024 * 1024,
             js_stack_cap_bytes: 512 * 1024,
             js_timeout: Duration::from_secs(15),
+            storage_snapshot_path: None,
             wire: WireClientConfig::default(),
         }
     }
@@ -60,6 +63,13 @@ pub struct JsEvalResult {
     pub console_logs: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct HistoryEntry {
+    pub(crate) url: String,
+    pub(crate) state_json: String,
+    pub(crate) doc_epoch: u64,
+}
+
 pub(crate) struct TabDocState {
     pub(crate) url: String,
     pub(crate) title: String,
@@ -67,8 +77,12 @@ pub(crate) struct TabDocState {
     pub(crate) viewport_h: u32,
     pub(crate) layout_dirty: bool,
     pub(crate) focused_node: Option<u32>,
-    pub(crate) history: Vec<String>,
+    pub(crate) history: Vec<HistoryEntry>,
     pub(crate) history_idx: usize,
+    pub(crate) current_doc_epoch: u64,
+    pub(crate) session_storage: HashMap<String, HashMap<String, String>>,
+    pub(crate) pending_form_submit: Option<(u32, Option<u32>)>,
+    pub(crate) pending_history_nav_url: Option<String>,
     pub(crate) offline: bool,
     pub(crate) dom: ArenaDom,
     pub(crate) console_logs: Vec<(String, String)>,
@@ -83,8 +97,16 @@ impl TabDocState {
             viewport_h: height,
             layout_dirty: true,
             focused_node: None,
-            history: vec!["about:blank".to_string()],
+            history: vec![HistoryEntry {
+                url: "about:blank".to_string(),
+                state_json: "null".to_string(),
+                doc_epoch: 0,
+            }],
             history_idx: 0,
+            current_doc_epoch: 0,
+            session_storage: HashMap::new(),
+            pending_form_submit: None,
+            pending_history_nav_url: None,
             offline: false,
             dom: ArenaDom::parse_html(
                 "<!doctype html><html><head></head><body></body></html>",
@@ -135,7 +157,11 @@ pub struct BuiltinBrowser {
 impl BuiltinBrowser {
     #[must_use]
     pub fn new(cfg: BuiltinConfig) -> Self {
-        let wire = Arc::new(WireClient::new(cfg.wire.clone()));
+        let base_wire = WireClient::new(cfg.wire.clone());
+        let wire = Arc::new(match cfg.storage_snapshot_path {
+            Some(ref path) => base_wire.with_fsst_disk_cache(path),
+            None => base_wire,
+        });
         Self {
             cfg,
             wire,
@@ -271,13 +297,29 @@ impl BuiltinBrowser {
         (doc.url.clone(), doc.title.clone())
     }
 
-    /// Stage-1 navigation: fetches document over `papz-wire`, builds `u32` Arena DOM,
-    /// loads `<link rel="stylesheet">` & 64-byte `<img>` header dimensions, resets the tab's
-    /// persistent QuickJS-ng worker, and runs `<script src>` + inline `<script>` in document order.
+    /// Stage-1 navigation: fetches document over `papz-wire`, decodes UTF-8 or legacy
+    /// `windows-1252` / `iso-8859-1` charsets into `u32` Arena DOM, loads `<link rel="stylesheet">`
+    /// & 64-byte `<img>` header dimensions, resets the tab's persistent QuickJS-ng worker,
+    /// and runs `<script src>` + inline `<script>` in document order.
     pub async fn navigate(
         &self,
         tab_id: &str,
         url: &str,
+        timeout: Duration,
+    ) -> Result<Option<String>> {
+        self.navigate_with_request(tab_id, "GET", url, &[], None, true, timeout)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn navigate_with_request(
+        &self,
+        tab_id: &str,
+        method: &str,
+        url: &str,
+        extra_headers: &[(String, String)],
+        body: Option<&[u8]>,
+        push_history: bool,
         timeout: Duration,
     ) -> Result<Option<String>> {
         let tab = self
@@ -288,13 +330,17 @@ impl BuiltinBrowser {
             return Ok(Some("net::ERR_INTERNET_DISCONNECTED".to_string()));
         }
 
-        let resp = match self.wire.fetch("GET", url, &[], None, false, timeout).await {
+        let resp = match self
+            .wire
+            .fetch(method, url, extra_headers, body, false, timeout)
+            .await
+        {
             Ok(r) => r,
             Err(e) => return Ok(Some(e.to_string())),
         };
         let final_url = resp.final_url.clone();
-        let html = String::from_utf8_lossy(&resp.body);
-        let mut dom = ArenaDom::parse_html(&html, self.cfg.max_dom_nodes);
+        let mut dom =
+            ArenaDom::parse_html_bytes(&resp.body, &resp.content_type, self.cfg.max_dom_nodes);
 
         // 1. Fetch external `<link rel="stylesheet" href="...">` (bounded to 16 sheets).
         let css_links = dom.stylesheet_links();
@@ -307,8 +353,9 @@ impl BuiltinBrowser {
                 .await
             {
                 if (200..300).contains(&css_resp.status) {
-                    dom.external_stylesheets
-                        .push(String::from_utf8_lossy(&css_resp.body).into_owned());
+                    dom.external_stylesheets.push(
+                        decode_html_bytes(&css_resp.body, &css_resp.content_type).into_owned(),
+                    );
                 }
             }
         }
@@ -342,7 +389,8 @@ impl BuiltinBrowser {
                     .await
                 {
                     if (200..300).contains(&s_resp.status) {
-                        let code = String::from_utf8_lossy(&s_resp.body).into_owned();
+                        let code =
+                            decode_html_bytes(&s_resp.body, &s_resp.content_type).into_owned();
                         if !code.trim().is_empty() {
                             scripts_to_run.push(code);
                         }
@@ -360,22 +408,40 @@ impl BuiltinBrowser {
         {
             let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
             let prev_media = doc.dom.media;
+            doc.current_doc_epoch = doc.current_doc_epoch.wrapping_add(1);
+            let epoch = doc.current_doc_epoch;
             doc.url = final_url.clone();
             doc.title = title;
             dom.media = prev_media;
             doc.dom = dom;
             doc.layout_dirty = true;
             doc.focused_node = None;
-            if doc.history.get(doc.history_idx).map(String::as_str) != Some(final_url.as_str()) {
-                let keep = doc.history_idx + 1;
-                doc.history.truncate(keep);
-                doc.history.push(final_url);
-                doc.history_idx = doc.history.len() - 1;
+            doc.pending_form_submit = None;
+            doc.pending_history_nav_url = None;
+            let cur_idx = doc.history_idx;
+            if push_history {
+                if doc.history.get(cur_idx).map(|e| e.url.as_str()) != Some(final_url.as_str()) {
+                    let keep = cur_idx + 1;
+                    doc.history.truncate(keep);
+                    doc.history.push(HistoryEntry {
+                        url: final_url,
+                        state_json: "null".to_string(),
+                        doc_epoch: epoch,
+                    });
+                    doc.history_idx = doc.history.len() - 1;
+                } else if let Some(cur) = doc.history.get_mut(cur_idx) {
+                    cur.doc_epoch = epoch;
+                    cur.state_json = "null".to_string();
+                }
+            } else if let Some(cur) = doc.history.get_mut(cur_idx) {
+                cur.doc_epoch = epoch;
             }
         }
 
         for script in scripts_to_run {
-            let _ = self.evaluate_js(tab_id, &script, self.cfg.js_timeout).await;
+            let _ = self
+                .evaluate_js_raw(tab_id, &script, self.cfg.js_timeout)
+                .await;
         }
         let _ = self
             .dispatch_dom_event_if_worker_active(tab_id, 0, "DOMContentLoaded", "{}")
@@ -383,6 +449,7 @@ impl BuiltinBrowser {
         let _ = self
             .dispatch_dom_event_if_worker_active(tab_id, 0, "load", "{}")
             .await;
+        self.drain_pending_js_navigations(tab_id, timeout).await?;
         Ok(None)
     }
 
@@ -390,15 +457,30 @@ impl BuiltinBrowser {
         let Some(tab) = self.get_tab(tab_id) else {
             return Ok(false);
         };
-        let target_url = {
+        let (same_doc, target_url, state_json) = {
             let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
             if doc.history_idx == 0 {
                 return Ok(false);
             }
             doc.history_idx -= 1;
-            doc.history[doc.history_idx].clone()
+            let entry = doc.history[doc.history_idx].clone();
+            let same = entry.doc_epoch == doc.current_doc_epoch;
+            if same {
+                doc.url = entry.url.clone();
+            }
+            (same, entry.url, entry.state_json)
         };
-        let _ = self.navigate(tab_id, &target_url, timeout).await?;
+        if same_doc {
+            let detail = format!("{{\"state\":{state_json}}}");
+            let _ = self
+                .dispatch_dom_event_if_worker_active(tab_id, 0, "popstate", &detail)
+                .await;
+            self.drain_pending_js_navigations(tab_id, timeout).await?;
+        } else {
+            let _ = self
+                .navigate_with_request(tab_id, "GET", &target_url, &[], None, false, timeout)
+                .await?;
+        }
         Ok(true)
     }
 
@@ -406,21 +488,137 @@ impl BuiltinBrowser {
         let Some(tab) = self.get_tab(tab_id) else {
             return Ok(false);
         };
-        let target_url = {
+        let (same_doc, target_url, state_json) = {
             let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
             if doc.history_idx + 1 >= doc.history.len() {
                 return Ok(false);
             }
             doc.history_idx += 1;
-            doc.history[doc.history_idx].clone()
+            let entry = doc.history[doc.history_idx].clone();
+            let same = entry.doc_epoch == doc.current_doc_epoch;
+            if same {
+                doc.url = entry.url.clone();
+            }
+            (same, entry.url, entry.state_json)
         };
-        let _ = self.navigate(tab_id, &target_url, timeout).await?;
+        if same_doc {
+            let detail = format!("{{\"state\":{state_json}}}");
+            let _ = self
+                .dispatch_dom_event_if_worker_active(tab_id, 0, "popstate", &detail)
+                .await;
+            self.drain_pending_js_navigations(tab_id, timeout).await?;
+        } else {
+            let _ = self
+                .navigate_with_request(tab_id, "GET", &target_url, &[], None, false, timeout)
+                .await?;
+        }
         Ok(true)
     }
 
     pub async fn reload(&self, tab_id: &str, timeout: Duration) -> Result<()> {
         let (url, _) = self.tab_metadata(tab_id);
-        let _ = self.navigate(tab_id, &url, timeout).await?;
+        let _ = self
+            .navigate_with_request(tab_id, "GET", &url, &[], None, false, timeout)
+            .await?;
+        Ok(())
+    }
+
+    async fn submit_form_native(
+        &self,
+        tab_id: &str,
+        form_id: u32,
+        submitter: Option<u32>,
+        timeout: Duration,
+    ) -> Result<()> {
+        let Some(tab) = self.get_tab(tab_id) else {
+            return Ok(());
+        };
+        let (method, action_base, encoded) = {
+            let doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
+            if doc.dom.slots.get(form_id as usize).map(|s| s.atom) != Some(TagAtom::Form) {
+                return Ok(());
+            }
+            let method = doc
+                .dom
+                .get_attribute(form_id, "method")
+                .unwrap_or_else(|| "GET".to_string())
+                .trim()
+                .to_ascii_uppercase();
+            let raw_action = doc.dom.get_attribute(form_id, "action").unwrap_or_default();
+            let base_no_frag = doc.url.split('#').next().unwrap_or(&doc.url);
+            let resolved_action = if raw_action.trim().is_empty() {
+                base_no_frag.to_string()
+            } else {
+                resolve_url(&doc.url, raw_action.trim())
+            };
+            let pairs = doc.dom.collect_form_entries(form_id, submitter);
+            let encoded = encode_urlencoded_pairs(&pairs);
+            (method, resolved_action, encoded)
+        };
+
+        if method == "POST" {
+            let hdrs = [(
+                "Content-Type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            )];
+            let _ = self
+                .navigate_with_request(
+                    tab_id,
+                    "POST",
+                    &action_base,
+                    &hdrs,
+                    Some(encoded.as_bytes()),
+                    true,
+                    timeout,
+                )
+                .await?;
+        } else {
+            let clean_base = action_base
+                .split('#')
+                .next()
+                .unwrap_or(&action_base)
+                .split('?')
+                .next()
+                .unwrap_or(&action_base);
+            let target_url = if encoded.is_empty() {
+                clean_base.to_string()
+            } else {
+                format!("{clean_base}?{encoded}")
+            };
+            let _ = self
+                .navigate_with_request(tab_id, "GET", &target_url, &[], None, true, timeout)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn drain_pending_js_navigations(&self, tab_id: &str, timeout: Duration) -> Result<()> {
+        let Some(tab) = self.get_tab(tab_id) else {
+            return Ok(());
+        };
+        let (pending_form, pending_hist_url) = {
+            let Ok(mut doc) = tab.doc.lock() else {
+                return Ok(());
+            };
+            (
+                doc.pending_form_submit.take(),
+                doc.pending_history_nav_url.take(),
+            )
+        };
+        if let Some((form_id, submitter)) = pending_form {
+            Box::pin(self.submit_form_native(tab_id, form_id, submitter, timeout)).await?;
+        } else if let Some(target_url) = pending_hist_url {
+            let _ = Box::pin(self.navigate_with_request(
+                tab_id,
+                "GET",
+                &target_url,
+                &[],
+                None,
+                false,
+                timeout,
+            ))
+            .await?;
+        }
         Ok(())
     }
 
@@ -492,6 +690,8 @@ impl BuiltinBrowser {
         let mut hit_node: Option<u32> = None;
         let mut has_inline_onclick = false;
         let mut link_href: Option<String> = None;
+        let mut submit_target: Option<(u32, u32)> = None;
+        let mut has_inline_onsubmit = false;
 
         {
             let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
@@ -523,6 +723,10 @@ impl BuiltinBrowser {
                     }
                 }
                 has_inline_onclick = doc.dom.get_attribute(nid, "onclick").is_some();
+                submit_target = doc.dom.form_submit_target(nid);
+                if let Some((fid, _)) = submit_target {
+                    has_inline_onsubmit = doc.dom.get_attribute(fid, "onsubmit").is_some();
+                }
                 let mut cur = nid;
                 while cur != 0 && cur != NONE_ID {
                     if doc.dom.slots[cur as usize].atom == TagAtom::A {
@@ -553,7 +757,28 @@ impl BuiltinBrowser {
         }
 
         if !default_prevented {
-            if let Some(next_url) = link_href {
+            if let Some((form_id, sub_id)) = submit_target {
+                let sub_detail = json!({ "submitterId": sub_id }).to_string();
+                let submit_prevented = if has_inline_onsubmit {
+                    self.dispatch_dom_event_ensuring_worker(
+                        tab_id,
+                        form_id,
+                        "submit",
+                        &sub_detail,
+                        timeout,
+                    )
+                    .await
+                    .unwrap_or(false)
+                } else {
+                    self.dispatch_dom_event_if_worker_active(tab_id, form_id, "submit", &sub_detail)
+                        .await
+                        .unwrap_or(false)
+                };
+                if !submit_prevented {
+                    self.submit_form_native(tab_id, form_id, Some(sub_id), timeout)
+                        .await?;
+                }
+            } else if let Some(next_url) = link_href {
                 if let Some(js_code) = next_url.strip_prefix("javascript:") {
                     let _ = self.evaluate_js(tab_id, js_code, timeout).await;
                 } else if !next_url.starts_with('#') {
@@ -561,6 +786,7 @@ impl BuiltinBrowser {
                 }
             }
         }
+        self.drain_pending_js_navigations(tab_id, timeout).await?;
         Ok(())
     }
 
@@ -596,32 +822,67 @@ impl BuiltinBrowser {
         let Some(tab) = self.get_tab(tab_id) else {
             return Ok(());
         };
-        let focused = {
+        let (focused, enter_form) = {
             let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
-            if key == "Backspace" {
-                if let Some(nid) = doc.focused_node {
+            let mut form_opt = None;
+            if let Some(nid) = doc.focused_node {
+                if key == "Backspace" {
                     if let Some(val) = doc.dom.form_values.get_mut(&nid) {
                         val.pop();
                         let cloned = val.clone();
                         doc.dom.set_attribute(nid, "value", &cloned);
                     }
+                } else if key == "Enter" && doc.dom.slots[nid as usize].atom == TagAtom::Input {
+                    form_opt = doc
+                        .dom
+                        .enclosing_form(nid)
+                        .map(|fid| (fid, doc.dom.get_attribute(fid, "onsubmit").is_some()));
                 }
             }
-            doc.focused_node
+            (doc.focused_node, form_opt)
         };
+        let mut kd_prevented = false;
         if let Some(nid) = focused {
             let detail = json!({ "key": key }).to_string();
-            let _ = self
+            kd_prevented = self
                 .dispatch_dom_event_if_worker_active(tab_id, nid, "keydown", &detail)
-                .await;
+                .await
+                .unwrap_or(false);
             let _ = self
                 .dispatch_dom_event_if_worker_active(tab_id, nid, "keyup", &detail)
                 .await;
         }
+        if !kd_prevented {
+            if let Some((form_id, has_onsubmit)) = enter_form {
+                let sub_prevented = if has_onsubmit {
+                    self.dispatch_dom_event_ensuring_worker(
+                        tab_id,
+                        form_id,
+                        "submit",
+                        "{}",
+                        self.cfg.js_timeout,
+                    )
+                    .await
+                    .unwrap_or(false)
+                } else {
+                    self.dispatch_dom_event_if_worker_active(tab_id, form_id, "submit", "{}")
+                        .await
+                        .unwrap_or(false)
+                };
+                if !submit_prevented_flag(sub_prevented) {
+                    self.submit_form_native(tab_id, form_id, None, self.cfg.js_timeout)
+                        .await?;
+                }
+            }
+        }
+        self.drain_pending_js_navigations(tab_id, self.cfg.js_timeout)
+            .await?;
         Ok(())
     }
 
     /// Stage-3 on-demand PNG screenshot capture (`0` pixel RAM allocated until called).
+    /// Renders TrueType `glyf` vector outlines when a host `.ttf` font is present, with automatic
+    /// zero-font 5x7 bitmap fallback.
     pub fn capture_png(&self, tab_id: &str) -> Result<Vec<u8>> {
         let (commands, vw, vh) = self.collect_paint_commands(tab_id)?;
         let mut fb = TileFramebuffer::new(vw, vh, RgbaColor::WHITE);
@@ -632,8 +893,8 @@ impl BuiltinBrowser {
             if let Some((bw, bc)) = cmd.border {
                 fb.stroke_rect(cmd.rect, bw, bc);
             }
-            if let Some((ref txt, tc, _size)) = cmd.text {
-                fb.draw_text_line(cmd.rect.x + 4.0, cmd.rect.y + 6.0, txt, tc, 1);
+            if let Some((ref txt, tc, size)) = cmd.text {
+                fb.draw_text_styled(cmd.rect.x + 3.0, cmd.rect.y + 3.0, txt, tc, size, None);
             }
         }
         Ok(fb.encode_png())
@@ -770,6 +1031,17 @@ impl BuiltinBrowser {
         expression: &str,
         timeout: Duration,
     ) -> Result<JsEvalResult> {
+        let res = self.evaluate_js_raw(tab_id, expression, timeout).await?;
+        self.drain_pending_js_navigations(tab_id, timeout).await?;
+        Ok(res)
+    }
+
+    async fn evaluate_js_raw(
+        &self,
+        tab_id: &str,
+        expression: &str,
+        timeout: Duration,
+    ) -> Result<JsEvalResult> {
         #[cfg(feature = "quickjs")]
         {
             let tab = self
@@ -882,6 +1154,11 @@ fn direct_element_text(dom: &ArenaDom, node: u32) -> String {
         }
     }
     parts.join(" ")
+}
+
+#[inline]
+const fn submit_prevented_flag(prevented: bool) -> bool {
+    prevented
 }
 
 #[cfg(test)]

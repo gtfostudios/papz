@@ -1,33 +1,34 @@
 # Benchmarks
 
-All benchmarks compare `papz` (Rust `v0.2.0`) directly against Microsoft's `@playwright/mcp` (Node.js), Node/Puppeteer QA scripts, and full external browser process trees (`chrome-headless-shell`, `Firefox`, `Servo`) on real Linux hardware with verbatim `/proc/<pid>/smaps_rollup` and `/proc/<pid>/status` measurements.
+All benchmarks compare `papz` (Rust `v0.2.1`) directly against Microsoft's `@playwright/mcp` (Node.js), Node/Puppeteer QA scripts, and full external browser process trees (`chrome-headless-shell`, `Firefox`, `Servo`) on real Linux hardware with verbatim `/proc/<pid>/smaps_rollup` and `/proc/<pid>/status` measurements.
 
 ## Test Hardware and Software
 
-- **x86_64 Reference Host (`papz v0.2.0` Built-In Engine):** Intel Core i9-14900K (32 threads, Linux `6.18.58.1-microsoft-standard-WSL2 x86_64`, `14 MiB` stripped single binary including `papz-builtin` + QuickJS-ng + `rustls` + `sqwsh`, `4.45 MiB` idle `Pss` / `6.65 MiB` idle `VmRSS`)
-- **ARM64 Reference Host (Multi-Browser Process Tree & Driver Comparison):** Raspberry Pi 5 (4-core ARM64 Cortex-A76, Linux `7.0.0-1024-raspi aarch64`)
+- **ARM64 Reference Host (Same-Hardware Built-In & Multi-Browser Comparison):** Raspberry Pi 5 (4-core ARM64 Cortex-A76, Linux `7.0.0-1024-raspi aarch64`, `12.07 MiB` stripped `papz v0.2.1` single binary, `5.51 MiB` idle `Pss` / `8.59 MiB` idle `VmRSS` on 16 KiB kernel pages)
+- **x86_64 Reference Host (`papz v0.2.1` Built-In Engine):** Intel Core i9-14900K (32 threads, Linux `6.18.58.1-microsoft-standard-WSL2 x86_64`, `14.47 MiB` stripped single binary, `4.41 MiB` idle `Pss` / `6.69 MiB` idle `VmRSS` on 4 KiB kernel pages)
 - **External Browsers Measured (`aarch64`):** `Google Chrome for Testing 159.0.8154.6` (`chrome-headless-shell`), `Mozilla Firefox 162.0.2`, `Servo 0.9.0-d3c09dcb1`
 
 ## 1. Full-Stack Process-Tree Comparison (`papz` + Browser Engine Combined)
 
 Replacing Node.js eliminated the 132 to 170 MB driver overhead, leaving the external browser process tree itself as 95%+ of total memory, disk, and cold-navigation cost. Compiling `papz-builtin` directly into `papz` eliminates the external browser process tree too.
 
-Measured across `papz` plus all child browser processes (`/proc/<pid>/smaps_rollup` `Pss` physical RAM, `VmRSS`, OS threads, and cumulative CPU time) when navigating to a local HTML5 + CSS Grid/Flexbox + persistent JS page, taking an ARIA snapshot, and capturing a PNG screenshot:
+Measured across `papz` plus all child browser processes (`/proc/<pid>/smaps_rollup` `Pss` physical RAM, `VmRSS`, OS threads, and cumulative CPU time) when navigating to a local HTML5 + CSS Grid/Flexbox + persistent JS (`history.replaceState`) page, taking an ARIA snapshot, and capturing a TrueType `glyf` PNG screenshot:
 
 | Full Stack (`papz` + Engine) | Extra Engine Disk | Cold Nav + Snapshot | Screenshot | Procs / Threads | Total `Pss` (After Snapshot) | Total `Pss` (After Screenshot) | Total CPU Time |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`papz --browser builtin`** (`v0.2.0`, Measured `x86_64`) | **`0 MiB`** (`14 MiB` total `papz`) | **`2.38 ms`** | **`3.58 ms`** | **`1` / `3`** | **`8.14 MiB`** (`10.34 MiB` RSS) | **`8.45 MiB`** (`10.65 MiB` RSS) | **`< 5.0 ms`** |
+| **`papz --browser builtin`** (`v0.2.1`, Measured `aarch64`) | **`0 MiB`** (`12.1 MiB` total `papz`) | **`6.96 ms`** | **`12.12 ms`** | **`1` / `3`** | **`8.18 MiB`** (`12.59 MiB` RSS) | **`8.25 MiB`** (`12.77 MiB` RSS) | **`10.0 ms`** |
+| **`papz --browser builtin`** (`v0.2.1`, Measured `x86_64`) | **`0 MiB`** (`14.5 MiB` total `papz`) | **`2.86 ms`** | **`5.83 ms`** | **`1` / `3`** | **`8.77 MiB`** (`11.05 MiB` RSS) | **`9.89 MiB`** (`12.17 MiB` RSS) | **`< 5.0 ms`** |
 | **`papz --browser chromium`** (`chrome-headless-shell 159`, `aarch64`) | `283 MiB` | `284.27 ms` | `44.59 ms` | `9` / `61` | `220.88 MiB` (`474.83 MiB` RSS) | `226.50 MiB` (`481.59 MiB` RSS) | `430.0 ms` |
 | **`papz --browser servo`** (`Servo 0.9.0`, `aarch64`) | `131 MiB` | `3,128.38 ms` | `40.25 ms` | `2` / `58` | `347.63 MiB` (`354.04 MiB` RSS) | `353.49 MiB` (`359.91 MiB` RSS) | `680.0 ms` |
 | **`papz --browser firefox`** (`Firefox 162.0.2`, `aarch64`) | `308 MiB` | `4,007.99 ms` | `71.32 ms` | `10` / `212` | `532.09 MiB` (`1,040.84 MiB` RSS) | `539.74 MiB` (`1,049.98 MiB` RSS) | `7,990.0 ms` |
 
-### 16-Tab Parallel Multi-Tab Scaling (`papz --browser builtin`, `v0.2.0`)
+### 16-Tab Parallel Multi-Tab Scaling & 12-Viewport SSIM Diffing (`papz --browser builtin`, `v0.2.1`)
 
-Opening **16 concurrent active tabs** inside a single `papz --browser builtin` session (each tab holding its own `u32` Arena DOM, CSS Grid layout, persistent QuickJS-ng ES2023 worker thread, event listeners, and distilled ARIA snapshot):
+Opening **16 concurrent active tabs** inside a single `papz --browser builtin` session (each tab holding its own `u32` Arena DOM, CSS Grid layout, persistent QuickJS-ng ES2023 worker thread, SPA `History` state, and distilled ARIA snapshot):
 
-- **Total time to open, navigate, run JS, and snapshot 16 tabs:** **`48.16 ms`** (`3.01 ms` per tab)
-- **Combined physical RAM (`Pss`) across all 16 active tabs:** **`17.41 MiB Pss`** (`19.61 MiB VmRSS`, `18` OS threads, `30.0 ms` cumulative CPU)
-- **Comparison:** `17.41 MiB Pss` for 16 live `builtin` tabs is **12.7x less physical RAM than a single headless Chromium tab (`220.88 MiB Pss`)** and over **80x less** than a 16-tab Chromium QA pool (`> 1,400 MiB`).
+- **ARM64 Cortex-A76 (`aarch64`, 16 KiB kernel pages):** **`120.25 ms` total** (`7.52 ms` per tab), **`37.35 MiB Pss`** (`41.77 MiB VmRSS`, `18` OS threads, `90.0 ms` cumulative CPU). That is **5.9x less physical RAM across 16 live `builtin` tabs than 1 single headless Chromium tab (`220.88 MiB Pss`)** on the exact same ARM64 host.
+- **Intel Core i9-14900K (`x86_64`, 4 KiB kernel pages):** **`60.39 ms` total** (`3.77 ms` per tab), **`19.93 MiB Pss`** (`22.20 MiB VmRSS`, `18` OS threads, `40.0 ms` cumulative CPU), **11.1x less physical RAM than 1 headless Chromium tab**.
+- **12-Viewport `8x8` SSIM Visual Regression (`papz --browser builtin visual-regression`, 4 routes x 3 viewports):** Captures 12 anti-aliased TrueType `glyf` PNG baselines in **`1.23 s` (`aarch64`) / `1.20 s` (`x86_64`)** and completes full `8x8` SSIM comparison + 12 thermal diff heatmap PNGs + `visual-regression-report.html` in **`1.30 s` (`aarch64`) / `1.29 s` (`x86_64`)**.
 
 *(Honest trade-off: `papz --browser builtin` targets fast headless navigation, DOM/ES2023 scripts, `fetch()`, `WebSocket`, ARIA snapshots, Flexbox/Grid layout and WCAG contrast audits, Set-of-Mark PNG screenshots, and selectable vector PDFs without WebGL/WebGPU 3D rendering, DRM video playback, or background ServiceWorkers. Pages needing full Blink/Gecko APIs run via `--browser chromium|firefox` or `papz relay`.)*
 
@@ -95,7 +96,7 @@ cargo build --release -p papz
 time printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"bench","version":"1"}}}\n' \
   | ./target/release/papz --browser builtin
 
-# Run all 73 workspace unit tests plus HTML5 conformance and built-in integration suites
+# Run all workspace unit tests plus HTML5 conformance and built-in integration suites
 cargo test --workspace --lib --release
 cargo test -p papz --test html5_conformance --test builtin_integration --release
 ```

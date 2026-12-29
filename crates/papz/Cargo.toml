@@ -23,6 +23,7 @@ hex = { version = "0.4", optional = true }
 papz-builtin = { path = "../papz-builtin", default-features = false, optional = true }
 papz-math = { path = "../papz-math" }
 papz-net = { path = "../papz-net" }
+papz-paint = { path = "../papz-paint" }
 papz-sec = { path = "../papz-sec" }
 papz-wire = { path = "../papz-wire" }
 regex = "1"
@@ -39,5 +40,4 @@ toml = "1"
 [dev-dependencies]
 papz-dom = { path = "../papz-dom" }
 papz-layout = { path = "../papz-layout" }
-papz-paint = { path = "../papz-paint" }
 papz-style = { path = "../papz-style" }

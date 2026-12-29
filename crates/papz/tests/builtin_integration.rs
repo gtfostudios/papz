@@ -582,3 +582,398 @@ async fn builtin_engine_persistent_js_fetch_ws_telemetry_audits_and_annotate() {
         .unwrap_or("")
         .contains("Load Items"));
 }
+
+#[tokio::test]
+async fn builtin_engine_multi_route_spa_pushstate_popstate_forms_fsst_storage_and_cp1252() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                if path == "/legacy-cp1252" {
+                    // Raw Windows-1252 bytes: 0x80 = '€', 0xE9 = 'é'
+                    let raw: &[u8] = b"<!doctype html><html><head><title>Caf\xE9 \x8099</title></head><body><h1>Caf\xE9 \x8099</h1></body></html>";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=iso-8859-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        raw.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(raw).await;
+                    return;
+                }
+
+                if path == "/api/echo-form" && method == "POST" {
+                    let reply = format!(r#"{{"received":"{req_body}"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                if path.starts_with("/classic-result") {
+                    let html = format!(
+                        "<!doctype html><html><head><title>Classic Post</title></head><body><h1>Posted:{req_body}</h1></body></html>"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let spa_html = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>SPA Router</title></head>
+<body>
+  <main>
+    <h1 id="view-title">Home View</h1>
+    <p id="route-meta">/</p>
+    <p id="form-echo">none</p>
+    <p id="custom-ev">waiting</p>
+    <button id="nav-settings">Settings</button>
+    <button id="nav-billing">Billing</button>
+    <form id="spa-form" action="/api/echo-form" method="post">
+      <label for="plan-in">Plan</label>
+      <input id="plan-in" name="plan" value="enterprise" />
+      <input type="checkbox" name="annual" value="true" checked />
+      <button id="spa-submit" type="submit">Save Plan</button>
+    </form>
+    <form id="classic-form" action="/classic-result" method="post">
+      <input name="ticket" value="T-900" />
+      <button id="classic-submit" type="submit">Send Classic</button>
+    </form>
+  </main>
+  <script>
+    const renderRoute = (state) => {
+      const u = new URL(window.location.href);
+      const tab = u.searchParams.get('tab') || 'overview';
+      document.getElementById('route-meta').textContent = u.pathname + '|tab=' + tab + '|state=' + (state && state.section || 'root');
+      if (u.pathname === '/settings') document.getElementById('view-title').textContent = 'Settings View';
+      else if (u.pathname === '/billing') document.getElementById('view-title').textContent = 'Billing View';
+      else document.getElementById('view-title').textContent = 'Home View';
+    };
+    window.addEventListener('popstate', (ev) => renderRoute(ev.state));
+    window.addEventListener('spa:notify', (ev) => {
+      document.getElementById('custom-ev').textContent = 'custom:' + ev.detail.msg;
+    });
+    document.getElementById('nav-settings').addEventListener('click', () => {
+      history.pushState({ section: 'sec-settings' }, '', '/settings?tab=security');
+      renderRoute(history.state);
+      window.dispatchEvent(new CustomEvent('spa:notify', { detail: { msg: 'entered-settings' } }));
+    });
+    document.getElementById('nav-billing').addEventListener('click', () => {
+      history.pushState({ section: 'sec-billing' }, '', '/billing?tab=invoices');
+      renderRoute(history.state);
+    });
+    document.getElementById('spa-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      fd.append('origin_path', window.location.pathname);
+      const resp = await fetch('/api/echo-form', { method: 'POST', body: fd });
+      const data = await resp.json();
+      document.getElementById('form-echo').textContent = data.received;
+      localStorage.setItem('persisted_plan', fd.get('plan'));
+      sessionStorage.setItem('ephemeral_tab_note', 'tab-1-only');
+    });
+  </script>
+</body>
+</html>"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{spa_html}",
+                    spa_html.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let out_dir = tempfile::tempdir().expect("tempdir");
+    let fsst_path = out_dir.path().join("ls_cache.fsst");
+    let out_dir_toml = out_dir.path().to_string_lossy().replace('\\', "/");
+    let fsst_toml = fsst_path.to_string_lossy().replace('\\', "/");
+
+    let mut toml_file = tempfile::NamedTempFile::new().expect("toml");
+    writeln!(
+        toml_file,
+        r#"
+mode = "classic"
+capabilities = ["storage", "testing"]
+output_dir = "{out_dir_toml}"
+
+[browser]
+engine = "builtin"
+
+[builtin]
+storage_snapshot_path = "{fsst_toml}"
+"#
+    )
+    .expect("write toml");
+
+    let cli = CliArgs::parse_from(["papz", "--config", toml_file.path().to_str().expect("path")]);
+    let cfg = ResolvedConfig::from_cli(&cli).expect("resolve toml");
+    let reg = ToolRegistry::for_config(&cfg);
+    let ctx = Arc::new(Mutex::new(BrowserContextManager::new(cfg)));
+
+    // 1. Navigate to SPA root (`/`), click `#nav-settings` -> `pushState('/settings?tab=security')` + `CustomEvent`, then `#nav-billing` -> `pushState('/billing?tab=invoices')`!
+    let base = format!("http://127.0.0.1:{port}/");
+    let _ = rpc_call(
+        &ctx,
+        &reg,
+        1,
+        "tools/call",
+        json!({ "name": "browser_navigate", "arguments": { "url": base } }),
+    )
+    .await;
+
+    let c1 = rpc_call(
+        &ctx,
+        &reg,
+        2,
+        "tools/call",
+        json!({ "name": "browser_click", "arguments": { "target": "#nav-settings" } }),
+    )
+    .await;
+    let c1_txt = c1["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(c1_txt.contains("Settings View"), "c1: {c1_txt}");
+    assert!(c1_txt.contains("/settings|tab=security|state=sec-settings"));
+    assert!(c1_txt.contains("custom:entered-settings"));
+
+    let c2 = rpc_call(
+        &ctx,
+        &reg,
+        3,
+        "tools/call",
+        json!({ "name": "browser_click", "arguments": { "target": "#nav-billing" } }),
+    )
+    .await;
+    let c2_txt = c2["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(c2_txt.contains("Billing View"), "c2: {c2_txt}");
+    assert!(c2_txt.contains("/billing|tab=invoices|state=sec-billing"));
+
+    // 2. `browser_navigate_back` fires in-document `popstate` (`0` page reload!) back to `/settings`!
+    let back = rpc_call(
+        &ctx,
+        &reg,
+        4,
+        "tools/call",
+        json!({ "name": "browser_navigate_back", "arguments": {} }),
+    )
+    .await;
+    let back_txt = back["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(back_txt.contains("Settings View"), "back: {back_txt}");
+    assert!(back_txt.contains("/settings|tab=security|state=sec-settings"));
+
+    // 3. Submit intercepted SPA `<form>` (`new FormData(ev.target)` + `fetch()` + `FsstDiskCacheBackend` `localStorage` vs per-tab `sessionStorage`)!
+    let sub_spa = rpc_call(
+        &ctx,
+        &reg,
+        5,
+        "tools/call",
+        json!({ "name": "browser_click", "arguments": { "target": "#spa-submit" } }),
+    )
+    .await;
+    let sub_txt = sub_spa["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        sub_txt.contains("plan=enterprise&annual=true&origin_path=%2Fsettings"),
+        "spa form echo: {sub_txt}"
+    );
+    assert!(
+        fsst_path.exists(),
+        "FsstDiskCacheBackend snapshot must exist"
+    );
+
+    // Open second tab to same origin: `localStorage` persists across tabs, `sessionStorage` is isolated!
+    let _ = rpc_call(
+        &ctx,
+        &reg,
+        6,
+        "tools/call",
+        json!({ "name": "browser_tabs", "arguments": { "action": "new" } }),
+    )
+    .await;
+    let _ = rpc_call(
+        &ctx,
+        &reg,
+        7,
+        "tools/call",
+        json!({ "name": "browser_navigate", "arguments": { "url": format!("http://127.0.0.1:{port}/") } }),
+    )
+    .await;
+    let storage_check = rpc_call(
+        &ctx,
+        &reg,
+        8,
+        "tools/call",
+        json!({ "name": "browser_evaluate", "arguments": { "function": "() => localStorage.getItem('persisted_plan') + '|' + String(sessionStorage.getItem('ephemeral_tab_note'))" } }),
+    )
+    .await;
+    assert!(
+        storage_check["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("enterprise|null"),
+        "storage isolation: {storage_check}"
+    );
+
+    // 4. Native non-prevented HTML `<form method="post">` submission!
+    let classic_sub = rpc_call(
+        &ctx,
+        &reg,
+        9,
+        "tools/call",
+        json!({ "name": "browser_click", "arguments": { "target": "#classic-submit" } }),
+    )
+    .await;
+    assert!(
+        classic_sub["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Posted:ticket=T-900"),
+        "classic post: {classic_sub}"
+    );
+
+    // 5. Legacy `charset=iso-8859-1` / `windows-1252` fallback (`Café €99`)!
+    let cp1252_nav = rpc_call(
+        &ctx,
+        &reg,
+        10,
+        "tools/call",
+        json!({ "name": "browser_navigate", "arguments": { "url": format!("http://127.0.0.1:{port}/legacy-cp1252") } }),
+    )
+    .await;
+    assert!(
+        cp1252_nav["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Café €99"),
+        "cp1252: {cp1252_nav}"
+    );
+}
+
+#[tokio::test]
+async fn builtin_engine_visual_regression_baseline_ssim_heatmap_and_html_report() {
+    use papz::qa::{run_qa_command, QaCommand, VisualRegressionArgs};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mutated = Arc::new(AtomicBool::new(false));
+    let mutated_srv = Arc::clone(&mutated);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let m_flag = Arc::clone(&mutated_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let hero_bg = if m_flag.load(Ordering::Relaxed) {
+                    "#dc2626"
+                } else {
+                    "#0f172a"
+                };
+                let html = format!(
+                    "<!doctype html><html><head><meta charset=\"utf-8\"><title>Visual Suite</title>\
+                    <style>body{{margin:0;padding:16px;background:#ffffff;color:#111111}}\
+                    .hero{{width:280px;height:180px;background:{hero_bg};color:#ffffff;padding:16px}}</style></head>\
+                    <body><main><div class=\"hero\"><h1>Visual Baseline</h1></div></main></body></html>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let out_dir = tempfile::tempdir().expect("tempdir");
+    let base_url = format!("http://127.0.0.1:{port}");
+    let cli = CliArgs::parse_from(["papz", "--browser", "builtin"]);
+    let base_cfg = ResolvedConfig::from_cli(&cli).expect("cfg");
+
+    // 1. Capture baseline snapshots (`--update-baseline`).
+    let code_base = run_qa_command(
+        QaCommand::VisualRegression(VisualRegressionArgs {
+            routes: vec!["/".to_string()],
+            base_url: Some(base_url.clone()),
+            out_dir: Some(out_dir.path().to_path_buf()),
+            baseline_dir: None,
+            update_baseline: true,
+            ssim_threshold: 0.99,
+            concurrency: 3,
+            no_auth: true,
+            root: Some(out_dir.path().to_path_buf()),
+            qa_config: None,
+        }),
+        base_cfg.clone(),
+    )
+    .await
+    .expect("baseline run");
+    assert_eq!(code_base, 0);
+    assert!(out_dir.path().join("baseline/root_desktop.png").exists());
+
+    // 2. Identical page passes `8x8` SSIM >= 0.99 and emits HTML report.
+    let code_same = run_qa_command(
+        QaCommand::VisualRegression(VisualRegressionArgs {
+            routes: vec!["/".to_string()],
+            base_url: Some(base_url.clone()),
+            out_dir: Some(out_dir.path().to_path_buf()),
+            baseline_dir: None,
+            update_baseline: false,
+            ssim_threshold: 0.99,
+            concurrency: 3,
+            no_auth: true,
+            root: Some(out_dir.path().to_path_buf()),
+            qa_config: None,
+        }),
+        base_cfg.clone(),
+    )
+    .await
+    .expect("same run");
+    assert_eq!(code_same, 0);
+    assert!(out_dir.path().join("root_desktop_diff.png").exists());
+    assert!(out_dir
+        .path()
+        .join("visual-regression-report.html")
+        .exists());
+
+    // 3. Mutate hero background color -> detected as visual regression (`exit code 1`) with SSIM heatmap!
+    mutated.store(true, Ordering::Relaxed);
+    let code_diff = run_qa_command(
+        QaCommand::VisualRegression(VisualRegressionArgs {
+            routes: vec!["/".to_string()],
+            base_url: Some(base_url),
+            out_dir: Some(out_dir.path().to_path_buf()),
+            baseline_dir: None,
+            update_baseline: false,
+            ssim_threshold: 0.999,
+            concurrency: 3,
+            no_auth: true,
+            root: Some(out_dir.path().to_path_buf()),
+            qa_config: None,
+        }),
+        base_cfg,
+    )
+    .await
+    .expect("diff run");
+    assert_eq!(code_diff, 1);
+    let html_report = std::fs::read_to_string(out_dir.path().join("visual-regression-report.html"))
+        .expect("html");
+    assert!(html_report.contains("DIFF"));
+    assert!(html_report.contains("root_mobile_diff.png"));
+}

@@ -2,9 +2,9 @@
 
 A fast, lightweight Rust browser automation server, zero-copy built-in headless browser, and QA CLI for AI coding agents, giving your agent eyes, clicks, screenshots, video, and UI audits across its built-in Rust engine, Chrome, Firefox, WebKit, and Servo without Node.js or Playwright.
 
-`papz` compiles to a single 14 MB native binary (including its in-process `#![forbid(unsafe_code)]` Rust headless browser and embedded QuickJS-ng ES2023 runtime), starts in 2.3 to 5.7 ms, idles at 4.5 MiB physical `Pss` RAM (`6.6 MiB VmRSS`), renders and snapshots live HTML5 + CSS Grid + JS pages in **2.4 ms** (`8.1 MiB Pss`), and ships 87 MCP tools (plus an opt-in 2-tool Code Mode profile) and 7 terminal QA commands.
+`papz` compiles to a single 12.1 to 14.5 MiB native binary (including its in-process `#![forbid(unsafe_code)]` Rust headless browser and embedded QuickJS-ng ES2023 runtime), starts in 2.0 to 4.2 ms, idles at 4.4 to 5.5 MiB physical `Pss` RAM, renders and snapshots live HTML5 + CSS Grid + JS pages in **2.9 ms on `x86_64` and 7.0 ms on `aarch64`** (`8.2 to 8.8 MiB Pss`), and ships 87 MCP tools (plus an opt-in 2-tool Code Mode profile) and 7 terminal QA commands.
 
-**Current status:** Pre-1.0 (`v0.2.0`) | **License:** [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)
+**Current status:** Pre-1.0 (`v0.2.1`) | **License:** [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)
 
 [Install](INSTALL.md) | [Configuration](CONFIGURATION.md) | [Benchmarks](BENCHMARKS.md) | [Testing](TESTING.md) | [Compatibility](COMPATIBILITY.md) | [Standards](docs/standards/STANDARDS_MATRIX.md) | [Built-In Engine](docs/architecture/BUILTIN_ENGINE.md) | [Security](SECURITY.md) | [Extension](extension/README.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 
@@ -18,7 +18,7 @@ Playwright and `@playwright/mcp` are great tools, and their MCP tool schemas hav
 - **Slow cold starts and noisy snapshots:** Booting Node/V8 burns nearly a second on every handshake, and full-page snapshots dump giant DOM trees into chat after every click.
 - **No safe way to share a logged-in browser:** Either your agent starts logged out in a blank profile, or you expose every open tab in your browser.
 
-We wrote `papz` from scratch in Rust to speak directly to Chrome DevTools Protocol (CDP), W3C WebDriver BiDi, and W3C WebDriver HTTP while keeping the exact same MCP tool names and schemas. In `v0.2.0`, we also compiled a demand-driven, zero-copy Rust headless browser (`--browser builtin`, detailed in [docs/architecture/BUILTIN_ENGINE.md](docs/architecture/BUILTIN_ENGINE.md)) directly into `papz`. Standard agent browsing, persistent ES2023 scripts, `fetch()`, `WebSocket`, ARIA snapshots, CSS Grid/Flexbox layout audits, Set-of-Mark screenshots, and selectable vector PDFs now run in-process in **`8.1 to 8.5 MiB Pss`** (`17.4 MiB Pss` across 16 parallel tabs) with zero external browser download.
+We wrote `papz` from scratch in Rust to speak directly to Chrome DevTools Protocol (CDP), W3C WebDriver BiDi, and W3C WebDriver HTTP while keeping the exact same MCP tool names and schemas. In `v0.2.x`, we also compiled a demand-driven, zero-copy Rust headless browser (`--browser builtin`, detailed in [docs/architecture/BUILTIN_ENGINE.md](docs/architecture/BUILTIN_ENGINE.md)) directly into `papz`. Standard agent browsing, SPA `History.pushState`/`popstate` routing, `FormData` and `<form>` submissions, persistent ES2023 scripts, `fetch()`, `WebSocket`, ARIA snapshots, CSS Grid/Flexbox layout audits, anti-aliased TrueType `glyf` PNG screenshots, `8x8` SSIM visual-regression heatmaps, and selectable vector PDFs now run in-process in **`8.2 to 8.8 MiB Pss`** (`19.9 MiB Pss` on `x86_64` and `37.4 MiB Pss` on `aarch64` across 16 parallel tabs) with zero external browser download.
 
 *(Clean-room note: `papz` is not Playwright and contains zero Playwright, Chromium, or Node.js code.)*
 
@@ -32,12 +32,13 @@ Measured across `papz` plus all child browser processes (`/proc/<pid>/smaps_roll
 
 | Full Stack (`papz` + Engine) | Extra Browser Disk | Cold Nav + Snapshot | Screenshot | Procs / Threads | Total `Pss` (After Snapshot) | Total `Pss` (After Screenshot) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`papz --browser builtin` (`v0.2.0`, in-process Rust)** | **`0 MiB`** (`14 MiB` total `papz`) | **`2.38 ms`** | **`3.58 ms`** | **`1` / `3`** | **`8.14 MiB` (`10.34 MiB` RSS)** | **`8.45 MiB` (`10.65 MiB` RSS)** |
-| **`papz --browser chromium`** (`chrome-headless-shell 159`) | `283 MiB` | `284.27 ms` | `44.59 ms` | `9` / `61` | `220.88 MiB` (`474.83 MiB` RSS) | `226.50 MiB` (`481.59 MiB` RSS) |
-| **`papz --browser servo`** (`Servo 0.9.0`) | `131 MiB` | `3,128.38 ms` | `40.25 ms` | `2` / `58` | `347.63 MiB` (`354.04 MiB` RSS) | `353.49 MiB` (`359.91 MiB` RSS) |
-| **`papz --browser firefox`** (`Firefox 162.0.2`) | `308 MiB` | `4,007.99 ms` | `71.32 ms` | `10` / `212` | `532.09 MiB` (`1,040.84 MiB` RSS) | `539.74 MiB` (`1,049.98 MiB` RSS) |
+| **`papz --browser builtin` (`v0.2.1`, `aarch64` Cortex-A76)** | **`0 MiB`** (`12.1 MiB` total `papz`) | **`6.96 ms`** | **`12.12 ms`** | **`1` / `3`** | **`8.18 MiB` (`12.59 MiB` RSS)** | **`8.25 MiB` (`12.77 MiB` RSS)** |
+| **`papz --browser builtin` (`v0.2.1`, `x86_64` i9-14900K)** | **`0 MiB`** (`14.5 MiB` total `papz`) | **`2.86 ms`** | **`5.83 ms`** | **`1` / `3`** | **`8.77 MiB` (`11.05 MiB` RSS)** | **`9.89 MiB` (`12.17 MiB` RSS)** |
+| **`papz --browser chromium`** (`chrome-headless-shell 159`, `aarch64`) | `283 MiB` | `284.27 ms` | `44.59 ms` | `9` / `61` | `220.88 MiB` (`474.83 MiB` RSS) | `226.50 MiB` (`481.59 MiB` RSS) |
+| **`papz --browser servo`** (`Servo 0.9.0`, `aarch64`) | `131 MiB` | `3,128.38 ms` | `40.25 ms` | `2` / `58` | `347.63 MiB` (`354.04 MiB` RSS) | `353.49 MiB` (`359.91 MiB` RSS) |
+| **`papz --browser firefox`** (`Firefox 162.0.2`, `aarch64`) | `308 MiB` | `4,007.99 ms` | `71.32 ms` | `10` / `212` | `532.09 MiB` (`1,040.84 MiB` RSS) | `539.74 MiB` (`1,049.98 MiB` RSS) |
 
-*(One honest trade-off: `papz --browser builtin` executes HTML5, CSS Cascade/Flexbox/Grid, persistent QuickJS-ng ES2023 scripts, `fetch()`, `WebSocket`, ARIA snapshots, layout/contrast audits, PNG screenshots, and selectable PDF 1.7 streams in `8.1 MiB Pss` (`17.4 MiB Pss` for 16 active tabs), but intentionally omits WebGL/WebGPU 3D canvases, DRM video codecs, and background ServiceWorkers. When a page needs full Blink/Gecko APIs or screencast video, pass `--browser chromium|firefox` or attach via `papz relay`.)*
+*(One honest trade-off: `papz --browser builtin` executes HTML5, CSS Cascade/Flexbox/Grid, persistent QuickJS-ng ES2023 scripts, SPA `History`/`FormData`, pooled HTTP/2 + Happy Eyeballs v2 `fetch()`, `WebSocket`, ARIA snapshots, layout/contrast audits, TrueType `glyf` PNG screenshots, and selectable PDF 1.7 streams in `8.2 MiB Pss` on ARM64 (`27x less RAM` and `40.8x faster` than headless Chromium on the exact same Raspberry Pi 5), but intentionally omits WebGL/WebGPU 3D canvases, DRM video codecs, and background ServiceWorkers. When a page needs full Blink/Gecko APIs or screencast video, pass `--browser chromium|firefox` or attach via `papz relay`.)*
 
 ### 2. MCP Driver Head-to-Head vs. `@playwright/mcp` (`aarch64`, External Chromium 159)
 
@@ -67,7 +68,7 @@ Full methodology, 16-tab scaling numbers, and reproduction commands live in [BEN
 | **Sandboxed Code Mode (`--mode code`)** | Opt-in 2-tool MCP profile (`browser_api_search` + `browser_run_code`) cutting Turn-1 tool schemas by **96.5%** (42.9 KB down to 1.5 KB) and collapsing 15-step QA sweeps into 1 sandboxed QuickJS-ng call. |
 | **TOML v1.1 Configuration** | Explicitly typed `papz.toml` configuration ([CONFIGURATION.md](CONFIGURATION.md), [config/papz.example.toml](config/papz.example.toml)) with 4-tier CLI, env, file, and built-in precedence. |
 | **Traces, HAR, and Video** | Exports DevTools-compatible `.har` files (`builtin` + external), plus Chromium CDP Perfetto traces and optional `ffmpeg` `.mp4`/`.webm` screencasts. |
-| **Standalone Terminal QA CLI** | Run checks directly from your shell (`papz doctor`, `papz shot`, `papz a11y`, `papz visual-regression`, `papz responsive-audit`) without starting an MCP client. |
+| **Standalone Terminal QA CLI** | Run checks directly from your shell (`papz doctor`, `papz shot`, `papz a11y`, `papz visual-regression --update-baseline` with `8x8` SSIM diff heatmaps and HTML reports, `papz responsive-audit`) without starting an MCP client. |
 
 ---
 

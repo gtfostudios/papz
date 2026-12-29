@@ -38,6 +38,7 @@ http_max_response_bytes = 16_777_216
 block_ads_and_trackers = true
 enable_http2 = true
 enable_shared_dictionaries = true  # RFC 9842 dcz / dcb
+# storage_snapshot_path = "/tmp/papz/builtin-localstorage.fsst"  # optional persistent Zstd + FSST+ localStorage snapshot
 
 [security]
 read_only = false
