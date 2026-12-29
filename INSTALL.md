@@ -59,7 +59,22 @@ Add `papz` to your client's `mcp_config.json`:
 }
 ```
 
-To enable sandboxed multi-step ES2023 scripts (`browser_run_code`), include `script` in `--caps`. To lock the agent into read-only inspection on specific domains, add `--read-only --allow-domains example.com,*.example.com`.
+To enable sandboxed multi-step ES2023 scripts (`browser_run_code` and `browser_api_search`) alongside the classic tools, include `script` in `--caps`.
+
+For a **2-tool Code Mode** profile (~450 tokens upfront instead of ~4.5k to 10.5k tokens), pass `--mode code` (or set `PAPZ_MODE=code`, `"mode": "code"` in `papz.config.json`, or `--caps code-only`):
+
+```json
+{
+  "mcpServers": {
+    "papz": {
+      "command": "papz",
+      "args": ["--mode", "code"]
+    }
+  }
+}
+```
+
+To lock the agent into read-only inspection on specific domains, add `--read-only --allow-domains example.com,*.example.com`.
 
 ## Setting Up Chrome Tab Sharing (`papz relay`)
 

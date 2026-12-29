@@ -145,6 +145,7 @@ impl ToolRegistry {
             &recorder::BROWSER_STOP_RECORDING,
             &webmcp::BROWSER_WEBMCP_LIST,
             &webmcp::BROWSER_WEBMCP_CALL,
+            &script::BROWSER_API_SEARCH,
             &script::BROWSER_RUN_CODE,
         ];
         let tools = all

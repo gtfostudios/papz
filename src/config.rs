@@ -21,9 +21,14 @@ pub struct CliArgs {
     #[arg(long)]
     pub config: Option<PathBuf>,
 
-    /// Comma-separated optional capability groups (e.g. "storage,pdf,vision").
+    /// Comma-separated optional capability groups (e.g. "storage,pdf,vision", or "code-only").
     #[arg(long)]
     pub caps: Option<String>,
+
+    /// MCP tool exposure mode: `classic` (default, drop-in @playwright/mcp schemas) or `code`
+    /// (2-tool Code Mode: `browser_api_search` + `browser_run_code`, ~90% fewer turn-1 tokens; overrides PAPZ_MODE).
+    #[arg(long)]
+    pub mode: Option<String>,
 
     /// Target browser engine (`chromium`, `firefox`, `webkit`, `servo`; overrides config & PAPZ_BROWSER).
     #[arg(long)]
@@ -109,6 +114,7 @@ pub struct RawConfigFile {
     pub timeouts: RawTimeouts,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -186,6 +192,7 @@ pub struct ResolvedConfig {
     pub navigation_timeout: Duration,
     pub idle_timeout: Duration,
     pub capabilities: HashSet<String>,
+    pub code_mode: bool,
     pub allow_unrestricted_file_access: bool,
     pub allow_file_urls: bool,
     pub read_only: bool,
@@ -221,6 +228,7 @@ impl Default for ResolvedConfig {
             navigation_timeout: Duration::from_millis(30_000),
             idle_timeout: Duration::from_millis(300_000),
             capabilities,
+            code_mode: false,
             allow_unrestricted_file_access: false,
             allow_file_urls: false,
             read_only: false,
@@ -343,20 +351,50 @@ impl ResolvedConfig {
             cfg.idle_timeout = Duration::from_millis(ms);
         }
 
-        // 4. Merge capability flags from config + CLI `--caps`.
+        // 4. Merge capability flags from config + CLI `--caps` and apply `--mode code`.
+        let mut saw_code_only_cap = false;
         for cap in raw.capabilities {
             let trimmed = cap.trim();
-            if !trimmed.is_empty() {
+            if trimmed.eq_ignore_ascii_case("code-only") {
+                saw_code_only_cap = true;
+            } else if !trimmed.is_empty() {
                 cfg.capabilities.insert(trimmed.to_string());
             }
         }
         if let Some(ref caps_csv) = args.caps {
             for cap in caps_csv.split(',') {
                 let trimmed = cap.trim();
-                if !trimmed.is_empty() {
+                if trimmed.eq_ignore_ascii_case("code-only") {
+                    saw_code_only_cap = true;
+                } else if !trimmed.is_empty() {
                     cfg.capabilities.insert(trimmed.to_string());
                 }
             }
+        }
+        let resolved_mode = args
+            .mode
+            .clone()
+            .or_else(|| std::env::var("PAPZ_MODE").ok())
+            .or_else(|| raw.mode.clone())
+            .unwrap_or_else(|| "classic".to_string());
+        match resolved_mode.trim().to_ascii_lowercase().as_str() {
+            "" | "classic" => {}
+            "code" | "code-mode" | "codemode" => {
+                cfg.code_mode = true;
+            }
+            other => {
+                anyhow::bail!("unsupported --mode '{other}' (expected 'classic' or 'code')");
+            }
+        }
+        if saw_code_only_cap {
+            cfg.code_mode = true;
+        }
+        if cfg.code_mode {
+            // 2-tool Code Mode profile: hides the 33-tool core catalog and exposes only
+            // `browser_api_search` + `browser_run_code` (~500 tokens vs 4.5k-10.5k tokens).
+            cfg.capabilities.clear();
+            cfg.capabilities.insert("script".to_string());
+            cfg.capabilities.insert("code-mode".to_string());
         }
         cfg.allow_unrestricted_file_access = args.allow_unrestricted_file_access;
         cfg.allow_file_urls = args.allow_file_urls;
@@ -995,6 +1033,7 @@ mod tests {
         let cli = CliArgs {
             config: Some(f.path().to_path_buf()),
             caps: Some("storage,pdf".to_string()),
+            mode: None,
             browser: None,
             chromium: None,
             firefox: None,
@@ -1046,6 +1085,30 @@ mod tests {
             cfg2.storage_state,
             Some(PathBuf::from("override-state.json"))
         );
+    }
+
+    #[test]
+    fn resolves_code_mode_profile_and_rejects_unknown_mode() {
+        let cli_code = CliArgs::parse_from(["papz", "--mode", "code"]);
+        let cfg_code = ResolvedConfig::from_cli(&cli_code).expect("code mode");
+        assert!(cfg_code.code_mode);
+        assert!(cfg_code.has_capability("script"));
+        assert!(!cfg_code.has_capability("core"));
+        let reg_code = crate::tools::ToolRegistry::for_config(&cfg_code);
+        assert_eq!(reg_code.list_schemas().len(), 2);
+
+        let cli_cap = CliArgs::parse_from(["papz", "--caps", "code-only"]);
+        let cfg_cap = ResolvedConfig::from_cli(&cli_cap).expect("code-only cap");
+        assert!(cfg_cap.code_mode);
+        assert_eq!(
+            crate::tools::ToolRegistry::for_config(&cfg_cap)
+                .list_schemas()
+                .len(),
+            2
+        );
+
+        let cli_bad = CliArgs::parse_from(["papz", "--mode", "bogus"]);
+        assert!(ResolvedConfig::from_cli(&cli_bad).is_err());
     }
 
     #[test]

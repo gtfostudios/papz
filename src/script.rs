@@ -10,17 +10,26 @@
 //!   `--read-only` tool allowlist and `--allow-domains` navigation allowlist as direct MCP tools.
 //! - Host-side `state` mirror survives timeouts/OOM/errors between `browser_run_code` calls.
 
+#[cfg(feature = "quickjs")]
+use crate::config::Viewport;
 use crate::context::BrowserContextManager;
 #[cfg(feature = "quickjs")]
 use crate::engine::{KeyEvent, KeyEventType, MouseEvent, MouseEventType, ScreenshotRequest};
 #[cfg(feature = "quickjs")]
-use crate::security::check_tool_policy;
+use crate::security::{bounded_regex, check_tool_policy, wrap_untrusted_page_error};
 #[cfg(feature = "quickjs")]
 use crate::snapshot_engine::{
-    capture_snapshot_yaml_engine, resolve_actionable_box_engine, SnapshotOptions,
+    capture_snapshot_yaml_engine, diff_snapshot_yaml, resolve_actionable_box_engine,
+    SnapshotOptions,
 };
 #[cfg(feature = "quickjs")]
+use crate::tools::audit::{run_audit_a11y_json, run_audit_layout_json};
+#[cfg(feature = "quickjs")]
+use crate::tools::devtools::run_annotate_engine;
+#[cfg(feature = "quickjs")]
 use crate::tools::evaluate::wrap_js_expression;
+#[cfg(feature = "quickjs")]
+use crate::tools::keyboard::parse_key_chord;
 #[cfg(feature = "quickjs")]
 use crate::tools::navigate::navigate_current_tab;
 use anyhow::{anyhow, Result};
@@ -356,16 +365,28 @@ fn build_sandbox_script(user_code: &str) -> String {
   globalThis.page = Object.freeze({{
     goto: async (url) => __host("goto", {{ url: String(url) }}),
     snapshot: async (opts) => __host("snapshot", opts || {{}}),
+    snapshotDiff: async (opts) => __host("snapshotDiff", opts || {{}}),
     title: async () => __host("title", {{}}),
     url: async () => __host("url", {{}}),
     text: async (selector) => __host("text", selector ? {{ selector: String(selector) }} : {{}}),
     eval: async (expression) => __host("eval", {{ expression: typeof expression === "function" ? expression.toString() : String(expression) }}),
     click: async (ref) => __host("click", {{ ref: String(ref) }}),
     fill: async (ref, value) => __host("fill", {{ ref: String(ref), value: String(value) }}),
+    pressKey: async (key) => __host("pressKey", {{ key: String(key) }}),
+    selectOption: async (ref, values) => __host("selectOption", {{ ref: String(ref), values: Array.isArray(values) ? values.map(String) : [String(values)] }}),
     scroll: async (deltaX, deltaY) => __host("scroll", {{ deltaX: Number(deltaX || 0), deltaY: Number(deltaY || 0) }}),
     wait: async (ms) => __host("wait", {{ ms: Number(ms || 0) }}),
+    waitFor: async (opts) => __host("waitFor", typeof opts === "string" ? {{ text: opts }} : (opts || {{}})),
+    resize: async (width, height) => __host("resize", {{ width: Number(width), height: Number(height) }}),
+    auditA11y: async (opts) => __host("auditA11y", opts || {{}}),
+    auditLayout: async (opts) => __host("auditLayout", opts || {{}}),
     screenshot: async (opts) => __host("screenshot", opts || {{}}),
+    annotate: async (opts) => __host("annotate", opts || {{}}),
+    tabs: async (action, opts) => __host("tabs", Object.assign({{ action: String(action || "list") }}, opts || {{}})),
+    consoleMessages: async (opts) => __host("consoleMessages", opts || {{}}),
+    networkRequests: async (opts) => __host("networkRequests", opts || {{}}),
     cookies: async (domain) => __host("cookies", domain ? {{ domain: String(domain) }} : {{}}),
+    close: async () => __host("close", {{}}),
   }});
 
   globalThis.__cdp_err = null;
@@ -410,16 +431,26 @@ async fn dispatch_script_op(
             let meta = engine.get_tab_metadata(&sid, cfg.action_timeout).await?;
             Ok(json!({ "url": meta.url, "title": meta.title }))
         }
-        "snapshot" => {
+        "snapshot" | "snapshotDiff" => {
             check_tool_policy(&cfg_snapshot, "browser_snapshot")?;
             let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(ctx).await?;
             let mut snap_opts = SnapshotOptions::default();
             if let Some(max_depth) = args.get("maxDepth").and_then(Value::as_u64) {
                 snap_opts.max_depth = Some((max_depth as usize).clamp(1, 64));
             }
-            let mut yaml =
+            let full_yaml =
                 capture_snapshot_yaml_engine(engine.as_ref(), &sid, &snap_opts, cfg.action_timeout)
                     .await?;
+            let prev =
+                BrowserContextManager::swap_last_snapshot_shared(ctx, full_yaml.clone()).await;
+            let mut yaml = if op == "snapshotDiff" {
+                match prev {
+                    Some(ref p) => diff_snapshot_yaml(p, &full_yaml),
+                    None => full_yaml,
+                }
+            } else {
+                full_yaml
+            };
             if let Some(max_lines) = args.get("maxLines").and_then(Value::as_u64) {
                 let limit = (max_lines as usize).clamp(20, 5000);
                 yaml = yaml.lines().take(limit).collect::<Vec<_>>().join("\n");
@@ -455,7 +486,7 @@ async fn dispatch_script_op(
                 .evaluate(&sid, &expr, false, cfg.action_timeout)
                 .await?;
             if let Some(exc) = out.exception {
-                return Err(anyhow!("page.text failed: {exc}"));
+                return Err(anyhow!("{}", wrap_untrusted_page_error("page.text", &exc)));
             }
             Ok(out.value.unwrap_or(Value::Null))
         }
@@ -471,7 +502,7 @@ async fn dispatch_script_op(
                 .evaluate(&sid, &wrapped, true, cfg.action_timeout)
                 .await?;
             if let Some(exc) = out.exception {
-                return Err(anyhow!("page.eval exception: {exc}"));
+                return Err(anyhow!("{}", wrap_untrusted_page_error("page.eval", &exc)));
             }
             Ok(out.value.unwrap_or(Value::Null))
         }
@@ -716,6 +747,442 @@ async fn dispatch_script_op(
                 })
                 .collect();
             Ok(Value::Array(filtered))
+        }
+        "auditA11y" => {
+            check_tool_policy(&cfg_snapshot, "browser_audit_a11y")?;
+            let contrast = args
+                .get("contrast")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let max_issues = args.get("maxIssues").and_then(Value::as_u64).unwrap_or(30);
+            run_audit_a11y_json(ctx, contrast, max_issues).await
+        }
+        "auditLayout" => {
+            check_tool_policy(&cfg_snapshot, "browser_audit_layout")?;
+            let min_tap = args.get("minTapPx").and_then(Value::as_u64);
+            run_audit_layout_json(ctx, min_tap).await
+        }
+        "annotate" => {
+            check_tool_policy(&cfg_snapshot, "browser_annotate")?;
+            let custom = args.get("annotations").and_then(Value::as_array).cloned();
+            let max_marks = args.get("maxMarks").and_then(Value::as_u64).unwrap_or(50);
+            let keep_overlays = args
+                .get("keepOverlays")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let filename = args.get("filename").and_then(Value::as_str);
+            let out = run_annotate_engine(ctx, custom, max_marks, keep_overlays, filename).await?;
+            Ok(json!({
+                "path": out.path.display().to_string(),
+                "vw": out.vw,
+                "vh": out.vh,
+                "marksCount": out.marks.len(),
+                "marks": out.marks,
+            }))
+        }
+        "waitFor" => {
+            check_tool_policy(&cfg_snapshot, "browser_wait_for")?;
+            let text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let text_gone = args
+                .get("textGone")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            if text.is_none() && text_gone.is_none() {
+                return Err(anyhow!("page.waitFor requires `text` or `textGone`"));
+            }
+            let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(ctx).await?;
+            let wait_ms = args
+                .get("timeoutMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(cfg.action_timeout.as_millis() as u64)
+                .clamp(50, 30_000);
+            let started = Instant::now();
+            let deadline = started + Duration::from_millis(wait_ms);
+            let check_visible = |needle: &str| -> Result<String> {
+                let lit = serde_json::to_string(needle)?;
+                Ok(format!(
+                    "(() => {{ \
+                        const needle = {lit}; \
+                        const checkRoot = (root) => {{ \
+                            if (!root) return false; \
+                            const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); \
+                            let n; \
+                            while ((n = w.nextNode())) {{ \
+                                if (!n.nodeValue || !n.nodeValue.includes(needle)) continue; \
+                                const el = n.parentElement; \
+                                if (!el) continue; \
+                                const tag = el.tagName.toLowerCase(); \
+                                if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template') continue; \
+                                const cs = getComputedStyle(el); \
+                                if (cs.display === 'none' || cs.visibility === 'hidden') continue; \
+                                const r = el.getBoundingClientRect(); \
+                                if (r.width > 0 || r.height > 0) return true; \
+                            }} \
+                            for (const el of root.querySelectorAll('*')) {{ \
+                                if (el.shadowRoot && checkRoot(el.shadowRoot)) return true; \
+                            }} \
+                            return false; \
+                        }}; \
+                        return checkRoot(document.body || document.documentElement); \
+                    }})()"
+                ))
+            };
+            loop {
+                if let Some(needle) = text {
+                    let expr = check_visible(needle)?;
+                    let eval = engine
+                        .evaluate(
+                            &sid,
+                            &expr,
+                            false,
+                            Duration::from_secs(5).min(cfg.action_timeout),
+                        )
+                        .await?;
+                    if eval.value.and_then(|v| v.as_bool()) == Some(true) {
+                        return Ok(json!({
+                            "matched": needle,
+                            "elapsedMs": started.elapsed().as_millis() as u64
+                        }));
+                    }
+                }
+                if let Some(needle) = text_gone {
+                    let expr = check_visible(needle)?;
+                    let eval = engine
+                        .evaluate(
+                            &sid,
+                            &expr,
+                            false,
+                            Duration::from_secs(5).min(cfg.action_timeout),
+                        )
+                        .await?;
+                    if eval.value.and_then(|v| v.as_bool()) != Some(true) {
+                        return Ok(json!({
+                            "matchedGone": needle,
+                            "elapsedMs": started.elapsed().as_millis() as u64
+                        }));
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err(anyhow!("page.waitFor timed out after {wait_ms}ms"));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        "pressKey" => {
+            check_tool_policy(&cfg_snapshot, "browser_press_key")?;
+            let key_str = args
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("page.pressKey requires a key string"))?;
+            let spec = parse_key_chord(key_str)?;
+            let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(ctx).await?;
+            engine
+                .dispatch_key(
+                    &sid,
+                    KeyEvent {
+                        kind: KeyEventType::KeyDown,
+                        key: spec.key.clone(),
+                        code: spec.code.clone(),
+                        text: spec.text.clone(),
+                        windows_vk: spec.windows_vk,
+                        modifiers: spec.modifiers,
+                    },
+                    cfg.action_timeout,
+                )
+                .await?;
+            engine
+                .dispatch_key(
+                    &sid,
+                    KeyEvent {
+                        kind: KeyEventType::KeyUp,
+                        key: spec.key,
+                        code: spec.code,
+                        text: None,
+                        windows_vk: spec.windows_vk,
+                        modifiers: spec.modifiers,
+                    },
+                    cfg.action_timeout,
+                )
+                .await?;
+            Ok(json!({ "key": key_str }))
+        }
+        "selectOption" => {
+            check_tool_policy(&cfg_snapshot, "browser_select_option")?;
+            let target = args
+                .get("ref")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("page.selectOption requires an ARIA ref or selector"))?;
+            let values: Vec<String> = args
+                .get("values")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if values.is_empty() {
+                return Err(anyhow!("page.selectOption requires at least one value"));
+            }
+            let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(ctx).await?;
+            let _ = resolve_actionable_box_engine(
+                engine.as_ref(),
+                &sid,
+                target,
+                true,
+                cfg.action_timeout,
+            )
+            .await?;
+            let target_lit = serde_json::to_string(target)?;
+            let vals_lit = serde_json::to_string(&values)?;
+            let expr = format!(
+                "(() => {{ \
+                    const t = {target_lit}; \
+                    const wanted = new Set({vals_lit}); \
+                    const refs = window.__cdpMcpRefs; \
+                    const el = (refs && refs.get(t)) || (() => {{ try {{ return document.querySelector(t); }} catch (_) {{ return null; }} }})(); \
+                    if (!el || !el.isConnected) return {{ err: 'Element not found: ' + t }}; \
+                    if (el.tagName.toLowerCase() !== 'select') return {{ err: 'Element is not a <select>: ' + el.tagName }}; \
+                    let matched = 0; \
+                    const picked = []; \
+                    for (const opt of Array.from(el.options)) {{ \
+                        const hit = wanted.has(opt.value) || wanted.has((opt.textContent || '').trim()); \
+                        if (el.multiple) {{ \
+                            opt.selected = hit; \
+                            if (hit) {{ matched++; picked.push(opt.value); }} \
+                        }} else if (hit && matched === 0) {{ \
+                            opt.selected = true; \
+                            matched++; \
+                            picked.push(opt.value); \
+                        }} \
+                    }} \
+                    if (matched === 0) return {{ err: 'No matching option found for values: ' + Array.from(wanted).join(', ') }}; \
+                    el.dispatchEvent(new Event('input', {{ bubbles: true }})); \
+                    el.dispatchEvent(new Event('change', {{ bubbles: true }})); \
+                    return {{ ok: true, selected: picked }}; \
+                }})()"
+            );
+            let eval = engine
+                .evaluate(&sid, &expr, false, cfg.action_timeout)
+                .await?;
+            if let Some(exc) = eval.exception {
+                return Err(anyhow!(
+                    "{}",
+                    wrap_untrusted_page_error("page.selectOption", &exc)
+                ));
+            }
+            let val = eval.value.unwrap_or(Value::Null);
+            if let Some(err) = val.get("err").and_then(Value::as_str) {
+                return Err(anyhow!("{err}"));
+            }
+            Ok(json!({ "selected": val.get("selected").cloned().unwrap_or(json!(values)) }))
+        }
+        "resize" => {
+            check_tool_policy(&cfg_snapshot, "browser_resize")?;
+            let w_raw = args
+                .get("width")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| anyhow!("page.resize requires numeric width"))?;
+            let h_raw = args
+                .get("height")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| anyhow!("page.resize requires numeric height"))?;
+            if !(1.0..=16384.0).contains(&w_raw) || !(1.0..=16384.0).contains(&h_raw) {
+                return Err(anyhow!(
+                    "page.resize dimensions must be between 1 and 16384"
+                ));
+            }
+            let width = w_raw.round() as u32;
+            let height = h_raw.round() as u32;
+            {
+                let mut mgr = ctx.lock().await;
+                mgr.config.viewport = Viewport { width, height };
+            }
+            let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(ctx).await?;
+            engine
+                .set_viewport(&sid, width, height, cfg.action_timeout)
+                .await?;
+            Ok(json!({ "width": width, "height": height }))
+        }
+        "tabs" => {
+            check_tool_policy(&cfg_snapshot, "browser_tabs")?;
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+            let index = args
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let url = args.get("url").and_then(Value::as_str);
+            let isolated = args.get("isolatedContext").and_then(Value::as_str);
+            match action {
+                "list" => {
+                    let mut mgr = ctx.lock().await;
+                    let _ = mgr.ensure_ready_engine().await?;
+                    let _ = mgr.sync_active_tab_metadata().await;
+                }
+                "new" | "create" => {
+                    {
+                        let mut mgr = ctx.lock().await;
+                        let _ = mgr.ensure_ready_engine().await?;
+                        mgr.create_tab_in_context("about:blank", isolated).await?;
+                    }
+                    if let Some(raw_url) = url {
+                        if let Some(err_msg) = navigate_current_tab(raw_url, ctx).await? {
+                            return Err(anyhow!("{err_msg}"));
+                        }
+                    }
+                }
+                "select" => {
+                    let idx = index.ok_or_else(|| anyhow!("page.tabs('select') requires index"))?;
+                    let mut mgr = ctx.lock().await;
+                    mgr.select_tab(idx).await?;
+                    let _ = mgr.sync_active_tab_metadata().await;
+                }
+                "close" => {
+                    let mut mgr = ctx.lock().await;
+                    mgr.close_tab(index).await?;
+                    let _ = mgr.sync_active_tab_metadata().await;
+                }
+                other => return Err(anyhow!("unsupported page.tabs action: '{other}'")),
+            }
+            let headers = {
+                let tabs = { ctx.lock().await.shared_tabs.clone() };
+                let st = tabs.lock().await;
+                st.headers()
+            };
+            let list: Vec<Value> = headers
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "index": t.index,
+                        "title": t.title,
+                        "url": t.url,
+                        "current": t.current
+                    })
+                })
+                .collect();
+            Ok(Value::Array(list))
+        }
+        "consoleMessages" => {
+            check_tool_policy(&cfg_snapshot, "browser_console_messages")?;
+            let level = args.get("level").and_then(Value::as_str).unwrap_or("info");
+            let include_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let rank = |lvl: &str| -> u8 {
+                match lvl.to_ascii_lowercase().as_str() {
+                    "error" | "assert" => 0,
+                    "warning" | "warn" => 1,
+                    "info" | "log" | "dir" | "table" | "count" | "timeend" => 2,
+                    _ => 3,
+                }
+            };
+            let max_rank = rank(level);
+            let entries = {
+                let tabs = { ctx.lock().await.shared_tabs.clone() };
+                let st = tabs.lock().await;
+                match st.current() {
+                    Some(tab) => tab
+                        .console
+                        .iter()
+                        .filter(|e| include_all || e.nav_generation == tab.nav_generation)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    None => Vec::new(),
+                }
+            };
+            let total = entries.len();
+            let errors = entries.iter().filter(|e| rank(&e.level) == 0).count();
+            let warnings = entries.iter().filter(|e| rank(&e.level) == 1).count();
+            let messages: Vec<Value> = entries
+                .into_iter()
+                .filter(|e| rank(&e.level) <= max_rank)
+                .map(|e| {
+                    json!({
+                        "level": e.level,
+                        "text": e.text,
+                        "url": e.url,
+                        "line": e.line
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "total": total,
+                "errors": errors,
+                "warnings": warnings,
+                "messages": messages
+            }))
+        }
+        "networkRequests" => {
+            check_tool_policy(&cfg_snapshot, "browser_network_requests")?;
+            let include_static = args
+                .get("static")
+                .or_else(|| args.get("includeStatic"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let include_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let failed_only = args
+                .get("failedOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let filter_re = match args.get("filter").and_then(Value::as_str) {
+                Some(pat) if !pat.is_empty() => Some(bounded_regex(pat, false, false, false)?),
+                _ => None,
+            };
+            let entries = {
+                let tabs = { ctx.lock().await.shared_tabs.clone() };
+                let st = tabs.lock().await;
+                match st.current() {
+                    Some(tab) => tab
+                        .network
+                        .iter()
+                        .filter(|e| include_all || e.nav_generation == tab.nav_generation)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    None => Vec::new(),
+                }
+            };
+            let mut hidden_static = 0usize;
+            let mut requests: Vec<Value> = Vec::new();
+            for e in entries {
+                let is_failed = e.failed_error.is_some() || e.status.is_some_and(|s| s >= 400);
+                let is_dynamic = matches!(
+                    e.resource_type.as_str(),
+                    "Document" | "XHR" | "Fetch" | "WebSocket" | "EventSource"
+                );
+                if !include_static && !is_dynamic && !is_failed {
+                    hidden_static += 1;
+                    continue;
+                }
+                if failed_only && !is_failed {
+                    continue;
+                }
+                if let Some(ref re) = filter_re {
+                    if !re.is_match(&e.url) {
+                        continue;
+                    }
+                }
+                requests.push(json!({
+                    "index": e.index,
+                    "method": e.method,
+                    "status": e.status,
+                    "resourceType": e.resource_type,
+                    "url": e.url,
+                    "failed": is_failed,
+                    "errorText": e.failed_error
+                }));
+            }
+            Ok(json!({
+                "total": requests.len(),
+                "hiddenStatic": hidden_static,
+                "requests": requests
+            }))
+        }
+        "close" => {
+            check_tool_policy(&cfg_snapshot, "browser_close")?;
+            BrowserContextManager::close_browser_shared(ctx).await;
+            Ok(json!({ "closed": true }))
         }
         other => Err(anyhow!("Unknown sandbox host operation: '{other}'")),
     }

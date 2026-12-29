@@ -173,126 +173,131 @@ pub fn format_layout_report(val: &Value) -> String {
     }
 }
 
+/// Shared WCAG 2.1 AA contrast & ARIA audit returning raw JSON for both MCP tool and `page.auditA11y()`.
+pub(crate) async fn run_audit_a11y_json(
+    ctx: &Arc<Mutex<BrowserContextManager>>,
+    check_contrast: bool,
+    max_issues: u64,
+) -> anyhow::Result<Value> {
+    let max_issues = max_issues.clamp(1, 200);
+    let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(ctx).await?;
+    let opts_json = serde_json::to_string(&json!({
+        "contrast": check_contrast,
+        "maxIssues": max_issues,
+    }))?;
+
+    let expr = format!(
+        "((opts) => {{ \
+            const issues = []; \
+            const isVis = (el) => {{ \
+                const r = el.getBoundingClientRect(); \
+                if (r.width === 0 || r.height === 0) return false; \
+                const cs = getComputedStyle(el); \
+                return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.05; \
+            }}; \
+            document.querySelectorAll('button:not([aria-hidden=\"true\"])').forEach((btn, idx) => {{ \
+                if (!isVis(btn)) return; \
+                const name = (btn.textContent || '').trim() || btn.getAttribute('aria-label') || btn.getAttribute('aria-labelledby') || btn.getAttribute('title'); \
+                if (!name) issues.push({{ type: 'BUTTON_NO_NAME', element: '<button id=\"' + (btn.id || '') + '\">', message: 'Button #' + idx + ' has no accessible name.' }}); \
+            }}); \
+            document.querySelectorAll('a[href]:not([aria-hidden=\"true\"])').forEach((a, idx) => {{ \
+                if (!isVis(a)) return; \
+                const imgAlt = a.querySelector('img[alt]')?.getAttribute('alt') || ''; \
+                const name = (a.textContent || '').trim() || a.getAttribute('aria-label') || a.getAttribute('title') || imgAlt.trim(); \
+                if (!name) issues.push({{ type: 'LINK_NO_NAME', element: '<a href=\"' + (a.getAttribute('href') || '').slice(0, 40) + '\">', message: 'Link #' + idx + ' has no accessible name.' }}); \
+            }}); \
+            document.querySelectorAll('input:not([type=\"hidden\"]):not([aria-hidden=\"true\"]), textarea:not([aria-hidden=\"true\"]), select:not([aria-hidden=\"true\"])').forEach((inp, idx) => {{ \
+                if (!isVis(inp)) return; \
+                const hasLbl = inp.id ? !!document.querySelector('label[for=\"' + CSS.escape(inp.id) + '\"]') : false; \
+                const ok = hasLbl || !!inp.closest('label') || !!inp.getAttribute('aria-label') || !!inp.getAttribute('aria-labelledby') || !!inp.getAttribute('placeholder') || !!inp.getAttribute('title'); \
+                if (!ok) issues.push({{ type: 'INPUT_NO_LABEL', element: '<' + inp.tagName.toLowerCase() + ' id=\"' + (inp.id || '') + '\">', message: 'Input #' + idx + ' has no associated label or aria-label.' }}); \
+            }}); \
+            document.querySelectorAll('[role=\"tab\"]').forEach((t, idx) => {{ \
+                if (!t.closest('[role=\"tablist\"]')) issues.push({{ type: 'ORPHAN_TAB', element: '<' + t.tagName.toLowerCase() + ' role=\"tab\">', message: 'Tab #' + idx + ' is outside [role=\"tablist\"].' }}); \
+            }}); \
+            document.querySelectorAll('img').forEach((img, idx) => {{ \
+                if (!img.hasAttribute('alt')) issues.push({{ type: 'IMG_NO_ALT', element: '<img src=\"' + (img.getAttribute('src') || '').slice(0, 40) + '\">', message: 'Image #' + idx + ' is missing alt attribute.' }}); \
+            }}); \
+            let prevLevel = 0; \
+            document.querySelectorAll('h1,h2,h3,h4,h5,h6').forEach((h) => {{ \
+                if (!isVis(h)) return; \
+                const lvl = Number(h.tagName[1]); \
+                if (prevLevel > 0 && lvl > prevLevel + 1) {{ \
+                    issues.push({{ type: 'HEADING_SKIP', element: '<' + h.tagName.toLowerCase() + '>', message: 'Heading jumps from h' + prevLevel + ' to h' + lvl + ' (\"' + (h.textContent || '').trim().slice(0, 40) + '\").' }}); \
+                }} \
+                prevLevel = lvl; \
+            }}); \
+            if (opts.contrast) {{ \
+                const parseRgb = (s) => {{ \
+                    const m = (s || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/); \
+                    if (!m) return null; \
+                    return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1]; \
+                }}; \
+                const lum = ([r, g, b]) => {{ \
+                    const ch = [r, g, b].map(v => {{ const x = v / 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); }}); \
+                    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]; \
+                }}; \
+                const effBg = (el) => {{ \
+                    let cur = el; \
+                    while (cur && cur.nodeType === 1) {{ \
+                        const c = parseRgb(getComputedStyle(cur).backgroundColor); \
+                        if (c && c[3] > 0.1) return c; \
+                        cur = cur.parentElement; \
+                    }} \
+                    return [255, 255, 255, 1]; \
+                }}; \
+                const seen = new Set(); \
+                const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT); \
+                let tn; \
+                while ((tn = walker.nextNode())) {{ \
+                    const txt = (tn.nodeValue || '').trim(); \
+                    if (txt.length < 2) continue; \
+                    const el = tn.parentElement; \
+                    if (!el || seen.has(el) || !isVis(el)) continue; \
+                    const tag = el.tagName.toLowerCase(); \
+                    if (tag === 'script' || tag === 'style' || tag === 'noscript') continue; \
+                    seen.add(el); \
+                    const cs = getComputedStyle(el); \
+                    const fg = parseRgb(cs.color); \
+                    if (!fg || fg[3] < 0.1) continue; \
+                    const bg = effBg(el); \
+                    const l1 = lum(fg), l2 = lum(bg); \
+                    const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); \
+                    const fs = parseFloat(cs.fontSize) || 16; \
+                    const fw = parseInt(cs.fontWeight, 10) || 400; \
+                    const isLarge = fs >= 24 || (fs >= 18.66 && fw >= 700); \
+                    const minRatio = isLarge ? 3.0 : 4.5; \
+                    if (ratio < minRatio) {{ \
+                        issues.push({{ \
+                            type: 'LOW_CONTRAST', \
+                            element: '<' + tag + (el.id ? ' id=\"' + el.id + '\"' : '') + '>', \
+                            message: 'Contrast ' + ratio.toFixed(2) + ':1 < ' + minRatio.toFixed(1) + ':1 on \"' + txt.slice(0, 32) + '\" (fg=' + cs.color + ', bg=rgb(' + bg[0] + ',' + bg[1] + ',' + bg[2] + '))' \
+                        }}); \
+                    }} \
+                }} \
+            }} \
+            return {{ totalIssues: issues.length, issues: issues.slice(0, opts.maxIssues) }}; \
+        }})({opts_json})"
+    );
+
+    let out = engine
+        .evaluate(&sid, &expr, false, cfg.action_timeout)
+        .await?;
+    Ok(out
+        .value
+        .unwrap_or_else(|| json!({ "totalIssues": 0, "issues": [] })))
+}
+
 fn handle_audit_a11y(args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> ToolFuture<'static> {
     Box::pin(async move {
         let check_contrast = args
             .get("contrast")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let max_issues = args
-            .get("maxIssues")
-            .and_then(Value::as_u64)
-            .map(|n| n.clamp(1, 200))
-            .unwrap_or(30);
+        let max_issues = args.get("maxIssues").and_then(Value::as_u64).unwrap_or(30);
         let as_json = args.get("json").and_then(Value::as_bool).unwrap_or(false);
 
-        let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(&ctx).await?;
-        let opts_json = serde_json::to_string(&json!({
-            "contrast": check_contrast,
-            "maxIssues": max_issues,
-        }))?;
-
-        let expr = format!(
-            "((opts) => {{ \
-                const issues = []; \
-                const isVis = (el) => {{ \
-                    const r = el.getBoundingClientRect(); \
-                    if (r.width === 0 || r.height === 0) return false; \
-                    const cs = getComputedStyle(el); \
-                    return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.05; \
-                }}; \
-                document.querySelectorAll('button:not([aria-hidden=\"true\"])').forEach((btn, idx) => {{ \
-                    if (!isVis(btn)) return; \
-                    const name = (btn.textContent || '').trim() || btn.getAttribute('aria-label') || btn.getAttribute('aria-labelledby') || btn.getAttribute('title'); \
-                    if (!name) issues.push({{ type: 'BUTTON_NO_NAME', element: '<button id=\"' + (btn.id || '') + '\">', message: 'Button #' + idx + ' has no accessible name.' }}); \
-                }}); \
-                document.querySelectorAll('a[href]:not([aria-hidden=\"true\"])').forEach((a, idx) => {{ \
-                    if (!isVis(a)) return; \
-                    const imgAlt = a.querySelector('img[alt]')?.getAttribute('alt') || ''; \
-                    const name = (a.textContent || '').trim() || a.getAttribute('aria-label') || a.getAttribute('title') || imgAlt.trim(); \
-                    if (!name) issues.push({{ type: 'LINK_NO_NAME', element: '<a href=\"' + (a.getAttribute('href') || '').slice(0, 40) + '\">', message: 'Link #' + idx + ' has no accessible name.' }}); \
-                }}); \
-                document.querySelectorAll('input:not([type=\"hidden\"]):not([aria-hidden=\"true\"]), textarea:not([aria-hidden=\"true\"]), select:not([aria-hidden=\"true\"])').forEach((inp, idx) => {{ \
-                    if (!isVis(inp)) return; \
-                    const hasLbl = inp.id ? !!document.querySelector('label[for=\"' + CSS.escape(inp.id) + '\"]') : false; \
-                    const ok = hasLbl || !!inp.closest('label') || !!inp.getAttribute('aria-label') || !!inp.getAttribute('aria-labelledby') || !!inp.getAttribute('placeholder') || !!inp.getAttribute('title'); \
-                    if (!ok) issues.push({{ type: 'INPUT_NO_LABEL', element: '<' + inp.tagName.toLowerCase() + ' id=\"' + (inp.id || '') + '\">', message: 'Input #' + idx + ' has no associated label or aria-label.' }}); \
-                }}); \
-                document.querySelectorAll('[role=\"tab\"]').forEach((t, idx) => {{ \
-                    if (!t.closest('[role=\"tablist\"]')) issues.push({{ type: 'ORPHAN_TAB', element: '<' + t.tagName.toLowerCase() + ' role=\"tab\">', message: 'Tab #' + idx + ' is outside [role=\"tablist\"].' }}); \
-                }}); \
-                document.querySelectorAll('img').forEach((img, idx) => {{ \
-                    if (!img.hasAttribute('alt')) issues.push({{ type: 'IMG_NO_ALT', element: '<img src=\"' + (img.getAttribute('src') || '').slice(0, 40) + '\">', message: 'Image #' + idx + ' is missing alt attribute.' }}); \
-                }}); \
-                let prevLevel = 0; \
-                document.querySelectorAll('h1,h2,h3,h4,h5,h6').forEach((h) => {{ \
-                    if (!isVis(h)) return; \
-                    const lvl = Number(h.tagName[1]); \
-                    if (prevLevel > 0 && lvl > prevLevel + 1) {{ \
-                        issues.push({{ type: 'HEADING_SKIP', element: '<' + h.tagName.toLowerCase() + '>', message: 'Heading jumps from h' + prevLevel + ' to h' + lvl + ' (\"' + (h.textContent || '').trim().slice(0, 40) + '\").' }}); \
-                    }} \
-                    prevLevel = lvl; \
-                }}); \
-                if (opts.contrast) {{ \
-                    const parseRgb = (s) => {{ \
-                        const m = (s || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/); \
-                        if (!m) return null; \
-                        return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1]; \
-                    }}; \
-                    const lum = ([r, g, b]) => {{ \
-                        const ch = [r, g, b].map(v => {{ const x = v / 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); }}); \
-                        return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]; \
-                    }}; \
-                    const effBg = (el) => {{ \
-                        let cur = el; \
-                        while (cur && cur.nodeType === 1) {{ \
-                            const c = parseRgb(getComputedStyle(cur).backgroundColor); \
-                            if (c && c[3] > 0.1) return c; \
-                            cur = cur.parentElement; \
-                        }} \
-                        return [255, 255, 255, 1]; \
-                    }}; \
-                    const seen = new Set(); \
-                    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT); \
-                    let tn; \
-                    while ((tn = walker.nextNode())) {{ \
-                        const txt = (tn.nodeValue || '').trim(); \
-                        if (txt.length < 2) continue; \
-                        const el = tn.parentElement; \
-                        if (!el || seen.has(el) || !isVis(el)) continue; \
-                        const tag = el.tagName.toLowerCase(); \
-                        if (tag === 'script' || tag === 'style' || tag === 'noscript') continue; \
-                        seen.add(el); \
-                        const cs = getComputedStyle(el); \
-                        const fg = parseRgb(cs.color); \
-                        if (!fg || fg[3] < 0.1) continue; \
-                        const bg = effBg(el); \
-                        const l1 = lum(fg), l2 = lum(bg); \
-                        const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); \
-                        const fs = parseFloat(cs.fontSize) || 16; \
-                        const fw = parseInt(cs.fontWeight, 10) || 400; \
-                        const isLarge = fs >= 24 || (fs >= 18.66 && fw >= 700); \
-                        const minRatio = isLarge ? 3.0 : 4.5; \
-                        if (ratio < minRatio) {{ \
-                            issues.push({{ \
-                                type: 'LOW_CONTRAST', \
-                                element: '<' + tag + (el.id ? ' id=\"' + el.id + '\"' : '') + '>', \
-                                message: 'Contrast ' + ratio.toFixed(2) + ':1 < ' + minRatio.toFixed(1) + ':1 on \"' + txt.slice(0, 32) + '\" (fg=' + cs.color + ', bg=rgb(' + bg[0] + ',' + bg[1] + ',' + bg[2] + '))' \
-                            }}); \
-                        }} \
-                    }} \
-                }} \
-                return {{ totalIssues: issues.length, issues: issues.slice(0, opts.maxIssues) }}; \
-            }})({opts_json})"
-        );
-
-        let out = engine
-            .evaluate(&sid, &expr, false, cfg.action_timeout)
-            .await?;
-
-        let val = out
-            .value
-            .unwrap_or_else(|| json!({ "totalIssues": 0, "issues": [] }));
+        let val = run_audit_a11y_json(&ctx, check_contrast, max_issues).await?;
         let mut resp = ToolResponse::new();
         if as_json {
             resp.add_result(serde_json::to_string_pretty(&val)?);
@@ -303,77 +308,84 @@ fn handle_audit_a11y(args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> Too
     })
 }
 
+/// Shared responsive layout audit returning raw JSON for both MCP tool and `page.auditLayout()`.
+pub(crate) async fn run_audit_layout_json(
+    ctx: &Arc<Mutex<BrowserContextManager>>,
+    min_tap_override: Option<u64>,
+) -> anyhow::Result<Value> {
+    let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(ctx).await?;
+    let opts_json = serde_json::to_string(&json!({ "minTap": min_tap_override }))?;
+
+    let expr = format!(
+        "((opts) => {{ \
+            const vw = window.innerWidth; \
+            const vh = window.innerHeight; \
+            const minTap = opts.minTap || (vw <= 480 ? 44 : 32); \
+            const overflowPx = Math.max(0, document.documentElement.scrollWidth - vw); \
+            const isVis = (el) => {{ \
+                const r = el.getBoundingClientRect(); \
+                if (r.width === 0 || r.height === 0) return false; \
+                const cs = getComputedStyle(el); \
+                return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.05; \
+            }}; \
+            const lbl = (el) => (el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent || el.tagName).replace(/\\s+/g, ' ').trim().slice(0, 30); \
+            const brokenImages = []; \
+            document.querySelectorAll('img').forEach((img) => {{ \
+                if (img.complete && img.naturalWidth === 0 && (img.getAttribute('src') || '').trim()) {{ \
+                    brokenImages.push(img.getAttribute('src').slice(0, 80)); \
+                }} \
+            }}); \
+            const clippedToolbars = []; \
+            document.querySelectorAll('.ui-button-group,[data-button-group],[role=\"toolbar\"],[data-module-header],header').forEach((g) => {{ \
+                if (!isVis(g)) return; \
+                const r = g.getBoundingClientRect(); \
+                const inScroller = !!g.closest('.overflow-x-auto,.overflow-auto'); \
+                if (g.scrollWidth > g.clientWidth + 2 || (!inScroller && r.right > vw + 1)) {{ \
+                    clippedToolbars.push(lbl(g) + ' (scrollW ' + g.scrollWidth + '>' + g.clientWidth + ', right ' + Math.round(r.right) + '/' + vw + ')'); \
+                }} \
+            }}); \
+            const tableOverflows = []; \
+            document.querySelectorAll('.overflow-x-auto,.overflow-auto').forEach((sc) => {{ \
+                if (!isVis(sc) || !sc.querySelector('table')) return; \
+                const diff = Math.round(sc.scrollWidth - sc.clientWidth); \
+                if (diff > 2) tableOverflows.push((sc.getAttribute('aria-label') || 'table') + ' +' + diff + 'px'); \
+            }}); \
+            const wrappedButtons = []; \
+            document.querySelectorAll('header button, [role=\"toolbar\"] button, .ui-button-group button').forEach((b) => {{ \
+                if (!isVis(b) || !(b.textContent || '').trim()) return; \
+                const w = document.createTreeWalker(b, NodeFilter.SHOW_TEXT); \
+                let n; const tops = new Set(); \
+                while ((n = w.nextNode())) {{ \
+                    if (!n.nodeValue || !n.nodeValue.trim()) continue; \
+                    const rng = document.createRange(); rng.selectNodeContents(n); \
+                    for (const rc of rng.getClientRects()) if (rc.width > 1 && rc.height > 1) tops.add(Math.round(rc.top / 4)); \
+                }} \
+                if (tops.size > 1) wrappedButtons.push(lbl(b) + ' (' + tops.size + ' lines)'); \
+            }}); \
+            const smallTargets = []; \
+            document.querySelectorAll('button,a[href],input:not([type=\"hidden\"]),select').forEach((el) => {{ \
+                if (!isVis(el)) return; \
+                const r = el.getBoundingClientRect(); \
+                if (r.width < minTap && r.height < minTap) smallTargets.push(lbl(el) + ' (' + Math.round(r.width) + 'x' + Math.round(r.height) + ')'); \
+            }}); \
+            return {{ vw, vh, overflowPx, brokenImages, clippedToolbars, tableOverflows, wrappedButtons, smallTargets }}; \
+        }})({opts_json})"
+    );
+
+    let out = engine
+        .evaluate(&sid, &expr, false, cfg.action_timeout)
+        .await?;
+    Ok(out
+        .value
+        .unwrap_or_else(|| json!({ "vw": 0, "vh": 0, "overflowPx": 0 })))
+}
+
 fn handle_audit_layout(args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> ToolFuture<'static> {
     Box::pin(async move {
         let min_tap_override = args.get("minTapPx").and_then(Value::as_u64);
         let as_json = args.get("json").and_then(Value::as_bool).unwrap_or(false);
 
-        let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(&ctx).await?;
-        let opts_json = serde_json::to_string(&json!({ "minTap": min_tap_override }))?;
-
-        let expr = format!(
-            "((opts) => {{ \
-                const vw = window.innerWidth; \
-                const vh = window.innerHeight; \
-                const minTap = opts.minTap || (vw <= 480 ? 44 : 32); \
-                const overflowPx = Math.max(0, document.documentElement.scrollWidth - vw); \
-                const isVis = (el) => {{ \
-                    const r = el.getBoundingClientRect(); \
-                    if (r.width === 0 || r.height === 0) return false; \
-                    const cs = getComputedStyle(el); \
-                    return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.05; \
-                }}; \
-                const lbl = (el) => (el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent || el.tagName).replace(/\\s+/g, ' ').trim().slice(0, 30); \
-                const brokenImages = []; \
-                document.querySelectorAll('img').forEach((img) => {{ \
-                    if (img.complete && img.naturalWidth === 0 && (img.getAttribute('src') || '').trim()) {{ \
-                        brokenImages.push(img.getAttribute('src').slice(0, 80)); \
-                    }} \
-                }}); \
-                const clippedToolbars = []; \
-                document.querySelectorAll('.ui-button-group,[data-button-group],[role=\"toolbar\"],[data-module-header],header').forEach((g) => {{ \
-                    if (!isVis(g)) return; \
-                    const r = g.getBoundingClientRect(); \
-                    const inScroller = !!g.closest('.overflow-x-auto,.overflow-auto'); \
-                    if (g.scrollWidth > g.clientWidth + 2 || (!inScroller && r.right > vw + 1)) {{ \
-                        clippedToolbars.push(lbl(g) + ' (scrollW ' + g.scrollWidth + '>' + g.clientWidth + ', right ' + Math.round(r.right) + '/' + vw + ')'); \
-                    }} \
-                }}); \
-                const tableOverflows = []; \
-                document.querySelectorAll('.overflow-x-auto,.overflow-auto').forEach((sc) => {{ \
-                    if (!isVis(sc) || !sc.querySelector('table')) return; \
-                    const diff = Math.round(sc.scrollWidth - sc.clientWidth); \
-                    if (diff > 2) tableOverflows.push((sc.getAttribute('aria-label') || 'table') + ' +' + diff + 'px'); \
-                }}); \
-                const wrappedButtons = []; \
-                document.querySelectorAll('header button, [role=\"toolbar\"] button, .ui-button-group button').forEach((b) => {{ \
-                    if (!isVis(b) || !(b.textContent || '').trim()) return; \
-                    const w = document.createTreeWalker(b, NodeFilter.SHOW_TEXT); \
-                    let n; const tops = new Set(); \
-                    while ((n = w.nextNode())) {{ \
-                        if (!n.nodeValue || !n.nodeValue.trim()) continue; \
-                        const rng = document.createRange(); rng.selectNodeContents(n); \
-                        for (const rc of rng.getClientRects()) if (rc.width > 1 && rc.height > 1) tops.add(Math.round(rc.top / 4)); \
-                    }} \
-                    if (tops.size > 1) wrappedButtons.push(lbl(b) + ' (' + tops.size + ' lines)'); \
-                }}); \
-                const smallTargets = []; \
-                document.querySelectorAll('button,a[href],input:not([type=\"hidden\"]),select').forEach((el) => {{ \
-                    if (!isVis(el)) return; \
-                    const r = el.getBoundingClientRect(); \
-                    if (r.width < minTap && r.height < minTap) smallTargets.push(lbl(el) + ' (' + Math.round(r.width) + 'x' + Math.round(r.height) + ')'); \
-                }}); \
-                return {{ vw, vh, overflowPx, brokenImages, clippedToolbars, tableOverflows, wrappedButtons, smallTargets }}; \
-            }})({opts_json})"
-        );
-
-        let out = engine
-            .evaluate(&sid, &expr, false, cfg.action_timeout)
-            .await?;
-
-        let val = out
-            .value
-            .unwrap_or_else(|| json!({ "vw": 0, "vh": 0, "overflowPx": 0 }));
+        let val = run_audit_layout_json(&ctx, min_tap_override).await?;
         let mut resp = ToolResponse::new();
         if as_json {
             resp.add_result(serde_json::to_string_pretty(&val)?);

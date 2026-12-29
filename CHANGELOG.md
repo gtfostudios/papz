@@ -4,6 +4,17 @@ All notable changes to `papz` are documented here.
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Opt-in 2-Tool Code Mode Profile (`--mode code` / `--caps code-only` / `PAPZ_MODE=code`):** Exposes only `browser_api_search` and `browser_run_code` in `tools/list` (1,523 bytes vs. 42,907 bytes for the full 87-tool catalog, a 96.5% Turn-1 schema reduction), while preserving full Classic `@playwright/mcp` compatibility as the default (`--mode classic`).
+- **On-Demand API Discovery (`browser_api_search`, `script` capability):** Read-only static catalog search over all 24 `page.*` sandbox methods with keyword and category filtering (`navigation`, `inspect`, `input`, `audit`, `tabs`, `network`) and `--read-only` awareness.
+- **Expanded QuickJS-ng `page.*` Runtime (12 -> 24 async methods):** Added `page.snapshotDiff`, `page.auditA11y`, `page.auditLayout`, `page.annotate`, `page.waitFor`, `page.pressKey`, `page.selectOption`, `page.resize`, `page.tabs`, `page.consoleMessages`, `page.networkRequests`, and `page.close`, backed by shared Rust audit and annotation engines so full multi-viewport QA sweeps execute in 1 MCP round-trip.
+- **Live Integration Suite (`tests/code_mode_integration.rs`):** Verifies the 2-tool `tools/list` payload cap, `browser_api_search` filtering, single-turn 15-step Chromium QA sweep, 8 KB spillback truncation, and untrusted-page exception framing.
+
+### Security
+- **MAESTRO Code Mode Hardening (`src/security.rs`, `src/script.rs`, `src/tools/script.rs`):** Enforced a default 8 KB output cap (`maxBytes`, default `8192`) on `browser_run_code` with safe `outputDir` JSON spillback so large script returns cannot blow up agent context, and added `wrap_untrusted_page_error()` to strip control characters, cap length, and wrap page-originated or script-thrown exceptions in `[UNTRUSTED_PAGE_EXCEPTION ...]` markers to mitigate exception-mediated prompt injection.
+
 ## [0.1.1] (2026-12-26)
 
 ### Added

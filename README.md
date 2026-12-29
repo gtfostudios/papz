@@ -2,7 +2,7 @@
 
 A fast, lightweight Rust browser automation server and QA CLI for AI coding agents, giving your agent eyes, clicks, screenshots, video, and UI audits across Chrome, Firefox, WebKit, and Servo without Node.js or Playwright.
 
-`papz` compiles to a single 6 to 7 MB native binary, starts in 5.7 ms (158x faster than `@playwright/mcp`), idles at 8 MB of RAM, and ships 86 MCP tools plus 7 terminal QA commands.
+`papz` compiles to a single 6 to 7 MB native binary, starts in 5.7 ms (158x faster than `@playwright/mcp`), idles at 8 MB of RAM, and ships 87 MCP tools (plus an opt-in 2-tool Code Mode profile) and 7 terminal QA commands.
 
 **Current status:** Pre-1.0 (`v0.1.1`) | **License:** [MIT](LICENSE)
 
@@ -54,7 +54,7 @@ Full methodology, scenario breakdowns, and reproduction steps live in [BENCHMARK
 | **Visual Set-of-Mark** | `browser_annotate` draws numbered `[1]..[N]` overlays on interactive elements so vision models can click accurately even on headless Linux servers. |
 | **Accessibility and Layout Audits** | `browser_audit_a11y` (WCAG 2.1 AA contrast, ARIA labels, heading order) and `browser_audit_layout` (horizontal overflow, clipped toolbars, broken images, tap targets). |
 | **Safe Chrome Tab Sharing** | Pair the bundled MV3 extension ([extension/README.md](extension/README.md)) with an 8-character one-time code via `papz relay` and share only chosen tabs, with per-tab Read-Only locks enforced on both sides. |
-| **Sandboxed Multi-Step Scripts** | `browser_run_code` (`--caps script`) runs async ES2023 `page.*` loops inside embedded QuickJS-ng with a 32 MiB heap cap, interrupt timeouts, and zero host filesystem or network access. |
+| **Sandboxed Code Mode (`--mode code`)** | Opt-in 2-tool MCP profile (`browser_api_search` + `browser_run_code`) cutting Turn-1 tool schemas by **96.5%** (42.9 KB down to 1.5 KB) and collapsing 15-step QA sweeps into 1 sandboxed QuickJS-ng call (24 async `page.*` methods, 32 MiB heap cap, 8 KB default output cap with file spillback, zero host FS/net). |
 | **Traces, HAR, and Video** | Exports DevTools-compatible `.har` files, Chrome/Perfetto traces with long-task summaries, and optional `ffmpeg` `.mp4`/`.webm` screencasts with click indicators and chapter cards. |
 | **Standalone Terminal QA CLI** | Run checks directly from your shell (`papz doctor`, `papz shot`, `papz a11y`, `papz visual-regression`, `papz responsive-audit`) without starting an MCP client. |
 
@@ -110,6 +110,23 @@ Works with Antigravity, Claude Code, Cursor, VS Code, Windsurf, Zed, or any MCP 
 
 For custom viewports, headless defaults, or domain allowlists, copy [config/papz.example.json](config/papz.example.json) and pass `--config /path/to/papz.config.json`.
 
+### Optional 2-Tool Code Mode (`--mode code`)
+
+Keep Classic mode (default) for full drop-in `@playwright/mcp` tool compatibility, or switch to `--mode code` (or `PAPZ_MODE=code`) to expose only `browser_api_search` and `browser_run_code` (1.5 KB Turn-1 schema instead of 42.9 KB across all 87 tools):
+
+```json
+{
+  "mcpServers": {
+    "papz": {
+      "command": "papz",
+      "args": ["--mode", "code"]
+    }
+  }
+}
+```
+
+See [BENCHMARKS.md](BENCHMARKS.md#classic-mcp-vs-code-mode---mode-code) for Classic vs. Code Mode head-to-head measurements.
+
 ### Share a Logged-In Chrome Tab Safely
 
 ```bash
@@ -136,14 +153,14 @@ papz responsive-audit --browsers=chromium,firefox,webkit,servo --all-viewports /
 
 ## Capability Groups and Testing
 
-`papz` organizes its 86 MCP tools into toggleable capability groups: `core` (33 tools, always enabled), `storage` (17), `devtools` (15), `testing` (7), `vision` (6), `network` (5), `pdf` (1), `config` (1), and `script` (1).
+`papz` organizes its 87 MCP tools into toggleable capability groups: `core` (33 tools, always enabled in Classic mode), `storage` (17), `devtools` (15), `testing` (7), `vision` (6), `network` (5), `script` (2: `browser_api_search` + `browser_run_code`), `pdf` (1), and `config` (1). Passing `--mode code` (or `--caps code-only`) restricts `tools/list` to the 2 `script` tools.
 
 | Verification Layer | Scope | Result |
 | :--- | :--- | :--- |
-| **Upstream Tool Parity** | `@playwright/mcp` 83-tool contract audit | **82 / 83 upstream tools** (1 intentional security refusal) + 4 built-in audit/annotate tools |
-| **Unit Tests** | Config, ARIA distillation, diffing, cookies, HAR, relay auth, security sandbox | **46 / 46 passed** |
-| **Live Browser Integration Suites** | Chromium CDP, Firefox BiDi, WebKit HTTP, Servo, Direct Attach, Relay, QuickJS, Security | **22 / 22 suites passed** |
-| **Static Analysis** | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `gitleaks` | **0 warnings, 0 leaks** |
+| **Upstream Tool Parity** | `@playwright/mcp` 83-tool contract audit | **82 / 83 upstream tools** (1 intentional security refusal) + 5 built-in audit/annotate/Code-Mode tools |
+| **Unit Tests** | Config, ARIA distillation, diffing, cookies, HAR, relay auth, security sandbox, Code Mode framing | **50 / 50 passed** |
+| **Live Browser Integration Suites** | Chromium CDP, Firefox BiDi, WebKit HTTP, Servo, Direct Attach, Relay, QuickJS, Code Mode, Security | **23 / 23 suites passed** |
+| **Static Analysis** | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, secret scanner | **0 warnings, 0 leaks** |
 
 See [COMPATIBILITY.md](COMPATIBILITY.md) for the full tool-by-tool parity matrix and [SECURITY.md](SECURITY.md) for sandbox boundaries, relay authentication, and vulnerability reporting.
 
@@ -151,7 +168,7 @@ See [COMPATIBILITY.md](COMPATIBILITY.md) for the full tool-by-tool parity matrix
 
 ## Help Us Test and Improve It
 
-`papz` is **pre-1.0 (`v0.1.0`)**. If you use browser MCP tools with AI coding agents, try swapping `papz` into your config and let us know where a site, browser version, or MCP client behaves differently than expected.
+`papz` is **pre-1.0 (`v0.1.1`)**. If you use browser MCP tools with AI coding agents, try swapping `papz` into your config and let us know where a site, browser version, or MCP client behaves differently than expected.
 
 When opening an issue, please include:
 

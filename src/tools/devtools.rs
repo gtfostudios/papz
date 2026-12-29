@@ -8,7 +8,6 @@ use crate::snapshot_engine::{capture_snapshot_yaml, extract_target_arg, Snapshot
 use crate::tools::snapshot::sync_tab_state;
 use crate::tools::{ToolDef, ToolFuture};
 use anyhow::{anyhow, Context};
-use base64::Engine as _;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -362,157 +361,168 @@ pub fn parse_breakpoint_location(raw: &str) -> anyhow::Result<(String, Option<u6
     Ok((trimmed.to_string(), None))
 }
 
+pub(crate) struct AnnotateOutcome {
+    pub path: std::path::PathBuf,
+    pub png_bytes: Vec<u8>,
+    pub marks: Vec<Value>,
+    pub vw: u64,
+    pub vh: u64,
+}
+
+/// Shared Set-of-Mark visual annotation helper used by both `browser_annotate` and `page.annotate()`.
+pub(crate) async fn run_annotate_engine(
+    ctx: &Arc<Mutex<BrowserContextManager>>,
+    custom: Option<Vec<Value>>,
+    max_marks: u64,
+    keep_overlays: bool,
+    filename: Option<&str>,
+) -> anyhow::Result<AnnotateOutcome> {
+    let max_marks = max_marks.clamp(1, 200);
+    let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(ctx).await?;
+    let payload = serde_json::to_string(&json!({
+        "custom": custom,
+        "maxMarks": max_marks,
+    }))?;
+
+    // 1. Render Set-of-Mark numbered overlay boxes onto the page.
+    let draw_expr = format!(
+        "((opts) => {{ \
+            const old = document.getElementById('__cdpMcpAnnotateLayer'); \
+            if (old) old.remove(); \
+            const layer = document.createElement('div'); \
+            layer.id = '__cdpMcpAnnotateLayer'; \
+            layer.setAttribute('aria-hidden', 'true'); \
+            layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;'; \
+            const palette = ['#ef4444','#2563eb','#16a34a','#d97706','#9333ea','#0891b2']; \
+            const marks = []; \
+            const addBox = (x, y, w, h, label, color, idx) => {{ \
+                const c = color || palette[(idx - 1) % palette.length]; \
+                const box = document.createElement('div'); \
+                box.style.cssText = 'position:fixed;box-sizing:border-box;left:' + x + 'px;top:' + y + 'px;width:' + Math.max(w, 4) + 'px;height:' + Math.max(h, 4) + 'px;border:2px solid ' + c + ';background:color-mix(in srgb, ' + c + ' 12%, transparent);border-radius:3px;'; \
+                const tag = document.createElement('span'); \
+                tag.textContent = label ? ('[' + idx + '] ' + label) : ('[' + idx + ']'); \
+                tag.style.cssText = 'position:absolute;left:-2px;top:-19px;padding:1px 5px;font:700 11px/15px ui-monospace,SFMono-Regular,monospace;color:#fff;background:' + c + ';border-radius:3px;white-space:nowrap;'; \
+                box.appendChild(tag); \
+                layer.appendChild(box); \
+                marks.push({{ index: idx, x: Math.round(x), y: Math.round(y), width: Math.round(w), height: Math.round(h), text: label || '' }}); \
+            }}; \
+            if (Array.isArray(opts.custom) && opts.custom.length > 0) {{ \
+                const refs = window.__cdpMcpRefs; \
+                opts.custom.forEach((a, i) => {{ \
+                    const idx = i + 1; \
+                    const key = a.target || a.ref; \
+                    if (key) {{ \
+                        const el = (refs && refs.get(key)) || (() => {{ try {{ return document.querySelector(key); }} catch (_) {{ return null; }} }})(); \
+                        if (el && el.isConnected) {{ \
+                            const r = el.getBoundingClientRect(); \
+                            addBox(r.left, r.top, r.width, r.height, a.text || key, a.color, idx); \
+                        }} \
+                    }} else if (typeof a.x === 'number' && typeof a.y === 'number') {{ \
+                        addBox(a.x, a.y, a.width || 40, a.height || 24, a.text || '', a.color, idx); \
+                    }} \
+                }}); \
+            }} else {{ \
+                const sel = 'a[href],button,input:not([type=hidden]),select,textarea,[role=button],[role=link],[role=tab],[role=checkbox],[role=radio]'; \
+                const els = Array.from(document.querySelectorAll(sel)); \
+                let idx = 1; \
+                for (const el of els) {{ \
+                    if (idx > opts.maxMarks) break; \
+                    const cs = getComputedStyle(el); \
+                    if (cs.display === 'none' || cs.visibility === 'hidden') continue; \
+                    const r = el.getBoundingClientRect(); \
+                    if (r.width < 2 || r.height < 2) continue; \
+                    if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) continue; \
+                    const txt = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || el.tagName.toLowerCase()).replace(/\\s+/g, ' ').trim().slice(0, 32); \
+                    addBox(r.left, r.top, r.width, r.height, txt, null, idx); \
+                    idx++; \
+                }} \
+            }} \
+            (document.body || document.documentElement).appendChild(layer); \
+            return {{ marks, vw: window.innerWidth, vh: window.innerHeight }}; \
+        }})({payload})"
+    );
+
+    let draw_out = engine
+        .evaluate(&sid, &draw_expr, false, cfg.action_timeout)
+        .await?;
+
+    // 2. Capture annotated PNG screenshot.
+    let png_bytes = engine
+        .capture_screenshot(
+            &sid,
+            crate::engine::ScreenshotRequest {
+                format: "png".to_string(),
+                quality: None,
+                full_page: false,
+                clip: None,
+                omit_background: false,
+            },
+            cfg.action_timeout,
+        )
+        .await?;
+
+    // 3. Clean up temporary annotation layer unless `keepOverlays: true`.
+    if !keep_overlays {
+        let _ = engine
+            .evaluate(
+                &sid,
+                "(() => { const l = document.getElementById('__cdpMcpAnnotateLayer'); if (l) l.remove(); })()",
+                false,
+                cfg.action_timeout,
+            )
+            .await;
+    }
+
+    // 4. Persist annotated PNG cleanly within safe outputDir.
+    let out_path =
+        BrowserContextManager::resolve_output_path(&cfg, filename, "annotations", "png")?;
+    if let Some(parent) = out_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    tokio::fs::write(&out_path, &png_bytes)
+        .await
+        .with_context(|| format!("failed to write {}", out_path.display()))?;
+
+    let val = draw_out.value.unwrap_or(Value::Null);
+    let marks = val
+        .get("marks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let vw = val.get("vw").and_then(Value::as_u64).unwrap_or(0);
+    let vh = val.get("vh").and_then(Value::as_u64).unwrap_or(0);
+
+    Ok(AnnotateOutcome {
+        path: out_path,
+        png_bytes,
+        marks,
+        vw,
+        vh,
+    })
+}
+
 fn handle_annotate(args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> ToolFuture<'static> {
     Box::pin(async move {
         let custom = args.get("annotations").and_then(Value::as_array).cloned();
-        let max_marks = args
-            .get("maxMarks")
-            .and_then(Value::as_u64)
-            .map(|m| m.clamp(1, 200))
-            .unwrap_or(50);
+        let max_marks = args.get("maxMarks").and_then(Value::as_u64).unwrap_or(50);
         let keep_overlays = args
             .get("keepOverlays")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let filename = args.get("filename").and_then(Value::as_str);
 
-        let (cdp, sid, cfg) = BrowserContextManager::active_session_shared(&ctx).await?;
-        let payload = serde_json::to_string(&json!({
-            "custom": custom,
-            "maxMarks": max_marks,
-        }))?;
-
-        // 1. Render Set-of-Mark numbered overlay boxes onto the page.
-        let draw_expr = format!(
-            "((opts) => {{ \
-                const old = document.getElementById('__cdpMcpAnnotateLayer'); \
-                if (old) old.remove(); \
-                const layer = document.createElement('div'); \
-                layer.id = '__cdpMcpAnnotateLayer'; \
-                layer.setAttribute('aria-hidden', 'true'); \
-                layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;'; \
-                const palette = ['#ef4444','#2563eb','#16a34a','#d97706','#9333ea','#0891b2']; \
-                const marks = []; \
-                const addBox = (x, y, w, h, label, color, idx) => {{ \
-                    const c = color || palette[(idx - 1) % palette.length]; \
-                    const box = document.createElement('div'); \
-                    box.style.cssText = 'position:fixed;box-sizing:border-box;left:' + x + 'px;top:' + y + 'px;width:' + Math.max(w, 4) + 'px;height:' + Math.max(h, 4) + 'px;border:2px solid ' + c + ';background:color-mix(in srgb, ' + c + ' 12%, transparent);border-radius:3px;'; \
-                    const tag = document.createElement('span'); \
-                    tag.textContent = label ? ('[' + idx + '] ' + label) : ('[' + idx + ']'); \
-                    tag.style.cssText = 'position:absolute;left:-2px;top:-19px;padding:1px 5px;font:700 11px/15px ui-monospace,SFMono-Regular,monospace;color:#fff;background:' + c + ';border-radius:3px;white-space:nowrap;'; \
-                    box.appendChild(tag); \
-                    layer.appendChild(box); \
-                    marks.push({{ index: idx, x: Math.round(x), y: Math.round(y), width: Math.round(w), height: Math.round(h), text: label || '' }}); \
-                }}; \
-                if (Array.isArray(opts.custom) && opts.custom.length > 0) {{ \
-                    const refs = window.__cdpMcpRefs; \
-                    opts.custom.forEach((a, i) => {{ \
-                        const idx = i + 1; \
-                        const key = a.target || a.ref; \
-                        if (key) {{ \
-                            const el = (refs && refs.get(key)) || (() => {{ try {{ return document.querySelector(key); }} catch (_) {{ return null; }} }})(); \
-                            if (el && el.isConnected) {{ \
-                                const r = el.getBoundingClientRect(); \
-                                addBox(r.left, r.top, r.width, r.height, a.text || key, a.color, idx); \
-                            }} \
-                        }} else if (typeof a.x === 'number' && typeof a.y === 'number') {{ \
-                            addBox(a.x, a.y, a.width || 40, a.height || 24, a.text || '', a.color, idx); \
-                        }} \
-                    }}); \
-                }} else {{ \
-                    const sel = 'a[href],button,input:not([type=hidden]),select,textarea,[role=button],[role=link],[role=tab],[role=checkbox],[role=radio]'; \
-                    const els = Array.from(document.querySelectorAll(sel)); \
-                    let idx = 1; \
-                    for (const el of els) {{ \
-                        if (idx > opts.maxMarks) break; \
-                        const cs = getComputedStyle(el); \
-                        if (cs.display === 'none' || cs.visibility === 'hidden') continue; \
-                        const r = el.getBoundingClientRect(); \
-                        if (r.width < 2 || r.height < 2) continue; \
-                        if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) continue; \
-                        const txt = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || el.tagName.toLowerCase()).replace(/\\s+/g, ' ').trim().slice(0, 32); \
-                        addBox(r.left, r.top, r.width, r.height, txt, null, idx); \
-                        idx++; \
-                    }} \
-                }} \
-                (document.body || document.documentElement).appendChild(layer); \
-                return {{ marks, vw: window.innerWidth, vh: window.innerHeight }}; \
-            }})({payload})"
-        );
-
-        let draw_res = cdp
-            .call(
-                Some(&sid),
-                "Runtime.evaluate",
-                json!({ "expression": draw_expr, "returnByValue": true }),
-                cfg.action_timeout,
-            )
-            .await?;
-
-        // 2. Capture annotated PNG screenshot.
-        let shot = cdp
-            .call(
-                Some(&sid),
-                "Page.captureScreenshot",
-                json!({ "format": "png" }),
-                cfg.action_timeout,
-            )
-            .await?;
-        let b64 = shot
-            .get("data")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("Page.captureScreenshot returned no data"))?;
-
-        // 3. Clean up temporary annotation layer unless `keepOverlays: true`.
-        if !keep_overlays {
-            let _ = cdp
-                .call(
-                    Some(&sid),
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": "(() => { const l = document.getElementById('__cdpMcpAnnotateLayer'); if (l) l.remove(); })()",
-                        "returnByValue": true
-                    }),
-                    cfg.action_timeout,
-                )
-                .await;
-        }
-
-        // 4. Persist annotated PNG and compose result (marks + image + snapshot).
-        let out_path =
-            BrowserContextManager::resolve_output_path(&cfg, filename, "annotations", "png")?;
-        if let Some(parent) = out_path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-        let png_bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .context("invalid base64 screenshot")?;
-        tokio::fs::write(&out_path, &png_bytes)
-            .await
-            .with_context(|| format!("failed to write {}", out_path.display()))?;
-
-        let marks = draw_res
-            .pointer("/result/value/marks")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let vw = draw_res
-            .pointer("/result/value/vw")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let vh = draw_res
-            .pointer("/result/value/vh")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let out = run_annotate_engine(&ctx, custom, max_marks, keep_overlays, filename).await?;
 
         let mut summary = format!(
-            "Annotated {} element(s) ({vw}x{vh}).\n- [Annotated screenshot]({})",
-            marks.len(),
-            out_path.display()
+            "Annotated {} element(s) ({}x{}).\n- [Annotated screenshot]({})",
+            out.marks.len(),
+            out.vw,
+            out.vh,
+            out.path.display()
         );
-        for m in &marks {
+        for m in &out.marks {
             let idx = m.get("index").and_then(Value::as_u64).unwrap_or(0);
             let x = m.get("x").and_then(Value::as_i64).unwrap_or(0);
             let y = m.get("y").and_then(Value::as_i64).unwrap_or(0);
@@ -529,11 +539,14 @@ fn handle_annotate(args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> ToolF
         resp.set_tabs(headers);
         resp.set_modal(modal);
         resp.add_result(summary);
-        resp.add_image(png_bytes, "image/png");
-        if let Ok(yaml) =
-            capture_snapshot_yaml(&cdp, &sid, &SnapshotOptions::default(), cfg.action_timeout).await
-        {
-            resp.set_snapshot(yaml);
+        resp.add_image(out.png_bytes, "image/png");
+        if let Ok((cdp, sid, cfg)) = BrowserContextManager::active_session_shared(&ctx).await {
+            if let Ok(yaml) =
+                capture_snapshot_yaml(&cdp, &sid, &SnapshotOptions::default(), cfg.action_timeout)
+                    .await
+            {
+                resp.set_snapshot(yaml);
+            }
         }
         Ok(resp.to_mcp_result())
     })

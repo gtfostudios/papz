@@ -429,6 +429,8 @@ const READ_ONLY_ALLOWED_TOOLS: &[&str] = &[
     // Allowed because every `page.*` bridge call inside QuickJS individually enforces
     // `check_tool_policy` (blocking clicks/fill/eval) and `validate_domain_allowlist`.
     "browser_run_code",
+    // Pure local static API catalog search (zero browser or filesystem side effects).
+    "browser_api_search",
 ];
 
 /// Tools that wipe profile-wide user state — always blocked when attached to an existing
@@ -457,6 +459,29 @@ pub fn check_tool_policy(cfg: &ResolvedConfig, tool_name: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Sanitize and bracket page-originated or script-thrown exception strings so untrusted DOM
+/// text cannot spoof harness instructions (mitigates MAESTRO exception-mediated injection).
+pub fn wrap_untrusted_page_error(source: &str, raw: &str) -> String {
+    const MAX_ERR_CHARS: usize = 1024;
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_ERR_CHARS));
+    for ch in raw.chars() {
+        if cleaned.len() >= MAX_ERR_CHARS {
+            break;
+        }
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            cleaned.push(ch);
+        }
+    }
+    let truncated_note = if raw.len() > MAX_ERR_CHARS {
+        " ...[truncated]"
+    } else {
+        ""
+    };
+    format!(
+        "[UNTRUSTED_PAGE_EXCEPTION source={source}] {cleaned}{truncated_note} [/UNTRUSTED_PAGE_EXCEPTION]"
+    )
 }
 
 /// Extract normalized lowercase hostname from an `http://` or `https://` URL.
@@ -771,8 +796,13 @@ mod tests {
         let dangling_outside = dir.path().join("escape.txt");
         symlink("/etc/nonexistent-papz-escape-target", &dangling_outside).unwrap();
         assert!(
-            resolve_safe_output_path(&cfg, Some(&dangling_outside.to_string_lossy()), "out", "txt")
-                .is_err(),
+            resolve_safe_output_path(
+                &cfg,
+                Some(&dangling_outside.to_string_lossy()),
+                "out",
+                "txt"
+            )
+            .is_err(),
             "dangling symlink to /etc/* must be blocked"
         );
 
@@ -812,5 +842,25 @@ mod tests {
                 .is_ok(),
             "in-sandbox dangling symlink must be allowed"
         );
+    }
+
+    #[test]
+    fn code_mode_read_only_and_untrusted_exception_wrapping() {
+        let ro_cfg = ResolvedConfig {
+            read_only: true,
+            ..Default::default()
+        };
+        assert!(check_tool_policy(&ro_cfg, "browser_api_search").is_ok());
+        assert!(check_tool_policy(&ro_cfg, "browser_run_code").is_ok());
+
+        let wrapped = wrap_untrusted_page_error("page.eval", "bad\x00\x07\nline2");
+        assert!(wrapped.starts_with("[UNTRUSTED_PAGE_EXCEPTION source=page.eval] "));
+        assert!(wrapped.ends_with(" [/UNTRUSTED_PAGE_EXCEPTION]"));
+        assert!(!wrapped.contains('\x00'));
+        assert!(!wrapped.contains('\x07'));
+        assert!(wrapped.contains("bad\nline2"));
+
+        let long_wrapped = wrap_untrusted_page_error("page.eval", &"A".repeat(2000));
+        assert!(long_wrapped.contains("...[truncated]"));
     }
 }
