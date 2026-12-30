@@ -6,7 +6,7 @@ Full architecture specification: [docs/architecture/BUILTIN_ENGINE.md](docs/arch
 
 ## Near-Term (`v0.2.x` Iterations)
 
-- **Native Screenshot Contact Sheets and Before/After Strips (`papz-paint` + CLI/MCP, synced with `piccy`):** Vendor and stay in sync with `piccy`'s canonical `src/sheet.rs` pure-RGBA contact-sheet, border, and TrueType caption module (following the same shared-source pattern already used for `8x8` SSIM heatmaps) to power `papz sheet`, `papz visual-regression --sheet` (Baseline, Current, and SSIM strip), and multi-viewport MCP sheet captures with zero external ImageMagick (`magick`) dependency.
+- **MCP Contact-Sheet Tool (`papz-paint` + MCP, synced with `piccy`):** Native `papz sheet` and `papz visual-regression --sheet` (overview grid + 3-up Baseline, Current, and SSIM strips) are live using `papz-paint/src/sheet.rs` (kept in sync with `piccy`'s canonical `src/sheet.rs`). Next step is exposing a multi-shot MCP tool wrapper for agent sessions.
 - **Builtin Engine Local `<img>` Decoding (`papz-builtin`):** Decode PNG, WebP, and JPEG `<img>` assets over local HTTP and `data:` URIs inside `--browser builtin` so HTML galleries, visual reports, and component previews render embedded images natively.
 - **SOCKS5h proxy routing (`papz-wire`):** Optional RFC 1928 `socks5h://` outbound proxy support for isolated QA environments alongside connect-time SSRF validation.
 - **OpenType CFF (`OTTO`) & WOFF2 font decompression (`papz-paint`):** Extend `TrueTypeFont` (`glyf`) with optional CFF cubic Bezier charstring flattening when hosts only provide `.otf` system fonts.

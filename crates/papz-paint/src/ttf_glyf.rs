@@ -927,6 +927,38 @@ fn prepare_glyph_batch_fresh(
     (blits, atlas.bytes.clone())
 }
 
+/// Convenience adapter taking raw `[u8; 4]` RGBA so shared modules (such as `sheet.rs`)
+/// call the exact same signature as `piccy::font::draw_truetype_text`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_truetype_text(
+    pixels: &mut [u8],
+    fb_width: u32,
+    fb_height: u32,
+    x: f32,
+    y: f32,
+    font_size_px: f32,
+    text: &str,
+    rgba: [u8; 4],
+    font: &TrueTypeFont,
+) -> Option<(u32, u32, u32, u32)> {
+    rasterize_truetype_line(
+        pixels,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        text,
+        RgbaColor {
+            r: rgba[0],
+            g: rgba[1],
+            b: rgba[2],
+            a: rgba[3],
+        },
+        font_size_px,
+        font,
+    )
+}
+
 /// Rasterizes `text` using `font`'s cached TrueType `glyf` alpha masks onto `(fb_width, fb_height)`
 /// RGBA8 `pixels` (`#![forbid(unsafe_code)]`).
 ///

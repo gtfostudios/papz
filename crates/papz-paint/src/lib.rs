@@ -5,8 +5,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod sheet;
 pub mod ttf_glyf;
 
+pub use sheet::{
+    compose_rgba_sheet, parse_hex_color, SheetCaptionPos, SheetError, SheetFit, SheetImage,
+    SheetOptions, SheetTile,
+};
 pub use ttf_glyf::{system_default_truetype_font, TrueTypeFont};
 
 use bytes::BytesMut;
@@ -1199,6 +1204,49 @@ pub fn compute_rgba_ssim_heatmap(
         height,
         heatmap_png: heat_fb.encode_png(),
     })
+}
+
+/// Encoded PNG input tile for `compose_png_sheet`.
+#[derive(Debug, Clone, Copy)]
+pub struct PngSheetInput<'a> {
+    pub png_bytes: &'a [u8],
+    pub label: Option<&'a str>,
+    pub label_color: Option<[u8; 4]>,
+}
+
+/// Decodes one or more PNG screenshots, composes them with the shared `sheet` engine
+/// (synced from `piccy/src/sheet.rs`), and encodes a fast lossless PNG without external tools.
+///
+/// # Errors
+/// Returns `SheetError` if `inputs` is empty, any PNG fails decoding, or dimensions exceed limits.
+pub fn compose_png_sheet(
+    inputs: &[PngSheetInput<'_>],
+    opts: &SheetOptions,
+) -> Result<(u32, u32, Vec<u8>), SheetError> {
+    if inputs.is_empty() {
+        return Err(SheetError::EmptyTiles);
+    }
+    let mut decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(inputs.len());
+    for (index, item) in inputs.iter().enumerate() {
+        let Some((w, h, rgba)) = decode_png_rgba(item.png_bytes) else {
+            return Err(SheetError::InvalidTileBuffer { index });
+        };
+        decoded.push((w, h, rgba));
+    }
+    let tiles: Vec<SheetTile<'_>> = decoded
+        .iter()
+        .zip(inputs.iter())
+        .map(|((w, h, rgba), item)| SheetTile {
+            width: *w,
+            height: *h,
+            rgba: rgba.as_slice(),
+            label: item.label,
+            label_color: item.label_color,
+        })
+        .collect();
+    let composed = compose_rgba_sheet(&tiles, opts)?;
+    let png = encode_rgba_png_fast(&composed.rgba, composed.width, composed.height);
+    Ok((composed.width, composed.height, png))
 }
 
 /// Decodes two PNG screenshots, normalizes mismatched viewport heights onto a union canvas,
