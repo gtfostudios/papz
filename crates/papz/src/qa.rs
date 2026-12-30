@@ -2,6 +2,11 @@
 //! Generic by default (configurable via `config/papz-qa.json`, `papz-qa.json`, or `--qa-config`)
 //! with parallel CDP tabs inside a single headless Chromium process.
 
+use crate::ai_render::{
+    format_ai_error, render_a11y_ai, render_doctor_ai, render_pair_ai, render_responsive_audit_ai,
+    render_shot_ai, render_visual_regression_ai, A11yAiIssue, A11yAiRoute, DoctorAiData,
+    DoctorEngineRow, PairAiData, ResponsiveAiCheck, ShotAiData, VisualAiRow,
+};
 use crate::browser::BrowserProcess;
 use crate::cdp::CdpClient;
 use crate::config::ResolvedConfig;
@@ -119,6 +124,8 @@ impl QaProjectConfig {
 pub enum QaCommand {
     /// Capture a single (optionally authenticated) screenshot.
     Shot(ShotArgs),
+    /// Compose PNG screenshots into a labeled contact sheet or before/after strip (in-process, zero ImageMagick).
+    Sheet(SheetArgs),
     /// Run multi-viewport visual regression screenshots + horizontal overflow check.
     VisualRegression(VisualRegressionArgs),
     /// Run WCAG ARIA & screen-reader accessibility audit.
@@ -185,6 +192,76 @@ pub struct ShotArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct SheetArgs {
+    /// Input PNGs as `<path>` or `<path>:<label>[:#rrggbb]`.
+    #[arg(required = true)]
+    pub inputs: Vec<String>,
+    /// Output PNG path.
+    #[arg(short = 'o', long)]
+    pub output: PathBuf,
+    /// Columns (`0` = auto, `1` = vertical stack).
+    #[arg(long, default_value_t = 0)]
+    pub cols: u32,
+    /// Arrange all tiles in one horizontal strip (`cols = inputs.len()`).
+    #[arg(long)]
+    pub row: bool,
+    /// Arrange all tiles in one vertical stack (`cols = 1`).
+    #[arg(long)]
+    pub col: bool,
+    /// Target content width per tile (`0` = auto).
+    #[arg(long, default_value_t = 0)]
+    pub cell_width: u32,
+    /// Target content height per tile (`0` = auto).
+    #[arg(long, default_value_t = 0)]
+    pub cell_height: u32,
+    /// Scaling fit mode (`contain`, `cover`, or `stretch`).
+    #[arg(long, default_value = "contain")]
+    pub fit: String,
+    /// Pixel gutter between tiles.
+    #[arg(long, default_value_t = 16)]
+    pub gap: u32,
+    /// Outer sheet border in pixels.
+    #[arg(long, default_value_t = 20)]
+    pub border: u32,
+    /// Sheet background hex color (`#09090b`).
+    #[arg(long)]
+    pub bg: Option<String>,
+    /// Tile backdrop hex color (`#111114`).
+    #[arg(long)]
+    pub cell_bg: Option<String>,
+    /// Caption bar background hex color.
+    #[arg(long)]
+    pub caption_bg: Option<String>,
+    /// Default caption text hex color.
+    #[arg(long)]
+    pub caption_fg: Option<String>,
+    /// Caption bar height in pixels (`0` disables captions).
+    #[arg(long, default_value_t = 38)]
+    pub caption_height: u32,
+    /// Caption bar placement (`top` or `bottom`).
+    #[arg(long, default_value = "top")]
+    pub caption_pos: String,
+    /// Caption font size in pixels.
+    #[arg(long, default_value_t = 16.0)]
+    pub font_size: f32,
+    /// Optional sheet header title.
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Disable caption bars.
+    #[arg(long)]
+    pub no_captions: bool,
+    /// Disable 1px tile frame borders.
+    #[arg(long)]
+    pub no_tile_border: bool,
+    /// Positional labels paired with `inputs` (alternative to `path:label:#color`).
+    #[arg(long = "label")]
+    pub labels: Vec<String>,
+    /// Positional hex label colors paired with `inputs`.
+    #[arg(long = "label-color")]
+    pub label_colors: Vec<String>,
+}
+
+#[derive(Debug, Args)]
 pub struct VisualRegressionArgs {
     /// Optional explicit routes (overrides visualRoutes from papz-qa.toml).
     pub routes: Vec<String>,
@@ -198,6 +275,9 @@ pub struct VisualRegressionArgs {
     /// Write or refresh baseline PNG snapshots (`--baseline-dir` or `<out_dir>/baseline`).
     #[arg(long)]
     pub update_baseline: bool,
+    /// Emit labeled PNG contact sheets (`visual_sheet.png` + per-diff 3-up Baseline/Current/SSIM strips).
+    #[arg(long)]
+    pub sheet: bool,
     /// Minimum `8x8` structural similarity score (`0.0..=1.0`) required to pass baseline comparison.
     #[arg(long, default_value_t = 0.985)]
     pub ssim_threshold: f64,
@@ -209,6 +289,9 @@ pub struct VisualRegressionArgs {
     pub root: Option<PathBuf>,
     #[arg(long)]
     pub qa_config: Option<PathBuf>,
+    /// Maximum rows per table in `--ai` mode (default: 25; `0` = all).
+    #[arg(long)]
+    pub top: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -227,6 +310,9 @@ pub struct A11yArgs {
     pub root: Option<PathBuf>,
     #[arg(long)]
     pub qa_config: Option<PathBuf>,
+    /// Maximum rows per table in `--ai` mode (default: 25; `0` = all).
+    #[arg(long)]
+    pub top: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -263,18 +349,31 @@ pub struct ResponsiveAuditArgs {
     pub root: Option<PathBuf>,
     #[arg(long)]
     pub qa_config: Option<PathBuf>,
+    /// Maximum rows per table in `--ai` mode (default: 25; `0` = all).
+    #[arg(long)]
+    pub top: Option<usize>,
 }
 
 /// Dispatch a QA CLI subcommand and return the Unix exit code (`0` = pass, `1` = audit issues, `2` = CLI/session error).
 pub async fn run_qa_command(cmd: QaCommand, base_cfg: ResolvedConfig) -> Result<i32> {
+    run_qa_command_with_ai(cmd, base_cfg, false).await
+}
+
+/// Dispatch a QA CLI subcommand with optional `--ai` compact rendering.
+pub async fn run_qa_command_with_ai(
+    cmd: QaCommand,
+    base_cfg: ResolvedConfig,
+    ai: bool,
+) -> Result<i32> {
     match cmd {
-        QaCommand::Shot(args) => run_shot(args, base_cfg).await,
-        QaCommand::VisualRegression(args) => run_visual_regression(args, base_cfg).await,
-        QaCommand::A11y(args) => run_a11y(args, base_cfg).await,
-        QaCommand::ResponsiveAudit(args) => run_responsive_audit(args, base_cfg).await,
-        QaCommand::Doctor(args) => run_doctor(args, base_cfg).await,
+        QaCommand::Shot(args) => run_shot(args, base_cfg, ai).await,
+        QaCommand::Sheet(args) => run_sheet(args, ai).await,
+        QaCommand::VisualRegression(args) => run_visual_regression(args, base_cfg, ai).await,
+        QaCommand::A11y(args) => run_a11y(args, base_cfg, ai).await,
+        QaCommand::ResponsiveAudit(args) => run_responsive_audit(args, base_cfg, ai).await,
+        QaCommand::Doctor(args) => run_doctor(args, base_cfg, ai).await,
         QaCommand::Relay(args) => run_relay_command(args, base_cfg).await,
-        QaCommand::Pair(args) => run_pair_command(args, base_cfg).await,
+        QaCommand::Pair(args) => run_pair_command(args, base_cfg, ai).await,
     }
 }
 
@@ -323,23 +422,34 @@ async fn run_relay_command(_args: RelayArgs, _base_cfg: ResolvedConfig) -> Resul
 }
 
 #[cfg(feature = "relay")]
-async fn run_pair_command(args: PairArgs, base_cfg: ResolvedConfig) -> Result<i32> {
+async fn run_pair_command(args: PairArgs, base_cfg: ResolvedConfig, ai: bool) -> Result<i32> {
     let relay_dir = args
         .relay_dir
         .or(base_cfg.relay_dir)
         .unwrap_or_else(crate::relay::default_relay_dir);
     let (code, port, ttl) = crate::relay::mint_pairing_code(&relay_dir)?;
-    println!("Pairing Code : {code}");
-    println!("Relay URL    : ws://127.0.0.1:{port}/extension");
-    println!(
-        "Expires In   : {}m (one-time use, 5-attempt lockout)",
-        ttl / 60
-    );
+    if ai {
+        print!(
+            "{}",
+            render_pair_ai(&PairAiData {
+                code,
+                port,
+                ttl_secs: ttl,
+            })
+        );
+    } else {
+        println!("Pairing Code : {code}");
+        println!("Relay URL    : ws://127.0.0.1:{port}/extension");
+        println!(
+            "Expires In   : {}m (one-time use, 5-attempt lockout)",
+            ttl / 60
+        );
+    }
     Ok(0)
 }
 
 #[cfg(not(feature = "relay"))]
-async fn run_pair_command(_args: PairArgs, _base_cfg: ResolvedConfig) -> Result<i32> {
+async fn run_pair_command(_args: PairArgs, _base_cfg: ResolvedConfig, _ai: bool) -> Result<i32> {
     Err(anyhow!(
         "papz was compiled without the 'relay' feature (rebuild with --features relay)"
     ))
@@ -1010,7 +1120,7 @@ async fn close_qa_tab(cdp: &CdpClient, tab: TabHandle, timeout: Duration) {
 // 1. `papz shot` (replaces bin/capture_screenshot.js)
 // =============================================================================
 
-async fn run_shot(args: ShotArgs, base_cfg: ResolvedConfig) -> Result<i32> {
+async fn run_shot(args: ShotArgs, base_cfg: ResolvedConfig, ai: bool) -> Result<i32> {
     let root = resolve_root(args.root.as_ref());
     let project = QaProjectConfig::load(&root, args.qa_config.as_ref());
     let base_url = resolve_base_url(args.base_url.as_deref(), &project);
@@ -1055,10 +1165,28 @@ async fn run_shot(args: ShotArgs, base_cfg: ResolvedConfig) -> Result<i32> {
     proc.shutdown().await;
     res?;
 
-    println!(
-        "Authenticated screenshot successfully saved to: {}",
-        output_path.display()
-    );
+    if ai {
+        let bytes = tokio::fs::metadata(&output_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        print!(
+            "{}",
+            render_shot_ai(&ShotAiData {
+                url,
+                width: args.width,
+                height: args.height,
+                full_page: args.full_page,
+                bytes,
+                out_path: output_path.display().to_string(),
+            })
+        );
+    } else {
+        println!(
+            "Authenticated screenshot successfully saved to: {}",
+            output_path.display()
+        );
+    }
     Ok(0)
 }
 
@@ -1075,16 +1203,183 @@ const VISUAL_VIEWPORTS: &[(&str, u32, u32, bool)] = &[
 struct VisualRow {
     route_label: String,
     viewport: String,
+    file_path: Option<PathBuf>,
     overflow: String,
+    overflow_ai: &'static str,
     ssim_label: String,
+    ssim_pct: Option<f64>,
     errors: usize,
     status: &'static str,
     diff_entry: Option<papz_paint::VisualDiffHtmlEntry>,
 }
 
+/// Parses `<path>[:label[:#rrggbb]]` while preserving Windows drive prefixes like `C:\...`.
+fn parse_sheet_tile_spec(raw: &str) -> (String, Option<String>, Option<[u8; 4]>) {
+    let search_start = if raw.len() >= 2
+        && raw.as_bytes()[0].is_ascii_alphabetic()
+        && raw.as_bytes()[1] == b':'
+    {
+        2
+    } else {
+        0
+    };
+    let Some(rel_colon) = raw[search_start..].find(':') else {
+        return (raw.to_string(), None, None);
+    };
+    let colon_idx = search_start + rel_colon;
+    let path = raw[..colon_idx].to_string();
+    let rest = &raw[colon_idx + 1..];
+    if rest.is_empty() {
+        return (path, None, None);
+    }
+    if let Some(last_colon) = rest.rfind(':') {
+        let maybe_hex = rest[last_colon + 1..].trim();
+        if maybe_hex.starts_with('#')
+            && matches!(maybe_hex.len(), 4 | 7 | 9)
+            && maybe_hex[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let label = rest[..last_colon].trim();
+            let color = papz_paint::parse_hex_color(maybe_hex, [228, 228, 231, 255]);
+            return (
+                path,
+                if label.is_empty() {
+                    None
+                } else {
+                    Some(label.to_string())
+                },
+                Some(color),
+            );
+        }
+    }
+    (path, Some(rest.to_string()), None)
+}
+
+async fn run_sheet(args: SheetArgs, ai: bool) -> Result<i32> {
+    let Some(fit) = papz_paint::SheetFit::parse(&args.fit) else {
+        eprintln!("error: invalid --fit '{}' (expected contain|cover|stretch)", args.fit);
+        return Ok(2);
+    };
+    let Some(caption_pos) = papz_paint::SheetCaptionPos::parse(&args.caption_pos) else {
+        eprintln!(
+            "error: invalid --caption-pos '{}' (expected top|bottom)",
+            args.caption_pos
+        );
+        return Ok(2);
+    };
+
+    let mut opts = papz_paint::SheetOptions {
+        columns: if args.row {
+            args.inputs.len() as u32
+        } else if args.col {
+            1
+        } else {
+            args.cols
+        },
+        cell_width: args.cell_width,
+        cell_height: args.cell_height,
+        fit,
+        gap: args.gap,
+        border: args.border,
+        caption_height: if args.no_captions {
+            0
+        } else {
+            args.caption_height
+        },
+        caption_font_size: args.font_size,
+        caption_pos,
+        title: args.title.clone(),
+        ..papz_paint::SheetOptions::default()
+    };
+    if let Some(ref hex) = args.bg {
+        opts.background = papz_paint::parse_hex_color(hex, opts.background);
+    }
+    if let Some(ref hex) = args.cell_bg {
+        opts.cell_bg = papz_paint::parse_hex_color(hex, opts.cell_bg);
+    }
+    if let Some(ref hex) = args.caption_bg {
+        opts.caption_bg = papz_paint::parse_hex_color(hex, opts.caption_bg);
+    }
+    if let Some(ref hex) = args.caption_fg {
+        opts.caption_fg = papz_paint::parse_hex_color(hex, opts.caption_fg);
+    }
+    if args.no_tile_border {
+        opts.tile_border_color = None;
+    }
+
+    let mut specs: Vec<(String, Option<String>, Option<[u8; 4]>)> = args
+        .inputs
+        .iter()
+        .map(|s| parse_sheet_tile_spec(s))
+        .collect();
+    for (idx, (_, label, color)) in specs.iter_mut().enumerate() {
+        if label.is_none() {
+            if let Some(l) = args.labels.get(idx) {
+                *label = Some(l.clone());
+            }
+        }
+        if color.is_none() {
+            if let Some(hex) = args.label_colors.get(idx) {
+                *color = Some(papz_paint::parse_hex_color(hex, opts.caption_fg));
+            }
+        }
+    }
+
+    let mut raw_pngs: Vec<Vec<u8>> = Vec::with_capacity(specs.len());
+    for (path, _, _) in &specs {
+        let bytes = tokio::fs::read(path)
+            .await
+            .with_context(|| format!("failed to read PNG '{path}'"))?;
+        raw_pngs.push(bytes);
+    }
+    let inputs: Vec<papz_paint::PngSheetInput<'_>> = raw_pngs
+        .iter()
+        .zip(specs.iter())
+        .map(|(bytes, (_, label, color))| papz_paint::PngSheetInput {
+            png_bytes: bytes.as_slice(),
+            label: label.as_deref(),
+            label_color: *color,
+        })
+        .collect();
+
+    let (w, h, png) = match papz_paint::compose_png_sheet(&inputs, &opts) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return Ok(2);
+        }
+    };
+    if let Some(parent) = args.output.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+    }
+    tokio::fs::write(&args.output, &png).await?;
+    if ai {
+        println!(
+            "SHEET ok path={} tiles={} size={}x{} bytes={}",
+            args.output.display(),
+            inputs.len(),
+            w,
+            h,
+            png.len()
+        );
+    } else {
+        println!(
+            "Sheet saved: {} ({} tiles, {}x{}, {} bytes)",
+            args.output.display(),
+            inputs.len(),
+            w,
+            h,
+            png.len()
+        );
+    }
+    Ok(0)
+}
+
 async fn run_visual_regression(
     args: VisualRegressionArgs,
     base_cfg: ResolvedConfig,
+    ai: bool,
 ) -> Result<i32> {
     let root = resolve_root(args.root.as_ref());
     let project = QaProjectConfig::load(&root, args.qa_config.as_ref());
@@ -1129,9 +1424,11 @@ async fn run_visual_regression(
     };
     let cookie_domain = extract_cookie_domain(&base_url);
 
-    println!("=====================================================");
-    println!("📸 Multi-Viewport Visual Snapshot Runner (papz)");
-    println!("=====================================================\n");
+    if !ai {
+        println!("=====================================================");
+        println!("📸 Multi-Viewport Visual Snapshot Runner (papz)");
+        println!("=====================================================\n");
+    }
 
     let qa_cfg = build_qa_config(base_cfg, project.host_resolver_rules.as_deref());
     let proc = BrowserProcess::launch(&qa_cfg).await?;
@@ -1179,8 +1476,11 @@ async fn run_visual_regression(
                         return VisualRow {
                             route_label: r_label,
                             viewport: v_name,
+                            file_path: None,
                             overflow: "ERROR".to_string(),
+                            overflow_ai: "error",
                             ssim_label: "ERR".to_string(),
+                            ssim_pct: None,
                             errors: 1,
                             status: "FAIL",
                             diff_entry: None,
@@ -1209,6 +1509,7 @@ async fn run_visual_regression(
 
                         let mut ssim_ok = true;
                         let mut ssim_label = "n/a".to_string();
+                        let mut ssim_pct = None;
                         let mut diff_entry = None;
 
                         if let Some(ref bdir) = base_dir_c {
@@ -1228,6 +1529,7 @@ async fn run_visual_regression(
                                     let _ = tokio::fs::write(&diff_path, &diff.heatmap_png).await;
                                     ssim_ok = diff.mean_ssim >= ssim_threshold;
                                     ssim_label = format!("{:.4}", diff.mean_ssim);
+                                    ssim_pct = Some(diff.mean_ssim * 100.0);
                                     let base_rel = base_file
                                         .strip_prefix(&out_dir_c)
                                         .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -1258,12 +1560,15 @@ async fn run_visual_regression(
                         VisualRow {
                             route_label: r_label,
                             viewport: v_name,
+                            file_path: Some(file_path),
                             overflow: if has_overflow {
                                 "⚠️ LEAK".to_string()
                             } else {
                                 "✅ OK".to_string()
                             },
+                            overflow_ai: if has_overflow { "leak" } else { "ok" },
                             ssim_label,
+                            ssim_pct,
                             errors: cap.console_errors.len(),
                             status: if passed {
                                 "PASS"
@@ -1278,8 +1583,11 @@ async fn run_visual_regression(
                     Err(_) => VisualRow {
                         route_label: r_label,
                         viewport: v_name,
+                        file_path: None,
                         overflow: "ERROR".to_string(),
+                        overflow_ai: "error",
                         ssim_label: "ERR".to_string(),
+                        ssim_pct: None,
                         errors: 1,
                         status: "FAIL",
                         diff_entry: None,
@@ -1305,16 +1613,125 @@ async fn run_visual_regression(
         let _ = tokio::fs::write(&report_path, report_html).await;
     }
 
-    let mut total_issues = 0usize;
+    if args.sheet {
+        // 1. Emit per-diff 3-up horizontal strips: Baseline | Current | 8x8 SSIM Heatmap.
+        for card in &diff_cards {
+            let base_path = out_dir.join(&card.baseline_rel);
+            let cur_path = out_dir.join(&card.current_rel);
+            let heat_path = out_dir.join(&card.heatmap_rel);
+            if let (Ok(base_png), Ok(cur_png), Ok(heat_png)) = (
+                tokio::fs::read(&base_path).await,
+                tokio::fs::read(&cur_path).await,
+                tokio::fs::read(&heat_path).await,
+            ) {
+                let ssim_caption = format!("8x8 SSIM {:.4}", card.mean_ssim);
+                let status_color = if card.passed {
+                    [52, 211, 153, 255]
+                } else {
+                    [248, 113, 113, 255]
+                };
+                let strip_inputs = [
+                    papz_paint::PngSheetInput {
+                        png_bytes: &base_png,
+                        label: Some("Baseline"),
+                        label_color: Some([161, 161, 170, 255]),
+                    },
+                    papz_paint::PngSheetInput {
+                        png_bytes: &cur_png,
+                        label: Some("Current"),
+                        label_color: Some(status_color),
+                    },
+                    papz_paint::PngSheetInput {
+                        png_bytes: &heat_png,
+                        label: Some(&ssim_caption),
+                        label_color: Some([251, 191, 36, 255]),
+                    },
+                ];
+                let strip_opts = papz_paint::SheetOptions {
+                    columns: 3,
+                    cell_width: 640,
+                    title: Some(format!("{} ({})", card.route_label, card.viewport)),
+                    ..papz_paint::SheetOptions::default()
+                };
+                if let Ok((_, _, png)) = papz_paint::compose_png_sheet(&strip_inputs, &strip_opts) {
+                    let stem = card
+                        .current_rel
+                        .strip_suffix(".png")
+                        .unwrap_or(&card.current_rel);
+                    let strip_path = out_dir.join(format!("{stem}_sheet.png"));
+                    let _ = tokio::fs::write(&strip_path, &png).await;
+                }
+            }
+        }
+
+        // 2. Emit overview grid sheet across all captured viewports/routes.
+        let mut overview_data: Vec<(Vec<u8>, String, [u8; 4])> = Vec::new();
+        for r in &results {
+            if let Some(ref p) = r.file_path {
+                if let Ok(bytes) = tokio::fs::read(p).await {
+                    let label = format!("{} ({}) - {}", r.route_label, r.viewport, r.status);
+                    let color = match r.status {
+                        "PASS" => [52, 211, 153, 255],
+                        "WARN" => [251, 191, 36, 255],
+                        _ => [248, 113, 113, 255],
+                    };
+                    overview_data.push((bytes, label, color));
+                }
+            }
+        }
+        if !overview_data.is_empty() {
+            let tiles: Vec<papz_paint::PngSheetInput<'_>> = overview_data
+                .iter()
+                .map(|(bytes, label, color)| papz_paint::PngSheetInput {
+                    png_bytes: bytes.as_slice(),
+                    label: Some(label.as_str()),
+                    label_color: Some(*color),
+                })
+                .collect();
+            let overview_opts = papz_paint::SheetOptions {
+                cell_width: 640,
+                title: Some(format!("Visual Regression ({} captures)", tiles.len())),
+                ..papz_paint::SheetOptions::default()
+            };
+            if let Ok((_, _, png)) = papz_paint::compose_png_sheet(&tiles, &overview_opts) {
+                let sheet_path = out_dir.join("visual_sheet.png");
+                let _ = tokio::fs::write(&sheet_path, &png).await;
+            }
+        }
+    }
+
+    let total_issues = results.iter().filter(|r| r.status != "PASS").count();
+    if ai {
+        let ai_rows: Vec<VisualAiRow> = results
+            .iter()
+            .map(|r| VisualAiRow {
+                route: r.route_label.clone(),
+                viewport: r.viewport.clone(),
+                overflow: r.overflow_ai,
+                ssim_pct: r.ssim_pct,
+                ssim_state: r.ssim_label.clone(),
+                errors: r.errors,
+                status: r.status,
+            })
+            .collect();
+        print!(
+            "{}",
+            render_visual_regression_ai(
+                &out_dir.display().to_string(),
+                ssim_threshold,
+                &ai_rows,
+                args.top,
+            )
+        );
+        return Ok(if total_issues == 0 { 0 } else { 1 });
+    }
+
     println!(
         "{:<25} | {:<10} | {:<12} | {:<10} | {:<6} | Status",
         "Route", "Viewport", "Scroll Fit", "8x8 SSIM", "Errors"
     );
     println!("{}", "-".repeat(82));
     for r in &results {
-        if r.status != "PASS" {
-            total_issues += 1;
-        }
         let icon = match r.status {
             "PASS" => "✅ PASS",
             "WARN" => "⚠️ WARN",
@@ -1418,7 +1835,12 @@ struct A11yRouteResult {
     status: &'static str,
 }
 
-async fn run_a11y(args: A11yArgs, base_cfg: ResolvedConfig) -> Result<i32> {
+async fn run_a11y(args: A11yArgs, base_cfg: ResolvedConfig, ai: bool) -> Result<i32> {
+    if args.json && ai {
+        return Err(anyhow!(
+            "--ai and --json cannot be combined (pass either --ai or --json)"
+        ));
+    }
     let root = resolve_root(args.root.as_ref());
     let project = QaProjectConfig::load(&root, args.qa_config.as_ref());
     let base_url = resolve_base_url(args.base_url.as_deref(), &project);
@@ -1446,7 +1868,7 @@ async fn run_a11y(args: A11yArgs, base_cfg: ResolvedConfig) -> Result<i32> {
         vec![("/".to_string(), "Home".to_string())]
     };
 
-    if !args.json {
+    if !args.json && !ai {
         println!("=====================================================");
         println!("♿ Headless ARIA & Screen Reader Auditor (papz)");
         println!("=====================================================\n");
@@ -1542,6 +1964,33 @@ async fn run_a11y(args: A11yArgs, base_cfg: ResolvedConfig) -> Result<i32> {
     proc.shutdown().await;
 
     let total_violations: usize = results.iter().map(|r| r.issues_count).sum();
+
+    if ai {
+        let ai_routes: Vec<A11yAiRoute> = results
+            .iter()
+            .map(|r| A11yAiRoute {
+                route: r.route.clone(),
+                status: r.status,
+                issues_count: r.issues_count,
+            })
+            .collect();
+        let mut ai_issues = Vec::with_capacity(total_violations);
+        for r in &results {
+            for issue in &r.issues {
+                ai_issues.push(A11yAiIssue {
+                    route: r.route.clone(),
+                    kind: issue.kind.clone(),
+                    element: issue.element.clone(),
+                    message: issue.message.clone(),
+                });
+            }
+        }
+        print!(
+            "{}",
+            render_a11y_ai(&base_url, &ai_routes, &ai_issues, args.top)
+        );
+        return Ok(if total_violations == 0 { 0 } else { 1 });
+    }
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&results)?);
@@ -2171,7 +2620,16 @@ async fn audit_single_viewport(
     obj
 }
 
-async fn run_responsive_audit(args: ResponsiveAuditArgs, base_cfg: ResolvedConfig) -> Result<i32> {
+async fn run_responsive_audit(
+    args: ResponsiveAuditArgs,
+    base_cfg: ResolvedConfig,
+    ai: bool,
+) -> Result<i32> {
+    if args.json && ai {
+        return Err(anyhow!(
+            "--ai and --json cannot be combined (pass either --ai or --json)"
+        ));
+    }
     let root = resolve_root(args.root.as_ref());
     let project = QaProjectConfig::load(&root, args.qa_config.as_ref());
     let base_url = resolve_base_url(args.base_url.as_deref(), &project);
@@ -2195,7 +2653,17 @@ async fn run_responsive_audit(args: ResponsiveAuditArgs, base_cfg: ResolvedConfi
             .filter(|vp| wanted.contains(vp.name.as_str()))
             .collect();
         if filtered.is_empty() {
-            eprintln!("No matching viewports found for --viewports={csv}");
+            if ai {
+                eprintln!(
+                    "{}",
+                    format_ai_error(
+                        &format!("No matching viewports found for --viewports={csv}"),
+                        None
+                    )
+                );
+            } else {
+                eprintln!("No matching viewports found for --viewports={csv}");
+            }
             return Ok(2);
         }
         filtered
@@ -2231,7 +2699,11 @@ async fn run_responsive_audit(args: ResponsiveAuditArgs, base_cfg: ResolvedConfi
         .or_else(|| project.default_user.clone())
         .unwrap_or_else(|| "qa_bot".to_string());
     if let Err(e) = crate::security::validate_qa_username(&qa_user) {
-        eprintln!("{e}");
+        if ai {
+            eprintln!("{}", format_ai_error(&e.to_string(), None));
+        } else {
+            eprintln!("{e}");
+        }
         return Ok(2);
     }
 
@@ -2261,13 +2733,23 @@ async fn run_responsive_audit(args: ResponsiveAuditArgs, base_cfg: ResolvedConfi
             Ok(out) => {
                 if qa_user_explicit || args.allow_admin {
                     let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    eprintln!("Failed to mint QA session for '{qa_user}': {detail}");
+                    let msg = format!("Failed to mint QA session for '{qa_user}': {detail}");
+                    if ai {
+                        eprintln!("{}", format_ai_error(&msg, None));
+                    } else {
+                        eprintln!("{msg}");
+                    }
                     return Ok(2);
                 }
             }
             Err(e) => {
                 if qa_user_explicit || args.allow_admin {
-                    eprintln!("Failed to mint QA session for '{qa_user}': {e}");
+                    let msg = format!("Failed to mint QA session for '{qa_user}': {e}");
+                    if ai {
+                        eprintln!("{}", format_ai_error(&msg, None));
+                    } else {
+                        eprintln!("{msg}");
+                    }
                     return Ok(2);
                 }
             }
@@ -2279,6 +2761,7 @@ async fn run_responsive_audit(args: ResponsiveAuditArgs, base_cfg: ResolvedConfi
     let timeout = Duration::from_secs(15);
 
     let mut report_routes = Vec::new();
+    let mut ai_checks = Vec::new();
     let mut total_errors = 0usize;
     let user_label = if session_guard.sid.is_some() {
         qa_user.as_str()
@@ -2294,7 +2777,7 @@ async fn run_responsive_audit(args: ResponsiveAuditArgs, base_cfg: ResolvedConfi
         let session = Arc::new(QaEngineSession::init(&proc, timeout).await);
 
         for route in &routes {
-            if !args.json {
+            if !args.json && !ai {
                 println!(
                     "\n=== {route} (engine: {}/{}, session: {user_label}, viewports: {}) ===",
                     engine_kind.as_str(),
@@ -2351,7 +2834,47 @@ async fn run_responsive_audit(args: ResponsiveAuditArgs, base_cfg: ResolvedConfi
                     .unwrap_or(&[]);
                 total_errors += errs.len();
 
-                if !args.json {
+                if ai {
+                    let mut parts = Vec::new();
+                    for e in errs.iter().filter_map(Value::as_str) {
+                        parts.push(format!("ERR:{e}"));
+                    }
+                    for w in warns.iter().filter_map(Value::as_str) {
+                        parts.push(format!("WARN:{w}"));
+                    }
+                    let metrics = r.get("metrics");
+                    let overflow_px = metrics
+                        .and_then(|m| m.get("overflowPx"))
+                        .and_then(Value::as_u64);
+                    let chrome_pct = metrics
+                        .and_then(|m| m.get("chromeRatio"))
+                        .and_then(Value::as_f64)
+                        .map(|v| v * 100.0);
+                    let status = if !errs.is_empty() {
+                        "FAIL"
+                    } else if !warns.is_empty() {
+                        "WARN"
+                    } else {
+                        "PASS"
+                    };
+                    ai_checks.push(ResponsiveAiCheck {
+                        engine: engine_kind.as_str().to_string(),
+                        route: route.clone(),
+                        viewport: r
+                            .get("viewport")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        width: r.get("width").and_then(Value::as_u64).unwrap_or(0),
+                        height: r.get("height").and_then(Value::as_u64).unwrap_or(0),
+                        overflow_px,
+                        chrome_pct,
+                        errors: errs.len(),
+                        warnings: warns.len(),
+                        status,
+                        detail: parts.join("; "),
+                    });
+                } else if !args.json {
                     let mut parts = Vec::new();
                     for e in errs.iter().filter_map(Value::as_str) {
                         parts.push(format!("ERR:{e}"));
@@ -2383,7 +2906,19 @@ async fn run_responsive_audit(args: ResponsiveAuditArgs, base_cfg: ResolvedConfi
     }
     drop(session_guard);
 
-    if args.json {
+    if ai {
+        print!(
+            "{}",
+            render_responsive_audit_ai(
+                &base_url,
+                user_label,
+                engines.len(),
+                routes.len(),
+                &ai_checks,
+                args.top,
+            )
+        );
+    } else if args.json {
         let report = json!({
             "baseUrl": base_url,
             "browsers": engines.iter().map(|e| e.as_str()).collect::<Vec<_>>(),
@@ -2421,7 +2956,12 @@ fn read_self_rss_mb() -> Option<f64> {
     None
 }
 
-async fn run_doctor(args: DoctorArgs, base_cfg: ResolvedConfig) -> Result<i32> {
+async fn run_doctor(args: DoctorArgs, base_cfg: ResolvedConfig, ai: bool) -> Result<i32> {
+    if args.json && ai {
+        return Err(anyhow!(
+            "--ai and --json cannot be combined (pass either --ai or --json)"
+        ));
+    }
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let version = env!("CARGO_PKG_VERSION");
@@ -2612,7 +3152,85 @@ async fn run_doctor(args: DoctorArgs, base_cfg: ResolvedConfig) -> Result<i32> {
         "liveError": live_error,
     });
 
-    if args.json {
+    if ai {
+        let engines = vec![
+            DoctorEngineRow {
+                engine: "builtin",
+                status: if cfg!(feature = "builtin") {
+                    "ok"
+                } else {
+                    "disabled"
+                },
+                version: cfg!(feature = "builtin").then(|| version.to_string()),
+                path: cfg!(feature = "builtin").then(|| "builtin".to_string()),
+            },
+            DoctorEngineRow {
+                engine: "chromium",
+                status: if chromium_path.is_some() {
+                    "ok"
+                } else {
+                    "missing"
+                },
+                version: chromium_version,
+                path: chromium_path,
+            },
+            DoctorEngineRow {
+                engine: "firefox",
+                status: if firefox_path.is_some() {
+                    "ok"
+                } else {
+                    "missing"
+                },
+                version: firefox_version,
+                path: firefox_path,
+            },
+            DoctorEngineRow {
+                engine: "webkit",
+                status: if webkit_path.is_some() {
+                    "ok"
+                } else {
+                    "missing"
+                },
+                version: webkit_version,
+                path: webkit_path,
+            },
+            DoctorEngineRow {
+                engine: "servo",
+                status: if servo_path.is_some() {
+                    "ok"
+                } else {
+                    "missing"
+                },
+                version: servo_version,
+                path: servo_path,
+            },
+        ];
+        print!(
+            "{}",
+            render_doctor_ai(&DoctorAiData {
+                ok,
+                version: version.to_string(),
+                os: os.to_string(),
+                arch: arch.to_string(),
+                browser: browser_kind.as_str().to_string(),
+                protocol: browser_kind.protocol_name().to_string(),
+                rss_mib: rss_mb,
+                handshake_ms: live_launch_ms,
+                quickjs_enabled,
+                relay_enabled,
+                relay_listening,
+                relay_port,
+                relay_profiles,
+                ffmpeg_ok,
+                has_h264,
+                has_vp9,
+                read_only: policy_read_only,
+                attached: policy_attached,
+                live_error: live_error.clone(),
+                engines,
+            })
+        );
+    } else if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         let rss_label = rss_mb

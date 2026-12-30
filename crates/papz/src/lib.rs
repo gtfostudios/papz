@@ -8,6 +8,7 @@
 
 #![warn(clippy::await_holding_lock)]
 
+pub mod ai_render;
 pub mod bidi;
 pub mod browser;
 pub mod cdp;

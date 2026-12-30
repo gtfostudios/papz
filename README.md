@@ -161,11 +161,15 @@ papz --relay --read-only --allow-domains example.com,*.example.com
 
 ```bash
 papz doctor --json
+papz doctor --ai
 papz --browser builtin shot http://localhost:3000/ /tmp/page.png
 papz --browser builtin a11y / /login /dashboard
-papz visual-regression --out-dir reports/screenshots
-papz responsive-audit --browsers=builtin,chromium,firefox --all-viewports /dashboard
+papz --browser builtin a11y --ai --top 25 / /login /dashboard
+papz visual-regression --ai --out-dir reports/screenshots
+papz responsive-audit --ai --browsers=builtin,chromium,firefox --all-viewports /dashboard
 ```
+
+Pass `--ai` to any QA subcommand (`doctor`, `a11y`, `visual-regression`, `responsive-audit`, `shot`, `pair`) for agent-compact output: a single-line `@papz` scalar summary, schema-once `#section[shown/total]` TSV tables capped by `--top <N>` (default `25`, `0` for all), explicit `> omitted=N next="..."` truncation receipts, zero ANSI escapes, and single-line `!err papz:` errors on stderr. Default human output and `--json` stay unchanged.
 
 ---
 

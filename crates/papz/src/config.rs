@@ -110,6 +110,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub isolate_origins: bool,
 
+    /// Emit token-lean AI-compact output (`@papz` header + schema-once TSV tables, zero ANSI) on QA CLI subcommands.
+    #[arg(long, global = true)]
+    pub ai: bool,
+
     /// Optional CLI QA subcommand (omit to run the MCP stdio server).
     #[command(subcommand)]
     pub command: Option<crate::qa::QaCommand>,
@@ -1289,6 +1293,7 @@ block_private_networks = true
             include_hidden: false,
             disable_web_security: false,
             isolate_origins: false,
+            ai: false,
             command: None,
         };
         let cfg = ResolvedConfig::from_cli(&cli).expect("parse toml config");

@@ -914,11 +914,13 @@ async fn builtin_engine_visual_regression_baseline_ssim_heatmap_and_html_report(
             out_dir: Some(out_dir.path().to_path_buf()),
             baseline_dir: None,
             update_baseline: true,
+            sheet: false,
             ssim_threshold: 0.99,
             concurrency: 3,
             no_auth: true,
             root: Some(out_dir.path().to_path_buf()),
             qa_config: None,
+            top: None,
         }),
         base_cfg.clone(),
     )
@@ -935,11 +937,13 @@ async fn builtin_engine_visual_regression_baseline_ssim_heatmap_and_html_report(
             out_dir: Some(out_dir.path().to_path_buf()),
             baseline_dir: None,
             update_baseline: false,
+            sheet: false,
             ssim_threshold: 0.99,
             concurrency: 3,
             no_auth: true,
             root: Some(out_dir.path().to_path_buf()),
             qa_config: None,
+            top: None,
         }),
         base_cfg.clone(),
     )
@@ -961,11 +965,13 @@ async fn builtin_engine_visual_regression_baseline_ssim_heatmap_and_html_report(
             out_dir: Some(out_dir.path().to_path_buf()),
             baseline_dir: None,
             update_baseline: false,
+            sheet: true,
             ssim_threshold: 0.999,
             concurrency: 3,
             no_auth: true,
             root: Some(out_dir.path().to_path_buf()),
             qa_config: None,
+            top: None,
         }),
         base_cfg,
     )
@@ -976,4 +982,128 @@ async fn builtin_engine_visual_regression_baseline_ssim_heatmap_and_html_report(
         .expect("html");
     assert!(html_report.contains("DIFF"));
     assert!(html_report.contains("root_mobile_diff.png"));
+    let overview_sheet =
+        std::fs::read(out_dir.path().join("visual_sheet.png")).expect("visual_sheet.png");
+    let (ow, oh, _) = papz_paint::decode_png_rgba(&overview_sheet).expect("decode visual_sheet");
+    assert!(ow > 0 && oh > 0);
+    let diff_strip =
+        std::fs::read(out_dir.path().join("root_desktop_sheet.png")).expect("root_desktop_sheet");
+    let (sw, sh, _) = papz_paint::decode_png_rgba(&diff_strip).expect("decode diff strip");
+    assert!(sw > sh, "3-up horizontal strip should be wider than tall");
+}
+
+#[tokio::test]
+async fn builtin_cli_ai_mode_doctor_a11y_responsive_and_errors() {
+    use std::process::Command;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let bin = env!("CARGO_BIN_EXE_papz");
+
+    // 1. `papz --browser builtin doctor --no-launch --ai`
+    let doc_out = Command::new(bin)
+        .args(["--browser", "builtin", "doctor", "--no-launch", "--ai"])
+        .output()
+        .expect("spawn papz doctor --ai");
+    assert!(
+        doc_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_stdout = String::from_utf8(doc_out.stdout).expect("utf8");
+    assert!(doc_stdout.starts_with("@papz cmd=doctor ok=true "));
+    assert!(doc_stdout.contains("#engines[5/5]\tengine\tstatus\tversion\tpath\n"));
+    assert!(!doc_stdout.contains('\x1b'));
+
+    // 2. `--ai --json` conflict emits single-line `!err papz:` on stderr
+    let conflict = Command::new(bin)
+        .args(["doctor", "--no-launch", "--ai", "--json"])
+        .output()
+        .expect("spawn papz conflict");
+    assert!(!conflict.status.success());
+    let conflict_err = String::from_utf8(conflict.stderr).expect("utf8");
+    assert_eq!(conflict_err.lines().count(), 1);
+    assert!(conflict_err.starts_with("!err papz: --ai and --json cannot be combined"));
+
+    // 3. Spin up tiny local HTTP server with 2 WCAG issues for `a11y --ai --top 1` & `responsive-audit --ai`
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let html = concat!(
+        "<!doctype html><html><head><title>AI Audit</title></head><body>",
+        "<main><h1>Audit Page</h1>",
+        "<button></button><img src=\"/pic.png\">",
+        "</main></body></html>"
+    );
+    let server = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let base_url = format!("http://127.0.0.1:{port}");
+    let base_url_a11y = base_url.clone();
+    let a11y_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args([
+                "--browser",
+                "builtin",
+                "--no-sandbox",
+                "a11y",
+                "--no-auth",
+                "--ai",
+                "--top",
+                "1",
+                "--base-url",
+                &base_url_a11y,
+                "/",
+            ])
+            .output()
+            .expect("spawn papz a11y --ai")
+    })
+    .await
+    .expect("join a11y");
+    assert_eq!(a11y_out.status.code(), Some(1));
+    let a11y_stdout = String::from_utf8(a11y_out.stdout).expect("utf8");
+    assert!(a11y_stdout.starts_with("@papz cmd=a11y status=warn routes=1 "));
+    assert!(a11y_stdout.contains("#routes[1/1]\troute\tstatus\tissues\n"));
+    assert!(a11y_stdout.contains("#issues[1/2]\troute\tkind\telement\tmessage\n"));
+    assert!(a11y_stdout.contains("> omitted=1 next=\"papz a11y --ai --top 2\"\n"));
+    assert!(!a11y_stdout.contains('\x1b'));
+
+    let resp_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args([
+                "--browser",
+                "builtin",
+                "--no-sandbox",
+                "responsive-audit",
+                "--ai",
+                "--viewports",
+                "phone",
+                "--base-url",
+                &base_url,
+                "/",
+            ])
+            .output()
+            .expect("spawn papz responsive-audit --ai")
+    })
+    .await
+    .expect("join responsive");
+    let resp_stdout = String::from_utf8(resp_out.stdout).expect("utf8");
+    assert!(resp_stdout.starts_with("@papz cmd=responsive-audit "));
+    assert!(resp_stdout.contains("#checks[1/1]\tengine\troute\tviewport\tsize_px\toverflow_px\tchrome%\terrors\twarnings\tstatus\tdetail\n"));
+    assert!(!resp_stdout.contains('\x1b'));
+
+    server.abort();
 }
