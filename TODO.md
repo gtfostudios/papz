@@ -6,6 +6,8 @@ Full architecture specification: [docs/architecture/BUILTIN_ENGINE.md](docs/arch
 
 ## Near-Term (`v0.2.x` Iterations)
 
+- **Native Screenshot Contact Sheets and Before/After Strips (`papz-paint` + CLI/MCP, synced with `piccy`):** Vendor and stay in sync with `piccy`'s canonical `src/sheet.rs` pure-RGBA contact-sheet, border, and TrueType caption module (following the same shared-source pattern already used for `8x8` SSIM heatmaps) to power `papz sheet`, `papz visual-regression --sheet` (Baseline, Current, and SSIM strip), and multi-viewport MCP sheet captures with zero external ImageMagick (`magick`) dependency.
+- **Builtin Engine Local `<img>` Decoding (`papz-builtin`):** Decode PNG, WebP, and JPEG `<img>` assets over local HTTP and `data:` URIs inside `--browser builtin` so HTML galleries, visual reports, and component previews render embedded images natively.
 - **SOCKS5h proxy routing (`papz-wire`):** Optional RFC 1928 `socks5h://` outbound proxy support for isolated QA environments alongside connect-time SSRF validation.
 - **OpenType CFF (`OTTO`) & WOFF2 font decompression (`papz-paint`):** Extend `TrueTypeFont` (`glyf`) with optional CFF cubic Bezier charstring flattening when hosts only provide `.otf` system fonts.
 - **Expanded Firefox BiDi and WebKit coverage:** Close remaining edge-case differences in PDF export and Shadow DOM traversal outside Chromium.
