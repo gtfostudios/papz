@@ -162,7 +162,7 @@ pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Resolve symlinks (including dangling symlinks — microsoft/playwright#44825 / #44828)
+/// Resolve symlinks (including dangling symlinks) so escape paths cannot bypass allowed-root checks.
 /// on the deepest existing path entry and append any non-existent tail segments.
 /// Fails closed if a symlink chain exceeds `MAX_SYMLINK_HOPS`.
 fn canonicalize_with_tail(path: &Path) -> Result<PathBuf> {
@@ -792,7 +792,7 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Direct dangling symlink pointing outside allowed roots (microsoft/playwright#44825)
+        // 1. Direct dangling symlink pointing outside allowed roots
         let dangling_outside = dir.path().join("escape.txt");
         symlink("/etc/nonexistent-papz-escape-target", &dangling_outside).unwrap();
         assert!(

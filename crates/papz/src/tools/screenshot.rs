@@ -1,5 +1,5 @@
 //! Screenshot capture tool (`core` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/screenshot.ts`.
+//! Implements the MCP screenshot capture tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::engine::{ScreenshotClip, ScreenshotRequest};

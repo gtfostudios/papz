@@ -1,5 +1,5 @@
 //! CSS Selectors Level 4 matcher (`>`, `+`, `~`, descendant, `:not`, `:nth-child`,
-//! `:first-child`, `:last-child`, `:checked`, `:disabled`, `[attr^=...]`) with Stylo-style
+//! `:first-child`, `:last-child`, `:checked`, `:disabled`, `[attr^=...]`) with ancestor Bloom filter
 //! stack `AncestorBloom` fast-rejection, plus WHATWG HTML5 character-reference decoding.
 
 use crate::{ArenaDom, FLAG_ALIVE, FLAG_TEXT, NONE_ID};
@@ -70,7 +70,7 @@ pub fn matches_selector_chain(
         return true;
     }
 
-    // Fast Stylo-style Bloom pre-check ONLY on tokens followed by an ancestor/parent relation
+    // Fast ancestor Bloom filter pre-check ONLY on tokens followed by an ancestor/parent relation
     // (never pre-rejecting sibling `+` or `~` targets!).
     let has_sibling_combinator = parts.iter().any(|p| p == "+" || p == "~");
     if !has_sibling_combinator {

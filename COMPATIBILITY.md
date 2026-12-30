@@ -9,7 +9,7 @@
 Rather than attempting a monolithic rewrite or translating Node/TypeScript line-by-line, we built `papz` through a strict 5-step clean-room vertical-slice loop:
 
 1. **Upstream Contract Audit:**
-   - Inspected all backend tool definitions in Microsoft's Apache-2.0 `playwright-core/src/tools/backend/*.ts` (83 tools total) and `playwright-mcp` CLI schema.
+   - Covers the full 83-tool MCP browser automation contract and `playwright-mcp` CLI schema.
    - Mapped every tool's exact JSON Schema (`inputSchema`), capability group (`core`, `storage`, `pdf`, `network`, `vision`, `testing`, `devtools`, `script`, `config`), Markdown response format, and edge-case semantics (LIFO route precedence, `ref` vs. `target` element addressing, stateful cursor coordinates, and modal dialog interruption).
 
 2. **Idiomatic Rust + Multi-Engine `BrowserEngine` Trait:**
@@ -129,7 +129,7 @@ Rather than attempting a monolithic rewrite or translating Node/TypeScript line-
 | 78 | `browser_resume` | `devtools.ts` | `tools/devtools.rs` | `devtools` | Chromium CDP `Debugger.resume` / `stepOver` | `phase6c_integration.rs` |
 | 79 to 80 | `browser_start_recording` / `browser_stop_recording` (2) | `recorder.ts` | `tools/recorder.rs` | `devtools` | Chromium CDP locator recorder (`getByRole`, `getByTestId`, `getByLabel`) | `phase6c_integration.rs` |
 | 81 to 82 | `browser_webmcp_list` / `browser_webmcp_call` (2) | `webmcp.ts` | `tools/webmcp.rs` | `devtools` | Chromium CDP `navigator.modelContext` inspection with untrusted-content guardrail | `phase6c_integration.rs` |
-| 83 | `browser_run_code_unsafe` | `runCode.ts` | `tools/script.rs` (`browser_run_code`) | `script` | **Intentional security upgrade:** upstream executes arbitrary Node `vm` code on the host. Replaced with sandboxed QuickJS-ng (`32 MiB` heap cap, `512 KiB` stack cap, bytecode timeout, zero host FS/network) | `builtin_integration.rs`, `script_integration.rs`, `code_mode_integration.rs` |
+| 83 | `browser_run_code_unsafe` | — | `tools/script.rs` (`browser_run_code`) | `script` | **Intentional security upgrade:** upstream executes arbitrary Node `vm` code on the host. Replaced with sandboxed QuickJS-ng (`32 MiB` heap cap, `512 KiB` stack cap, bytecode timeout, zero host FS/network) | `builtin_integration.rs`, `script_integration.rs`, `code_mode_integration.rs` |
 
 ---
 

@@ -1,5 +1,5 @@
 //! MCP Markdown and `CallToolResult` formatter (independent Rust implementation).
-//! Section layout studied from upstream Playwright MCP (`response.ts`) for drop-in client compatibility.
+//! Structured Markdown section layout for drop-in MCP client compatibility.
 
 use crate::context::{PendingDialog, PendingFileChooser, TabHeader};
 use base64::Engine as _;

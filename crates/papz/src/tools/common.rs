@@ -1,5 +1,5 @@
 //! Core lifecycle and window management tools (`core` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/common.ts`.
+//! Implements common MCP browser utility tools (resize, close).
 
 use crate::config::Viewport;
 use crate::context::BrowserContextManager;

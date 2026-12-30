@@ -1,5 +1,5 @@
 //! WebStorage tools (`storage` capability): `localStorage` and `sessionStorage` CRUD.
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/webstorage.ts`.
+//! Implements the MCP web storage (`localStorage` / `sessionStorage`) tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::response::ToolResponse;

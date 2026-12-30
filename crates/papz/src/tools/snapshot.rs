@@ -1,5 +1,5 @@
 //! Accessibility snapshot and ref-based interaction tools (`core` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/snapshot.ts`.
+//! Implements the MCP accessibility snapshot and element interaction tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::engine::{BrowserEngine, MouseEvent, MouseEventType};

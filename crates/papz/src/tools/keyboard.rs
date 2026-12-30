@@ -1,5 +1,5 @@
 //! Keyboard input and typing tools (`core-input` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/keyboard.ts`.
+//! Implements the MCP keyboard input tool contract.
 
 use crate::cdp::CdpClient;
 use crate::context::BrowserContextManager;

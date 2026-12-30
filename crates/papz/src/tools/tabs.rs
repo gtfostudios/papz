@@ -1,5 +1,5 @@
 //! Tab management tool (`core-tabs` capability): list, new, close, select.
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/tabs.ts`.
+//! Implements the MCP browser tab management tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::response::ToolResponse;

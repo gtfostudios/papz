@@ -1,5 +1,5 @@
 //! CSS media feature emulation tool (`core` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/emulation.ts`.
+//! Implements the MCP viewport and device emulation tool contract.
 
 use crate::context::BrowserContextManager;
 #[cfg(test)]

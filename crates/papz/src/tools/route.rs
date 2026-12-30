@@ -1,5 +1,5 @@
 //! Network route mocking/aborting/header-modification tools (`network` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/route.ts`.
+//! Implements the MCP request interception / route mocking tool contract.
 
 use crate::context::{BrowserContextManager, RouteRule};
 use crate::response::ToolResponse;

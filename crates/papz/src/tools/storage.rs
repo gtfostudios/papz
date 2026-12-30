@@ -1,5 +1,5 @@
 //! Playwright-compatible storage state export & restore tools (`storage` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/storage.ts`.
+//! Implements the MCP storage state save/restore tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::response::ToolResponse;

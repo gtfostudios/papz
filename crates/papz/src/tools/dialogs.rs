@@ -1,5 +1,5 @@
 //! JavaScript modal dialog handler (`core` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/dialogs.ts`.
+//! Implements the MCP JavaScript dialog handling tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::response::ToolResponse;

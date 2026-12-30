@@ -1,5 +1,5 @@
 //! Console message inspection tool (`core` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/console.ts`.
+//! Implements the MCP browser console message tool contract.
 
 use crate::context::{BrowserContextManager, ConsoleEntry};
 use crate::response::ToolResponse;

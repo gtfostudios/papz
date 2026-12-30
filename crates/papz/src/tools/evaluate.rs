@@ -1,5 +1,5 @@
 //! JavaScript evaluation tool (`core` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/evaluate.ts`.
+//! Implements the MCP JavaScript evaluation tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::response::ToolResponse;

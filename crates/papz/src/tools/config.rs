@@ -1,5 +1,5 @@
 //! Config inspection tool (`config` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/config.ts`.
+//! Implements the MCP runtime configuration tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::response::ToolResponse;

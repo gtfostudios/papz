@@ -1,5 +1,5 @@
 //! W3C WebMCP (`navigator.modelContext`) page-tool discovery & invocation (`devtools` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/webmcp.ts` with untrusted-content
+//! Implements the MCP WebMCP tool contract with untrusted-content
 //! guardrails and same-origin iframe discovery.
 
 use crate::context::BrowserContextManager;

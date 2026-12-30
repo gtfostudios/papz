@@ -1,5 +1,5 @@
 //! PDF export tool (`pdf` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/pdf.ts`.
+//! Implements the MCP PDF export tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::engine::EngineCapabilities;

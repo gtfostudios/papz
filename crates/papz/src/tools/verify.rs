@@ -1,5 +1,5 @@
 //! Verification assertion tools (`testing` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/verify.ts`.
+//! Implements the MCP DOM assertion/verification tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::response::ToolResponse;

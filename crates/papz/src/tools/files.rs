@@ -1,5 +1,5 @@
 //! File upload (`Page.fileChooserOpened` + `DOM.setFileInputFiles`) and synthetic drag-drop tools.
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/files.ts`.
+//! Implements the MCP file upload tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::response::ToolResponse;

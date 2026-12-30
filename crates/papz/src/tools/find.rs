@@ -1,5 +1,5 @@
 //! Snapshot search tool (`core` capability): grep-like context snippets with YAML ancestor paths.
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/find.ts`.
+//! Implements the MCP element locator/search tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::response::ToolResponse;

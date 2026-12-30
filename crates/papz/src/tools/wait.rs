@@ -1,5 +1,5 @@
 //! Wait tool (`core` capability): wait for text appearance, disappearance, or fixed duration.
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/wait.ts`.
+//! Implements the MCP wait-for-condition tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::engine::BrowserEngine;

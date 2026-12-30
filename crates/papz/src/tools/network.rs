@@ -1,5 +1,5 @@
 //! Network request inspection tool (`core` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/network.ts`.
+//! Implements the MCP network request inspection tool contract.
 
 use crate::context::{BrowserContextManager, NetworkEntry};
 use crate::response::ToolResponse;

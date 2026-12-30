@@ -1,5 +1,5 @@
 //! Multi-field form fill tool (`core` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/form.ts`.
+//! Implements the MCP form-fill tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::engine::BrowserEngine;

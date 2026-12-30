@@ -1,5 +1,5 @@
 //! Navigation tools (`core-navigation` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/navigate.ts` and `tab.ts`.
+//! Implements the MCP navigation tool contract (`browser_navigate`, `browser_navigate_back`).
 
 use crate::context::BrowserContextManager;
 use crate::response::ToolResponse;
@@ -75,7 +75,7 @@ pub static BROWSER_RELOAD: ToolDef = ToolDef {
     handler: handle_reload,
 };
 
-/// Normalize a user-supplied URL matching Playwright MCP's `checkUrlAndNavigate`.
+/// Normalize a user-supplied URL for the MCP navigation contract.
 pub fn normalize_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

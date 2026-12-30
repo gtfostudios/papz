@@ -1,5 +1,5 @@
 //! Cookie storage tools (`storage` capability): list, get, set, delete, clear.
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/cookies.ts`.
+//! Implements the MCP cookie management tool contract.
 
 use crate::context::BrowserContextManager;
 use crate::response::ToolResponse;

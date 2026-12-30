@@ -1,5 +1,5 @@
 //! Coordinate-based mouse interaction tools (`vision` capability).
-//! Mirrors upstream `packages/playwright-core/src/tools/backend/mouse.ts`.
+//! Implements the MCP coordinate-based mouse input tool contract.
 
 use crate::cdp::CdpClient;
 use crate::context::BrowserContextManager;
