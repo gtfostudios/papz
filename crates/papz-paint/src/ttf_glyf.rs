@@ -1,11 +1,14 @@
-//! Clean-room `#![forbid(unsafe_code)]` TrueType (`head`, `maxp`, `hhea`, `hmtx`, `cmap`,
-//! `loca`, `glyf`) quadratic Bezier outline parser, exact signed-area analytic scanline
-//! coverage rasterizer, and `128 KiB` subpixel glyph alpha-mask atlas cache.
+//! Clean-room `#![forbid(unsafe_code)]` TrueType (`glyf`/`loca`) and OpenType CFF (`OTTO` /
+//! `CFF `) outline parser (with automatic WOFF 1.0 / WOFF 2.0 container unpacking), exact
+//! signed-area analytic scanline coverage rasterizer, and `128 KiB` subpixel glyph alpha-mask
+//! atlas cache.
 //!
 //! Zero external font/shaping crates: renders crisp anti-aliased outlines whenever a host `.ttf`
-//! font is discovered (or provided via `PAPZ_FONT_PATH`), while preserving `papz-paint`'s zero-font
-//! 5x7 bitmap glyph fallback on minimal container images.
+//! or `.otf` font is discovered (or provided via `PAPZ_FONT_PATH`), while preserving `papz-paint`'s
+//! zero-font 5x7 bitmap glyph fallback on minimal container images.
 
+use crate::cff::CffTable;
+use crate::woff::{is_woff1, is_woff2, unpack_woff_to_sfnt, WoffLimits};
 use papz_style::RgbaColor;
 use std::collections::HashMap;
 use std::path::Path;
@@ -32,7 +35,7 @@ const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
 const MAX_GLYPH_POINTS: usize = 2048;
 const MAX_COMPOSITE_DEPTH: u8 = 4;
 const MAX_TOTAL_COMPOSITE_COMPONENTS: usize = 64;
-const MAX_TOTAL_GLYPH_EDGES: usize = 8_192;
+pub(crate) const MAX_TOTAL_GLYPH_EDGES: usize = 8_192;
 
 const SYSTEM_TTF_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -43,30 +46,33 @@ const SYSTEM_TTF_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
     "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
     "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    "/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf",
+    "/usr/share/fonts/opentype/noto/NotoSans-Regular.otf",
+    "/usr/share/fonts/OTF/DejaVuSans.otf",
     "/System/Library/Fonts/Supplemental/Arial.ttf",
     "C:\\Windows\\Fonts\\arial.ttf",
 ];
 
 #[derive(Debug, Clone, Copy)]
-struct OutlineEdge {
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
+pub(crate) struct OutlineEdge {
+    pub(crate) x0: f32,
+    pub(crate) y0: f32,
+    pub(crate) x1: f32,
+    pub(crate) y1: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Affine2d {
-    a: f32,
-    b: f32,
-    c: f32,
-    d: f32,
-    dx: f32,
-    dy: f32,
+pub(crate) struct Affine2d {
+    pub(crate) a: f32,
+    pub(crate) b: f32,
+    pub(crate) c: f32,
+    pub(crate) d: f32,
+    pub(crate) dx: f32,
+    pub(crate) dy: f32,
 }
 
 impl Affine2d {
-    const IDENTITY: Self = Self {
+    pub(crate) const IDENTITY: Self = Self {
         a: 1.0,
         b: 0.0,
         c: 0.0,
@@ -76,7 +82,7 @@ impl Affine2d {
     };
 
     #[inline]
-    fn apply(self, x: f32, y: f32) -> (f32, f32) {
+    pub(crate) fn apply(self, x: f32, y: f32) -> (f32, f32) {
         (
             self.a * x + self.c * y + self.dx,
             self.b * x + self.d * y + self.dy,
@@ -84,7 +90,7 @@ impl Affine2d {
     }
 
     #[inline]
-    fn compose(self, child: Self) -> Self {
+    pub(crate) fn compose(self, child: Self) -> Self {
         let (dx, dy) = self.apply(child.dx, child.dy);
         Self {
             a: self.a * child.a + self.c * child.b,
@@ -97,7 +103,21 @@ impl Affine2d {
     }
 }
 
-/// Parsed TrueType font holding `cmap`, `hmtx`, `loca`, and raw `glyf` outline tables.
+#[derive(Debug, Clone)]
+enum FontOutlines {
+    TrueType {
+        long_loca: bool,
+        loca_range: (usize, usize),
+        glyf_range: (usize, usize),
+    },
+    Cff {
+        cff_range: (usize, usize),
+        cff: CffTable,
+    },
+}
+
+/// Parsed TrueType (`.ttf`), OpenType CFF (`OTTO` / `.otf`), or unpacked WOFF/WOFF2 font holding
+/// `cmap`, `hmtx`, and either `loca`/`glyf` or `CFF ` outline tables.
 #[derive(Debug, Clone)]
 pub struct TrueTypeFont {
     pub(crate) font_id: u32,
@@ -106,9 +126,7 @@ pub struct TrueTypeFont {
     pub ascender: i16,
     pub descender: i16,
     num_glyphs: u16,
-    long_loca: bool,
-    loca_range: (usize, usize),
-    glyf_range: (usize, usize),
+    outlines: FontOutlines,
     advances: Vec<u16>,
     cmap: HashMap<u32, u16>,
 }
@@ -137,7 +155,8 @@ pub fn system_default_truetype_font() -> Option<&'static TrueTypeFont> {
 }
 
 impl TrueTypeFont {
-    /// Loads and validates a TrueType `.ttf` file from disk (capped at 16 MiB).
+    /// Loads and validates a `.ttf`, `.otf` (`OTTO`), `.woff`, or `.woff2` file from disk
+    /// (capped at 16 MiB).
     #[must_use]
     pub fn from_file(path: &Path) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
@@ -148,17 +167,26 @@ impl TrueTypeFont {
         Self::from_bytes(bytes)
     }
 
-    /// Parses SFNT directory + `head`, `maxp`, `hhea`, `hmtx`, `cmap`, `loca`, and `glyf` tables.
+    /// Parses SFNT (`.ttf` / `OTTO` `.otf`), WOFF 1.0 (`wOFF`), or WOFF 2.0 (`wOF2`) font bytes.
     #[must_use]
-    pub fn from_bytes(data: Vec<u8>) -> Option<Self> {
+    pub fn from_bytes(raw: Vec<u8>) -> Option<Self> {
+        // 1. Unpack WOFF1/WOFF2 container bytes into standard SFNT when applicable.
+        let data = if is_woff1(&raw) || is_woff2(&raw) {
+            unpack_woff_to_sfnt(&raw, WoffLimits::default()).ok()?
+        } else {
+            raw
+        };
+
         if data.len() < 12 {
             return None;
         }
         let sfnt_ver = read_u32_be(&data, 0)?;
-        // Must be TrueType outline format (`0x00010000` or `true`), not CFF (`OTTO`).
-        if !matches!(sfnt_ver, 0x0001_0000 | 0x7472_7565) {
-            return None;
-        }
+        // TrueType (`0x00010000` / `true`) or OpenType CFF (`OTTO`).
+        let is_otto = match sfnt_ver {
+            0x0001_0000 | 0x7472_7565 => false,
+            0x4F54_544F => true,
+            _ => return None,
+        };
         let num_tables = usize::from(read_u16_be(&data, 4)?);
         if num_tables == 0 || num_tables > 128 || data.len() < 12 + num_tables * 16 {
             return None;
@@ -171,6 +199,7 @@ impl TrueTypeFont {
         let mut cmap_r = None;
         let mut loca_r = None;
         let mut glyf_r = None;
+        let mut cff_r = None;
 
         for idx in 0..num_tables {
             let rec_off = 12 + idx * 16;
@@ -189,6 +218,7 @@ impl TrueTypeFont {
                 b"cmap" => cmap_r = Some((offset, end)),
                 b"loca" => loca_r = Some((offset, end)),
                 b"glyf" => glyf_r = Some((offset, end)),
+                b"CFF " => cff_r = Some((offset, end)),
                 _ => {}
             }
         }
@@ -197,26 +227,46 @@ impl TrueTypeFont {
         let maxp = &data[maxp_r?.0..maxp_r?.1];
         let hhea = &data[hhea_r?.0..hhea_r?.1];
         let hmtx = &data[hmtx_r?.0..hmtx_r?.1];
-        let loca_range = loca_r?;
-        let glyf_range = glyf_r?;
 
         if head.len() < 54 || maxp.len() < 6 || hhea.len() < 36 {
             return None;
         }
         let units_per_em = read_u16_be(head, 18)?.max(64);
-        let loc_fmt = read_i16_be(head, 50)?;
-        if !matches!(loc_fmt, 0 | 1) {
+        let maxp_glyphs = read_u16_be(maxp, 4)?;
+        if maxp_glyphs == 0 {
             return None;
         }
-        let long_loca = loc_fmt == 1;
-        let num_glyphs = read_u16_be(maxp, 4)?;
-        if num_glyphs == 0 {
-            return None;
-        }
-        let needed_loca = (usize::from(num_glyphs) + 1) * if long_loca { 4 } else { 2 };
-        if loca_range.1 - loca_range.0 < needed_loca {
-            return None;
-        }
+
+        // 2. Validate outline tables for TrueType (`loca`+`glyf`) or OpenType CFF (`CFF `).
+        let (outlines, num_glyphs) = if is_otto {
+            let cff_range = cff_r?;
+            let cff = CffTable::parse(&data[cff_range.0..cff_range.1], units_per_em)?;
+            let ng = maxp_glyphs.min(cff.num_glyphs);
+            if ng == 0 {
+                return None;
+            }
+            (FontOutlines::Cff { cff_range, cff }, ng)
+        } else {
+            let loca_range = loca_r?;
+            let glyf_range = glyf_r?;
+            let loc_fmt = read_i16_be(head, 50)?;
+            if !matches!(loc_fmt, 0 | 1) {
+                return None;
+            }
+            let long_loca = loc_fmt == 1;
+            let needed_loca = (usize::from(maxp_glyphs) + 1) * if long_loca { 4 } else { 2 };
+            if loca_range.1 - loca_range.0 < needed_loca {
+                return None;
+            }
+            (
+                FontOutlines::TrueType {
+                    long_loca,
+                    loca_range,
+                    glyf_range,
+                },
+                maxp_glyphs,
+            )
+        };
 
         let ascender = read_i16_be(hhea, 4)?;
         let descender = read_i16_be(hhea, 6)?;
@@ -240,12 +290,22 @@ impl TrueTypeFont {
             ascender,
             descender,
             num_glyphs,
-            long_loca,
-            loca_range,
-            glyf_range,
+            outlines,
             advances,
             cmap,
         })
+    }
+
+    /// Returns `true` when this font uses OpenType CFF (`OTTO` / `CFF `) cubic outlines.
+    #[must_use]
+    pub fn is_cff(&self) -> bool {
+        matches!(self.outlines, FontOutlines::Cff { .. })
+    }
+
+    /// Returns the underlying standard SFNT bytes (already unpacked if loaded from WOFF/WOFF2).
+    #[must_use]
+    pub fn sfnt_bytes(&self) -> &[u8] {
+        &self.data
     }
 
     /// Maps a Unicode scalar value to a TrueType glyph index (`0` if unmapped).
@@ -272,13 +332,19 @@ impl TrueTypeFont {
         (f32::from(units) / f32::from(self.units_per_em)) * font_size_px
     }
 
-    fn glyph_slice(&self, gid: u16) -> Option<&[u8]> {
+    fn glyph_slice(
+        &self,
+        gid: u16,
+        long_loca: bool,
+        loca_range: (usize, usize),
+        glyf_range: (usize, usize),
+    ) -> Option<&[u8]> {
         if gid >= self.num_glyphs {
             return None;
         }
-        let loca = &self.data[self.loca_range.0..self.loca_range.1];
+        let loca = &self.data[loca_range.0..loca_range.1];
         let idx = usize::from(gid);
-        let (start, end) = if self.long_loca {
+        let (start, end) = if long_loca {
             (
                 read_u32_be(loca, idx * 4)? as usize,
                 read_u32_be(loca, (idx + 1) * 4)? as usize,
@@ -292,7 +358,7 @@ impl TrueTypeFont {
         if start >= end {
             return Some(&[]);
         }
-        let glyf = &self.data[self.glyf_range.0..self.glyf_range.1];
+        let glyf = &self.data[glyf_range.0..glyf_range.1];
         glyf.get(start..end)
     }
 
@@ -304,25 +370,36 @@ impl TrueTypeFont {
         comp_budget: &mut usize,
         edges: &mut Vec<OutlineEdge>,
     ) -> bool {
-        if depth > MAX_COMPOSITE_DEPTH || edges.len() >= MAX_TOTAL_GLYPH_EDGES {
+        if gid >= self.num_glyphs || depth > MAX_COMPOSITE_DEPTH || edges.len() >= MAX_TOTAL_GLYPH_EDGES {
             return false;
         }
-        let Some(slice) = self.glyph_slice(gid) else {
-            return false;
-        };
-        if slice.is_empty() {
-            return true;
-        }
-        if slice.len() < 10 {
-            return false;
-        }
-        let Some(num_contours) = read_i16_be(slice, 0) else {
-            return false;
-        };
-        if num_contours >= 0 {
-            self.decode_simple_glyph(slice, num_contours as usize, xf, edges)
-        } else {
-            self.decode_composite_glyph(slice, xf, depth, comp_budget, edges)
+        match &self.outlines {
+            FontOutlines::Cff { cff_range, cff } => {
+                cff.collect_glyph_edges(&self.data[cff_range.0..cff_range.1], gid, xf, edges)
+            }
+            FontOutlines::TrueType {
+                long_loca,
+                loca_range,
+                glyf_range,
+            } => {
+                let Some(slice) = self.glyph_slice(gid, *long_loca, *loca_range, *glyf_range) else {
+                    return false;
+                };
+                if slice.is_empty() {
+                    return true;
+                }
+                if slice.len() < 10 {
+                    return false;
+                }
+                let Some(num_contours) = read_i16_be(slice, 0) else {
+                    return false;
+                };
+                if num_contours >= 0 {
+                    self.decode_simple_glyph(slice, num_contours as usize, xf, edges)
+                } else {
+                    self.decode_composite_glyph(slice, xf, depth, comp_budget, edges)
+                }
+            }
         }
     }
 
@@ -1129,7 +1206,7 @@ fn flatten_quad_bezier(
 }
 
 #[inline]
-fn push_edge(edges: &mut Vec<OutlineEdge>, a: (f32, f32), b: (f32, f32)) {
+pub(crate) fn push_edge(edges: &mut Vec<OutlineEdge>, a: (f32, f32), b: (f32, f32)) {
     if (a.1 - b.1).abs() > 1e-4 {
         edges.push(OutlineEdge {
             x0: a.0,

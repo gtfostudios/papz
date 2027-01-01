@@ -6,20 +6,36 @@
 
 use std::collections::HashMap;
 
-/// Parsed horizontal typography metrics from an SFNT (`.ttf` / `.otf`) font file.
+/// Parsed horizontal typography metrics from an SFNT (`.ttf`, `OTTO` `.otf`, or unpacked
+/// WOFF/WOFF2) font file.
 #[derive(Debug, Clone)]
 pub struct SfntFontMetrics {
     pub units_per_em: u16,
     pub ascender: i16,
     pub descender: i16,
     pub line_gap: i16,
+    is_cff: bool,
     advances: Vec<u16>,
     cmap: HashMap<u32, u16>,
 }
 
 impl SfntFontMetrics {
+    /// Alias for [`Self::from_ttf_bytes`] accepting TrueType (`.ttf`), OpenType CFF (`OTTO`
+    /// `.otf`), or SFNT bytes unpacked from WOFF/WOFF2 containers.
+    #[must_use]
+    pub fn from_sfnt_bytes(data: &[u8]) -> Option<Self> {
+        Self::from_ttf_bytes(data)
+    }
+
+    /// Returns `true` if this SFNT font uses the OpenType CFF (`OTTO`) outline flavor.
+    #[must_use]
+    pub const fn is_cff(&self) -> bool {
+        self.is_cff
+    }
+
     /// Parses `head`, `hhea`, `hmtx`, and `cmap` (Format 4 BMP & Format 12 full Unicode) from
-    /// raw SFNT font bytes with bounds-checked slicing (`None` on truncated or non-SFNT data).
+    /// raw SFNT font bytes (`0x00010000`, `true`, or `OTTO`, including unpacked WOFF/WOFF2)
+    /// with bounds-checked slicing (`None` on truncated or non-SFNT data).
     #[must_use]
     pub fn from_ttf_bytes(data: &[u8]) -> Option<Self> {
         if data.len() < 12 {
@@ -27,9 +43,11 @@ impl SfntFontMetrics {
         }
         let sfnt_ver = read_u32_be(data, 0)?;
         // TrueType (`0x00010000` / `true`) or OpenType CFF (`OTTO`).
-        if !matches!(sfnt_ver, 0x0001_0000 | 0x7472_7565 | 0x4F54_544F) {
-            return None;
-        }
+        let is_cff = match sfnt_ver {
+            0x0001_0000 | 0x7472_7565 => false,
+            0x4F54_544F => true,
+            _ => return None,
+        };
         let num_tables = usize::from(read_u16_be(data, 4)?);
         if num_tables == 0 || num_tables > 128 || data.len() < 12 + num_tables * 16 {
             return None;
@@ -84,6 +102,7 @@ impl SfntFontMetrics {
             ascender,
             descender,
             line_gap,
+            is_cff,
             advances,
             cmap,
         })
@@ -157,6 +176,9 @@ fn parse_cmap_format12(cmap: &[u8], off: usize, out: &mut HashMap<u32, u16>) {
         ) else {
             break;
         };
+        if end_cp < start_cp {
+            continue;
+        }
         let span = end_cp.saturating_sub(start_cp).min(2048);
         for d in 0..=span {
             if out.len() >= 16_384 {
@@ -190,6 +212,9 @@ fn parse_cmap_format4(cmap: &[u8], off: usize, out: &mut HashMap<u32, u16>) {
         };
         if start_c == 0xFFFF {
             break;
+        }
+        if end_c < start_c {
+            continue;
         }
         let span = end_c.saturating_sub(start_c).min(1024);
         for d in 0..=span {
@@ -407,6 +432,7 @@ mod tests {
         }
 
         let metrics = SfntFontMetrics::from_ttf_bytes(&ttf).expect("valid sfnt");
+        assert!(!metrics.is_cff());
         assert_eq!(metrics.units_per_em, 1000);
         assert!((metrics.char_advance_px('A', 20.0) - 12.0).abs() < 0.01);
 
@@ -421,5 +447,13 @@ mod tests {
         );
         assert!(w <= 120.0);
         assert!(h >= 42.0);
+
+        // Verify OpenType CFF (`OTTO`) SFNT signature is recognized via `from_sfnt_bytes`.
+        let mut otto = ttf;
+        otto[0..4].copy_from_slice(b"OTTO");
+        let otto_metrics = SfntFontMetrics::from_sfnt_bytes(&otto).expect("valid OTTO sfnt");
+        assert!(otto_metrics.is_cff());
+        assert_eq!(otto_metrics.units_per_em, 1000);
+        assert!((otto_metrics.char_advance_px('A', 20.0) - 12.0).abs() < 0.01);
     }
 }

@@ -5,9 +5,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cff;
 pub mod image;
 pub mod sheet;
 pub mod ttf_glyf;
+pub mod woff;
 
 pub use image::{
     blit_image_into_band, decode_image_rgba, decode_png_rgba_with_limits, DecodedImage,
@@ -18,6 +20,10 @@ pub use sheet::{
     SheetOptions, SheetTile,
 };
 pub use ttf_glyf::{system_default_truetype_font, TrueTypeFont};
+pub use woff::{
+    is_sfnt, is_woff1, is_woff2, unpack_font_to_sfnt, unpack_woff1, unpack_woff2,
+    unpack_woff_to_sfnt, WoffError, WoffLimits,
+};
 
 use papz_layout::LayoutRect;
 use papz_math::fast_hash_bytes;
