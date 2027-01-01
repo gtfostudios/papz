@@ -13,7 +13,7 @@ use std::time::Duration;
 #[command(
     name = "papz",
     version,
-    about = "Fast Rust browser MCP server (87 tools; Builtin, Chromium, Firefox, WebKit, Servo) & headless QA CLI"
+    about = "Fast Rust browser MCP server (89 tools; Builtin, Chromium, Firefox, WebKit, Servo) & headless QA CLI"
 )]
 pub struct CliArgs {
     /// Path to TOML v1.1 browser/MCP configuration file (`papz.toml`).

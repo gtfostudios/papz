@@ -261,6 +261,42 @@ pub struct EngineTelemetry {
     pub network: Vec<EngineNetworkRecord>,
 }
 
+/// Default and maximum node counts returned by `browser_query_ax` / `page.queryAx`.
+pub const DEFAULT_QUERY_AX_LIMIT: usize = 50;
+pub const MAX_QUERY_AX_LIMIT: usize = 500;
+
+/// Protocol-agnostic filter criteria for targeted ARIA / accessibility tree queries.
+#[derive(Debug, Clone)]
+pub struct EngineAxQueryFilter {
+    pub role: Option<String>,
+    pub name: Option<String>,
+    pub exact_name: bool,
+    pub checked: Option<bool>,
+    pub disabled: Option<bool>,
+    pub expanded: Option<bool>,
+    pub selected: Option<bool>,
+    pub focused: Option<bool>,
+    pub limit: usize,
+    pub include_hidden: bool,
+}
+
+impl Default for EngineAxQueryFilter {
+    fn default() -> Self {
+        Self {
+            role: None,
+            name: None,
+            exact_name: false,
+            checked: None,
+            disabled: None,
+            expanded: None,
+            selected: None,
+            focused: None,
+            limit: DEFAULT_QUERY_AX_LIMIT,
+            include_hidden: false,
+        }
+    }
+}
+
 /// Protocol-agnostic async browser engine interface shared across MCP tools and QA CLI.
 pub trait BrowserEngine: Send + Sync {
     fn kind(&self) -> BrowserKind;
@@ -493,7 +529,209 @@ pub trait BrowserEngine: Send + Sync {
             }))
         })
     }
+
+    /// Execute a targeted ARIA / accessibility tree query returning compact OWASP LLM01 framed
+    /// node descriptors (`ref`, `nodeId`, `role`, `name`, `value`, `tag`, `states`, `bounds`).
+    fn query_ax<'a>(
+        &'a self,
+        tab: &'a str,
+        filter: &'a EngineAxQueryFilter,
+        timeout: Duration,
+    ) -> EngineFuture<'a, Value> {
+        Box::pin(async move {
+            let filter_json = serde_json::to_string(&json!({
+                "role": filter.role,
+                "name": filter.name,
+                "exact": filter.exact_name,
+                "checked": filter.checked,
+                "disabled": filter.disabled,
+                "expanded": filter.expanded,
+                "selected": filter.selected,
+                "focused": filter.focused,
+                "limit": filter.limit.clamp(1, MAX_QUERY_AX_LIMIT),
+                "includeHidden": filter.include_hidden,
+            }))?;
+            let expr = format!("({EXTERNAL_QUERY_AX_JS})({filter_json})");
+            let eval = self.evaluate(tab, &expr, false, timeout).await?;
+            if let Some(exc) = eval.exception {
+                return Err(anyhow!("query_ax evaluation failed: {exc}"));
+            }
+            let raw = eval.value.unwrap_or_else(|| json!({ "nodes": [] }));
+            Ok(crate::tools::ax_query::normalize_js_ax_nodes(&raw, filter))
+        })
+    }
 }
+
+const EXTERNAL_QUERY_AX_JS: &str = r#"((f) => {
+    const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+    const roleOf = (el) => {
+        const exp = (el.getAttribute('role') || '').trim().toLowerCase();
+        if (exp) return exp;
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'a' && el.hasAttribute('href')) return 'link';
+        if (tag === 'button') return 'button';
+        if (/^h[1-6]$/.test(tag)) return 'heading';
+        if (tag === 'input') {
+            const ty = (el.getAttribute('type') || 'text').toLowerCase();
+            if (ty === 'checkbox') return 'checkbox';
+            if (ty === 'radio') return 'radio';
+            if (ty === 'submit' || ty === 'button' || ty === 'reset') return 'button';
+            if (ty === 'search') return 'searchbox';
+            if (ty === 'hidden') return 'generic';
+            return 'textbox';
+        }
+        if (tag === 'textarea') return 'textbox';
+        if (tag === 'select') return 'combobox';
+        if (tag === 'option') return 'option';
+        if (tag === 'nav') return 'navigation';
+        if (tag === 'main') return 'main';
+        if (tag === 'header') return 'banner';
+        if (tag === 'footer') return 'contentinfo';
+        if (tag === 'article') return 'article';
+        if (tag === 'aside') return 'complementary';
+        if (tag === 'section') return 'region';
+        if (tag === 'form') return 'form';
+        if (tag === 'dialog') return 'dialog';
+        if (tag === 'img') return 'img';
+        if (tag === 'ul' || tag === 'ol') return 'list';
+        if (tag === 'li') return 'listitem';
+        if (tag === 'table') return 'table';
+        if (tag === 'tr') return 'row';
+        if (tag === 'td') return 'cell';
+        if (tag === 'th') return 'columnheader';
+        if (tag === 'p') return 'paragraph';
+        return 'generic';
+    };
+    const nameOf = (el, role) => {
+        const al = el.getAttribute('aria-label');
+        if (al && al.trim()) return norm(al);
+        const alb = el.getAttribute('aria-labelledby');
+        if (alb) {
+            const t = alb.split(/\s+/).map((id) => {
+                const n = document.getElementById(id);
+                return n ? norm(n.innerText || n.textContent) : '';
+            }).filter(Boolean).join(' ');
+            if (t) return t;
+        }
+        if (el.id) {
+            const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+            if (lbl) {
+                const t = norm(lbl.innerText || lbl.textContent);
+                if (t) return t;
+            }
+        }
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'img') return norm(el.getAttribute('alt'));
+        if (tag === 'input' || tag === 'textarea') {
+            const ph = norm(el.getAttribute('placeholder'));
+            if (ph) return ph;
+            const ty = (el.getAttribute('type') || '').toLowerCase();
+            if (ty === 'submit' || ty === 'button' || ty === 'reset') return norm(el.value);
+        }
+        if (['heading','button','link','option','cell','columnheader','tab','menuitem','menuitemcheckbox','menuitemradio','switch','treeitem'].includes(role)) {
+            const t = norm(el.innerText || el.textContent);
+            if (t) return t;
+        }
+        return norm(el.getAttribute('title'));
+    };
+    const isHidden = (el) => {
+        if (el.hidden) return true;
+        if (el.getAttribute('aria-hidden') === 'true') return true;
+        const cs = getComputedStyle(el);
+        return cs.display === 'none' || cs.visibility === 'hidden';
+    };
+    const roleFilter = f.role ? String(f.role).toLowerCase() : null;
+    const nameFilter = f.name ? String(f.name) : null;
+    const nameFilterLow = nameFilter ? nameFilter.toLowerCase() : null;
+    const limit = Math.max(1, Math.min(500, Number(f.limit || 50)));
+    const activeEl = document.activeElement;
+    if (!window.__cdpMcpRefs) window.__cdpMcpRefs = new Map();
+    const refs = window.__cdpMcpRefs;
+    const elToRef = new Map();
+    let maxRef = 0;
+    for (const [k, v] of refs.entries()) {
+        const m = /^e(\d+)$/.exec(k);
+        if (m) maxRef = Math.max(maxRef, Number(m[1]));
+        elToRef.set(v, k);
+    }
+    const ensureRef = (el) => {
+        let r = elToRef.get(el);
+        if (!r) {
+            maxRef += 1;
+            r = 'e' + maxRef;
+            refs.set(r, el);
+            elToRef.set(el, r);
+        }
+        return r;
+    };
+    const nodes = [];
+    let totalMatched = 0;
+    let truncated = false;
+    const all = document.body ? document.body.querySelectorAll('*') : [];
+    for (let i = 0; i < all.length; i++) {
+        const el = all[i];
+        if (!f.includeHidden && isHidden(el)) continue;
+        const role = roleOf(el);
+        if (role === 'generic' && roleFilter !== 'generic' && !el.hasAttribute('aria-label')) continue;
+        if (roleFilter && role !== roleFilter) continue;
+        const name = nameOf(el, role);
+        if (nameFilter) {
+            const ok = f.exact ? (name === nameFilter) : name.toLowerCase().includes(nameFilterLow);
+            if (!ok) continue;
+        }
+        const ac = el.getAttribute('aria-checked');
+        let checked = null;
+        if (ac === 'true') checked = true;
+        else if (ac === 'false') checked = false;
+        else if (role === 'checkbox' || role === 'radio' || role === 'switch') checked = Boolean(el.checked);
+        const disabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
+        const ae = el.getAttribute('aria-expanded');
+        let expanded = null;
+        if (ae === 'true') expanded = true;
+        else if (ae === 'false') expanded = false;
+        else if (el.tagName.toLowerCase() === 'details') expanded = Boolean(el.open);
+        const asel = el.getAttribute('aria-selected');
+        let selected = null;
+        if (asel === 'true') selected = true;
+        else if (asel === 'false') selected = false;
+        else if (el.tagName.toLowerCase() === 'option') selected = Boolean(el.selected);
+        const focused = el === activeEl && el !== document.body && el !== document.documentElement;
+        if (typeof f.checked === 'boolean' && checked !== f.checked) continue;
+        if (typeof f.disabled === 'boolean' && disabled !== f.disabled) continue;
+        if (typeof f.expanded === 'boolean' && expanded !== f.expanded) continue;
+        if (typeof f.selected === 'boolean' && selected !== f.selected) continue;
+        if (typeof f.focused === 'boolean' && focused !== f.focused) continue;
+        totalMatched += 1;
+        if (nodes.length >= limit) {
+            truncated = true;
+            continue;
+        }
+        const tag = el.tagName.toLowerCase();
+        const r = el.getBoundingClientRect();
+        const bounds = (r.width > 0 || r.height > 0) ? { x: r.x, y: r.y, width: r.width, height: r.height } : null;
+        let level = null;
+        if (role === 'heading') {
+            const al = el.getAttribute('aria-level');
+            level = al ? Number(al) : (Number(tag.slice(1)) || null);
+        }
+        let value = null;
+        if (['textbox','searchbox','combobox','spinbutton','slider'].includes(role)) {
+            const v = el.value ?? el.getAttribute('aria-valuenow');
+            if (v !== undefined && v !== null && String(v).length > 0) value = String(v);
+        }
+        nodes.push({
+            ref: ensureRef(el),
+            nodeId: i + 1,
+            role,
+            name,
+            value,
+            tag,
+            states: { checked, disabled, expanded, selected, focused, level },
+            bounds
+        });
+    }
+    return { totalMatched, truncated, nodes };
+})"#;
 
 const EXTERNAL_PAGE_STATE_JS: &str = r#"(() => {
     const ensureTracker = () => {
@@ -1011,6 +1249,31 @@ impl BrowserEngine for BuiltinEngine {
                 "damagedNodes": nodes,
                 "boundingRect": bounding_rect,
             }))
+        })
+    }
+
+    fn query_ax<'a>(
+        &'a self,
+        tab: &'a str,
+        filter: &'a EngineAxQueryFilter,
+        _timeout: Duration,
+    ) -> EngineFuture<'a, Value> {
+        let dom_filter = papz_builtin::AxQueryFilter {
+            role: filter.role.clone(),
+            name: filter.name.clone(),
+            exact_name: filter.exact_name,
+            checked: filter.checked,
+            disabled: filter.disabled,
+            expanded: filter.expanded,
+            selected: filter.selected,
+            focused: filter.focused,
+            limit: filter.limit.clamp(1, MAX_QUERY_AX_LIMIT),
+            include_hidden: filter.include_hidden,
+        };
+        let res = self.inner.query_ax(tab, &dom_filter);
+        Box::pin(async move {
+            let outcome = res?;
+            Ok(crate::tools::ax_query::normalize_builtin_ax_outcome(outcome))
         })
     }
 }
@@ -1536,6 +1799,181 @@ impl BrowserEngine for CdpEngine {
                     .unwrap_or("")
                     .to_string(),
             })
+        })
+    }
+
+    fn query_ax<'a>(
+        &'a self,
+        tab: &'a str,
+        filter: &'a EngineAxQueryFilter,
+        timeout: Duration,
+    ) -> EngineFuture<'a, Value> {
+        Box::pin(async move {
+            // 1. Best-effort enable Accessibility domain on the target session.
+            let _ = self
+                .cdp
+                .call(Some(tab), "Accessibility.enable", json!({}), timeout)
+                .await;
+
+            // 2. Prefer `Accessibility.queryAXTree` when `role` or exact `name` is provided
+            //    (Chromium matches `accessibleName` strictly, so substring `name` falls back to
+            //    filtered `Accessibility.getFullAXTree`).
+            let can_use_query_ax = filter.role.is_some()
+                || (filter.name.is_some() && filter.exact_name);
+            let mut raw_nodes: Option<Vec<Value>> = None;
+            let mut source = "cdp-getFullAXTree";
+
+            if can_use_query_ax {
+                if let Ok(doc) = self
+                    .cdp
+                    .call(Some(tab), "DOM.getDocument", json!({ "depth": 0 }), timeout)
+                    .await
+                {
+                    let root_backend = doc.pointer("/root/backendNodeId").and_then(Value::as_i64);
+                    let root_node_id = doc.pointer("/root/nodeId").and_then(Value::as_i64);
+                    let mut params = serde_json::Map::new();
+                    if let Some(bid) = root_backend {
+                        params.insert("backendNodeId".to_string(), json!(bid));
+                    } else if let Some(nid) = root_node_id {
+                        params.insert("nodeId".to_string(), json!(nid));
+                    }
+                    if let Some(ref role) = filter.role {
+                        params.insert("role".to_string(), json!(role.to_ascii_lowercase()));
+                    }
+                    if filter.exact_name {
+                        if let Some(ref name) = filter.name {
+                            params.insert("accessibleName".to_string(), json!(name));
+                        }
+                    }
+                    if params.contains_key("backendNodeId") || params.contains_key("nodeId") {
+                        if let Ok(res) = self
+                            .cdp
+                            .call(
+                                Some(tab),
+                                "Accessibility.queryAXTree",
+                                Value::Object(params),
+                                timeout,
+                            )
+                            .await
+                        {
+                            if let Some(arr) = res.get("nodes").and_then(Value::as_array) {
+                                raw_nodes = Some(arr.clone());
+                                source = "cdp-queryAXTree";
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Fallback to `Accessibility.getFullAXTree` when `queryAXTree` is unsupported or
+            //    not applicable (e.g., state-only or substring name filter).
+            let raw_nodes = match raw_nodes {
+                Some(n) => n,
+                None => {
+                    let res = self
+                        .cdp
+                        .call(Some(tab), "Accessibility.getFullAXTree", json!({}), timeout)
+                        .await?;
+                    res.get("nodes")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                }
+            };
+
+            // 4. First-pass filter to identify matched backendDOMNodeIds, then enrich tag/bounds
+            //    for the capped result set so giant trees never trigger unbounded CDP round-trips.
+            let empty_meta = std::collections::HashMap::new();
+            let prelim = crate::tools::ax_query::normalize_cdp_ax_nodes(
+                &raw_nodes,
+                filter,
+                &empty_meta,
+                source,
+            );
+            let mut dom_meta = std::collections::HashMap::new();
+            if let Some(matched) = prelim.get("nodes").and_then(Value::as_array) {
+                for node in matched.iter().take(filter.limit.clamp(1, MAX_QUERY_AX_LIMIT)) {
+                    let Some(bid) = node.get("nodeId").and_then(Value::as_i64) else {
+                        continue;
+                    };
+                    if bid <= 0 || dom_meta.contains_key(&bid) {
+                        continue;
+                    }
+                    let mut entry = crate::tools::ax_query::CdpNodeDomMeta::default();
+                    if let Ok(desc) = self
+                        .cdp
+                        .call(
+                            Some(tab),
+                            "DOM.describeNode",
+                            json!({ "backendNodeId": bid }),
+                            timeout,
+                        )
+                        .await
+                    {
+                        entry.tag = desc
+                            .pointer("/node/localName")
+                            .or_else(|| desc.pointer("/node/nodeName"))
+                            .and_then(Value::as_str)
+                            .map(str::to_ascii_lowercase)
+                            .filter(|s| !s.is_empty());
+                    }
+                    if let Ok(bm) = self
+                        .cdp
+                        .call(
+                            Some(tab),
+                            "DOM.getBoxModel",
+                            json!({ "backendNodeId": bid }),
+                            timeout,
+                        )
+                        .await
+                    {
+                        if let Some(quad) = bm
+                            .pointer("/model/border")
+                            .or_else(|| bm.pointer("/model/content"))
+                            .and_then(Value::as_array)
+                        {
+                            if quad.len() >= 8 {
+                                let xs = [
+                                    quad[0].as_f64().unwrap_or(0.0),
+                                    quad[2].as_f64().unwrap_or(0.0),
+                                    quad[4].as_f64().unwrap_or(0.0),
+                                    quad[6].as_f64().unwrap_or(0.0),
+                                ];
+                                let ys = [
+                                    quad[1].as_f64().unwrap_or(0.0),
+                                    quad[3].as_f64().unwrap_or(0.0),
+                                    quad[5].as_f64().unwrap_or(0.0),
+                                    quad[7].as_f64().unwrap_or(0.0),
+                                ];
+                                let min_x = xs.into_iter().fold(f64::INFINITY, f64::min);
+                                let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                                let min_y = ys.into_iter().fold(f64::INFINITY, f64::min);
+                                let max_y = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                                let w = (max_x - min_x).max(0.0);
+                                let h = (max_y - min_y).max(0.0);
+                                if w > 0.0 || h > 0.0 {
+                                    entry.bounds = Some(json!({
+                                        "x": min_x,
+                                        "y": min_y,
+                                        "width": w,
+                                        "height": h,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    if entry.tag.is_some() || entry.bounds.is_some() {
+                        dom_meta.insert(bid, entry);
+                    }
+                }
+            }
+
+            Ok(crate::tools::ax_query::normalize_cdp_ax_nodes(
+                &raw_nodes,
+                filter,
+                &dom_meta,
+                source,
+            ))
         })
     }
 }

@@ -15,6 +15,7 @@ mod js_worker;
 use anyhow::{anyhow, Result};
 #[cfg(feature = "quickjs")]
 use js_worker::TabJsWorker;
+pub use papz_dom::{AxNodeStates, AxQueryFilter, AxQueryNode, AxQueryOutcome, InlineEvictionStats};
 use papz_dom::{decode_html_bytes, encode_urlencoded_pairs, ArenaDom, TagAtom, NONE_ID};
 use papz_layout::{probe_image_dimensions, LayoutRect};
 use papz_math::{lz4_compress_block, lz4_decompress_block};
@@ -221,6 +222,7 @@ impl TabDocState {
     pub(crate) fn ensure_layout(&mut self) {
         self.touch_and_unpark();
         if self.layout_dirty {
+            self.dom.viewport_scroll_y = self.scroll_y as f32;
             self.dom.compute_layout(self.viewport_w, self.viewport_h);
             self.layout_dirty = false;
         }
@@ -443,6 +445,7 @@ impl BuiltinBrowser {
             // Always reclaim derived Stage-2 layout/style maps and excess Vec capacity.
             doc.dom.computed_styles = HashMap::new();
             doc.dom.layout_boxes = HashMap::new();
+            doc.dom.clear_layout_cache();
             doc.layout_dirty = true;
             doc.dom.slots.shrink_to_fit();
             doc.dom.attr_entries.shrink_to_fit();
@@ -598,7 +601,8 @@ impl BuiltinBrowser {
         }
     }
 
-    /// Scroll the active tab viewport by `(delta_x, delta_y)` pixels, clamped to document bounds.
+    /// Scroll the active tab viewport by `(delta_x, delta_y)` pixels, clamped to document bounds,
+    /// and run the offscreen inline-text eviction / lazy re-hydration pass for the new scroll window.
     pub fn scroll_by(&self, tab_id: &str, delta_x: f64, delta_y: f64) {
         if let Some(tab) = self.get_tab(tab_id) {
             if let Ok(mut doc) = tab.doc.lock() {
@@ -607,11 +611,15 @@ impl BuiltinBrowser {
                 let max_y = (f64::from(doc.dom.scroll_height) - f64::from(doc.viewport_h)).max(0.0);
                 doc.scroll_x = (doc.scroll_x + delta_x).clamp(0.0, max_x);
                 doc.scroll_y = (doc.scroll_y + delta_y).clamp(0.0, max_y);
+                let sy = doc.scroll_y as f32;
+                let vh = doc.viewport_h as f32;
+                let _ = doc.dom.compact_offscreen_inline_text(sy, vh);
             }
         }
     }
 
-    /// Set absolute viewport scroll offset `(x, y)` clamped to document scroll bounds.
+    /// Set absolute viewport scroll offset `(x, y)` clamped to document scroll bounds,
+    /// and run the offscreen inline-text eviction / lazy re-hydration pass for the new scroll window.
     pub fn scroll_to(&self, tab_id: &str, x: f64, y: f64) {
         if let Some(tab) = self.get_tab(tab_id) {
             if let Ok(mut doc) = tab.doc.lock() {
@@ -620,8 +628,24 @@ impl BuiltinBrowser {
                 let max_y = (f64::from(doc.dom.scroll_height) - f64::from(doc.viewport_h)).max(0.0);
                 doc.scroll_x = x.clamp(0.0, max_x);
                 doc.scroll_y = y.clamp(0.0, max_y);
+                let sy = doc.scroll_y as f32;
+                let vh = doc.viewport_h as f32;
+                let _ = doc.dom.compact_offscreen_inline_text(sy, vh);
             }
         }
+    }
+
+    /// Return current offscreen inline-text eviction and residency metrics for `tab_id`.
+    #[must_use]
+    pub fn inline_eviction_stats(&self, tab_id: &str) -> InlineEvictionStats {
+        let Some(tab) = self.get_tab(tab_id) else {
+            return InlineEvictionStats::default();
+        };
+        let Ok(mut doc) = tab.doc.lock() else {
+            return InlineEvictionStats::default();
+        };
+        doc.ensure_layout();
+        doc.dom.inline_eviction_stats()
     }
 
     /// Return DOM nodes and unioned paint-damage bounding rect mutated strictly after `since_seq`.
@@ -1204,6 +1228,19 @@ impl BuiltinBrowser {
             .map_err(|e| anyhow!("{e}"))?;
         doc.meta_revision = doc.meta_revision.wrapping_add(1);
         Ok(yaml)
+    }
+
+    /// Fast direct targeted ARIA query over `ArenaDom` with layout bounds and focus tracking
+    /// (`0` JS eval, `0` JSON round-trips).
+    pub fn query_ax(&self, tab_id: &str, filter: &AxQueryFilter) -> Result<AxQueryOutcome> {
+        let tab = self
+            .get_tab(tab_id)
+            .ok_or_else(|| anyhow!("tab not found"))?;
+        let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
+        doc.ensure_layout();
+        let focused = doc.focused_node;
+        let filter_hidden = self.cfg.filter_hidden_prompt_injection && !filter.include_hidden;
+        Ok(doc.dom.query_ax(filter, focused, filter_hidden))
     }
 
     /// Stage-2 on-demand bounding-box resolution (`0` JS eval, `0` JSON round-trip).
@@ -2319,5 +2356,89 @@ mod tests {
         assert!(panel_dmg.has_damage);
         assert!(!panel_dmg.damaged_nodes.is_empty());
         assert!(panel_dmg.bounding_rect.is_some());
+    }
+
+    #[tokio::test]
+    async fn builtin_scroll_evicts_inline_text_and_query_ax_tracks_focus() {
+        let mut html = String::from(
+            "<!doctype html><html><head><title>Long Doc</title></head><body>\
+            <button id=\"primary\">Deploy Release</button>\
+            <button id=\"disabled-btn\" disabled>Archive</button>\
+            <input id=\"chk\" type=\"checkbox\" aria-label=\"Enable Telemetry\" checked>\
+            <button id=\"acc\" aria-expanded=\"true\">Details</button>\
+            <button id=\"tab1\" role=\"tab\" aria-selected=\"true\">Metrics</button>",
+        );
+        for i in 0..1_200 {
+            html.push_str(&format!(
+                "<p>Log line {i:04}: status ok processing batch item payload for eviction verification.</p>"
+            ));
+        }
+        html.push_str("</body></html>");
+
+        let browser = BuiltinBrowser::new(BuiltinConfig {
+            viewport_width: 800,
+            viewport_height: 600,
+            ..Default::default()
+        });
+        let tab = browser.create_tab(800, 600);
+        use base64::Engine as _;
+        let data_url = format!(
+            "data:text/html;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(html.as_bytes())
+        );
+        browser
+            .navigate(&tab, &data_url, Duration::from_secs(5))
+            .await
+            .expect("navigate");
+
+        // 1. Initial layout evicts far-offscreen paragraphs while keeping top nodes resident.
+        let stats0 = browser.inline_eviction_stats(&tab);
+        assert!(stats0.evicted_inline_nodes > 900, "stats0={stats0:?}");
+        assert!(stats0.resident_inline_nodes > 0 && stats0.resident_inline_nodes < 300);
+
+        // 2. Scroll far down -> top nodes evict and mid-document nodes lazily re-hydrate.
+        browser.scroll_to(&tab, 0.0, 12_000.0);
+        let stats1 = browser.inline_eviction_stats(&tab);
+        assert!(stats1.total_rehydrations > 0, "stats1={stats1:?}");
+        assert!(stats1.evicted_inline_nodes > 800);
+        assert!(stats1.resident_inline_nodes < 350);
+
+        // 3. Direct query_ax finds button, clicks its center to focus, and verifies `focused: true`.
+        let btn_res = browser
+            .query_ax(
+                &tab,
+                &AxQueryFilter {
+                    role: Some("button".into()),
+                    name: Some("Deploy".into()),
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .expect("query button");
+        assert_eq!(btn_res.nodes.len(), 1);
+        let b = btn_res.nodes[0].bounds.expect("button bounds");
+        browser
+            .click_at(
+                &tab,
+                f64::from(b.x + b.width * 0.5),
+                f64::from(b.y + b.height * 0.5),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("click");
+
+        let focused = browser
+            .query_ax(
+                &tab,
+                &AxQueryFilter {
+                    focused: Some(true),
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .expect("query focused");
+        assert_eq!(focused.nodes.len(), 1);
+        assert_eq!(focused.nodes[0].name, "Deploy Release");
+        assert!(focused.nodes[0].states.focused);
     }
 }

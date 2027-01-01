@@ -2,6 +2,7 @@
 //! Phase 1+ tools are registered here one by one as each vertical slice is completed.
 
 pub mod audit;
+pub mod ax_query;
 pub mod common;
 pub mod config;
 pub mod console;
@@ -85,6 +86,7 @@ impl ToolRegistry {
             &pdf::BROWSER_PDF_SAVE,
             &snapshot::BROWSER_SNAPSHOT,
             &find::BROWSER_FIND,
+            &ax_query::BROWSER_QUERY_AX,
             &snapshot::BROWSER_CLICK,
             &snapshot::BROWSER_DRAG,
             &snapshot::BROWSER_HOVER,

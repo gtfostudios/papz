@@ -109,8 +109,8 @@ async fn phase3_all_eleven_tools_end_to_end() {
     let reg = ToolRegistry::for_config(&cfg);
     assert_eq!(
         reg.list_schemas().len(),
-        51,
-        "Phase 3 total with storage+config = 51 tools"
+        52,
+        "Phase 3 total with storage+config = 52 tools"
     );
     let ctx = Arc::new(Mutex::new(BrowserContextManager::new(cfg)));
 

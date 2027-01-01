@@ -1,6 +1,6 @@
 //! Code Mode MCP meta-tools (`browser_api_search` + `browser_run_code`, `script` capability).
 //!
-//! In `--mode code`, `papz` hides its 85 direct tool schemas and exposes only these two tools
+//! In `--mode code`, `papz` hides its 87 direct tool schemas and exposes only these two tools
 //! (~450 to 500 tokens total vs. 4.5k to 10.5k tokens), with bounded JSON output + spillback
 //! and MAESTRO untrusted-page exception framing.
 
@@ -83,6 +83,14 @@ const PAGE_API_CATALOG: &[ApiEntry] = &[
         read_only: true,
         summary: "Return only added/changed/removed ARIA lines since the previous snapshot/snapshotDiff call.",
         example: "const delta = await page.snapshotDiff();",
+    },
+    ApiEntry {
+        name: "page.queryAx",
+        category: "inspect",
+        signature: "await page.queryAx({ role?, name?, exact?, checked?, disabled?, expanded?, selected?, focused?, limit?, includeHidden? }?) -> { untrusted, warning, source, totalMatched, truncated, nodes[] }",
+        read_only: true,
+        summary: "Query the accessibility tree with targeted role/name/state filters returning compact OWASP LLM01 framed node descriptors.",
+        example: "const { nodes } = await page.queryAx({ role: 'button', name: 'Save', disabled: false });",
     },
     ApiEntry {
         name: "page.state",
@@ -265,7 +273,7 @@ const PAGE_API_CATALOG: &[ApiEntry] = &[
 pub static BROWSER_API_SEARCH: ToolDef = ToolDef {
     name: "browser_api_search",
     capability: "script",
-    description: "Search papz's sandboxed `page.*` JavaScript API (28 methods across navigation, inspect, input, audit, tabs, network, webmcp) for use inside `browser_run_code`. Zero browser side effects.",
+    description: "Search papz's sandboxed `page.*` JavaScript API (29 methods across navigation, inspect, input, audit, tabs, network, webmcp) for use inside `browser_run_code`. Zero browser side effects.",
     input_schema: || {
         json!({
             "type": "object",
@@ -466,9 +474,10 @@ mod tests {
     #[test]
     fn api_search_filters_by_query_and_category() {
         let all = search_api_catalog(None, None, false);
-        assert!(all.contains("28/28 methods"));
+        assert!(all.contains("29/29 methods"));
         assert!(all.contains("page.auditA11y"));
         assert!(all.contains("page.snapshotDiff"));
+        assert!(all.contains("page.queryAx"));
         assert!(all.contains("page.networkRequests"));
         assert!(all.contains("page.state"));
         assert!(all.contains("page.paintDamageSince"));
@@ -476,14 +485,14 @@ mod tests {
         assert!(all.contains("page.webmcp.call"));
 
         let audits = search_api_catalog(Some("a11y|layout"), Some("audit"), true);
-        assert!(audits.contains("2/28 methods"));
+        assert!(audits.contains("2/29 methods"));
         assert!(audits.contains("--read-only active"));
         assert!(audits.contains("page.auditA11y"));
         assert!(audits.contains("page.auditLayout"));
         assert!(!audits.contains("page.click"));
 
         let webmcp = search_api_catalog(None, Some("webmcp"), false);
-        assert!(webmcp.contains("2/28 methods"));
+        assert!(webmcp.contains("2/29 methods"));
         assert!(webmcp.contains("page.webmcp.list"));
         assert!(webmcp.contains("page.webmcp.call"));
     }

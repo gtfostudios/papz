@@ -7,9 +7,9 @@
 #![forbid(unsafe_code)]
 
 use crate::cdp_server::dom_ax::{
-    accessibility_get_full_tree, accessibility_get_partial_tree, css_get_computed_style,
-    dom_describe_node, dom_get_box_model, dom_get_document, dom_get_outer_html,
-    dom_query_selector, dom_query_selector_all, dom_resolve_node,
+    accessibility_get_full_tree, accessibility_get_partial_tree, accessibility_query_tree,
+    css_get_computed_style, dom_describe_node, dom_get_box_model, dom_get_document,
+    dom_get_outer_html, dom_query_selector, dom_query_selector_all, dom_resolve_node,
 };
 use crate::cdp_server::http::RewindStream;
 use crate::cdp_server::state::{CdpError, CdpServerState, ClientConnection};
@@ -982,6 +982,19 @@ async fn handle_accessibility(
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             accessibility_get_partial_tree(state, &tid, &frame_id, node_id, fetch_relatives).await
+        }
+        "Accessibility.queryAXTree" => {
+            let tid = conn.resolve_target_id(state, session_id).await?;
+            let frame_id = target_frame_id(state, &tid).await;
+            let role = params
+                .get("role")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let accessible_name = params
+                .get("accessibleName")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            accessibility_query_tree(state, &tid, &frame_id, role, accessible_name).await
         }
         _ => Ok(json!({})),
     }

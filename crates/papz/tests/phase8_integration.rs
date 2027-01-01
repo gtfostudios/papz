@@ -134,8 +134,8 @@ async fn phase8_diff_shadow_audit_and_har_superpowers() {
     let reg = ToolRegistry::for_config(&cfg);
     assert_eq!(
         reg.list_schemas().len(),
-        85,
-        "Expected 85 tools with Phase 8"
+        87,
+        "Expected 87 non-script tools with Phase 8 + Wave 1/2 additions"
     );
 
     let (base_url, server) = spawn_fixture().await;

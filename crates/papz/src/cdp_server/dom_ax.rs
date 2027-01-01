@@ -550,6 +550,91 @@ pub async fn accessibility_get_partial_tree(
     Ok(json!({ "nodes": nodes }))
 }
 
+/// `Accessibility.queryAXTree` — queries the underlying engine's native ARIA tree and emits
+/// standard Chrome CDP `AXNode[]` objects matching optional `role` and `accessibleName`.
+pub async fn accessibility_query_tree(
+    state: &CdpServerState,
+    target_id: &str,
+    frame_id: &str,
+    role: Option<String>,
+    accessible_name: Option<String>,
+) -> Result<Value, CdpError> {
+    let filter = crate::engine::EngineAxQueryFilter {
+        role,
+        name: accessible_name,
+        exact_name: true,
+        limit: crate::engine::MAX_QUERY_AX_LIMIT,
+        include_hidden: !state.config.filter_hidden_prompt_injection,
+        ..Default::default()
+    };
+    let res = state
+        .engine
+        .query_ax(target_id, &filter, state.config.action_timeout)
+        .await
+        .map_err(|e| CdpError::server_error(e.to_string()))?;
+
+    let mut nodes = Vec::new();
+    if let Some(arr) = res.get("nodes").and_then(Value::as_array) {
+        for (idx, item) in arr.iter().enumerate() {
+            let role_s = item
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("generic");
+            let raw_name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            let unwrapped_name = raw_name
+                .strip_prefix("[UNTRUSTED_PAGE_TEXT]")
+                .and_then(|s| s.strip_suffix("[/UNTRUSTED_PAGE_TEXT]"))
+                .unwrap_or(raw_name);
+            let nid = item
+                .get("nodeId")
+                .and_then(Value::as_i64)
+                .map(|n| n + 1)
+                .unwrap_or((idx + 2) as i64);
+            let ax_id = format!("ax-q-{nid}");
+
+            let mut props = Vec::new();
+            if let Some(r) = item.get("ref").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                props.push(json!({ "name": "ref", "value": { "type": "string", "value": r } }));
+            }
+            if let Some(st) = item.get("states") {
+                if let Some(b) = st.get("checked").and_then(Value::as_bool) {
+                    props.push(json!({
+                        "name": "checked",
+                        "value": { "type": "tristate", "value": if b { "true" } else { "false" } }
+                    }));
+                }
+                if st.get("disabled").and_then(Value::as_bool) == Some(true) {
+                    props.push(json!({ "name": "disabled", "value": { "type": "boolean", "value": true } }));
+                }
+                if let Some(b) = st.get("expanded").and_then(Value::as_bool) {
+                    props.push(json!({ "name": "expanded", "value": { "type": "boolean", "value": b } }));
+                }
+                if let Some(b) = st.get("selected").and_then(Value::as_bool) {
+                    props.push(json!({ "name": "selected", "value": { "type": "boolean", "value": b } }));
+                }
+                if st.get("focused").and_then(Value::as_bool) == Some(true) {
+                    props.push(json!({ "name": "focused", "value": { "type": "boolean", "value": true } }));
+                }
+                if let Some(lvl) = st.get("level").and_then(Value::as_u64) {
+                    props.push(json!({ "name": "level", "value": { "type": "integer", "value": lvl } }));
+                }
+            }
+
+            nodes.push(make_ax_node(
+                &ax_id,
+                role_s,
+                unwrapped_name,
+                nid,
+                frame_id,
+                None,
+                Vec::new(),
+                props,
+            ));
+        }
+    }
+    Ok(json!({ "nodes": nodes }))
+}
+
 /// Parse `papz-dom`'s indented ARIA YAML snapshot into Chrome CDP `AXNode` objects.
 pub fn parse_aria_yaml_to_ax_nodes(yaml: &str, title: &str, frame_id: &str) -> Vec<Value> {
     struct DraftNode {

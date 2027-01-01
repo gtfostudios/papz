@@ -645,6 +645,9 @@ fn install_native_bindings<'js>(
                         st.scroll_x = x.clamp(0.0, max_x);
                         st.scroll_y = y.clamp(0.0, max_y);
                     }
+                    let sy = st.scroll_y as f32;
+                    let vh = st.viewport_h as f32;
+                    let _ = st.dom.compact_offscreen_inline_text(sy, vh);
                 }
             })
             .map_err(|e| e.to_string())?;

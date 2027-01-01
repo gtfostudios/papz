@@ -676,6 +676,7 @@ fn build_sandbox_script(user_code: &str) -> String {
     goto: async (url) => __host("goto", {{ url: String(url) }}),
     snapshot: async (opts) => __host("snapshot", opts || {{}}),
     snapshotDiff: async (opts) => __host("snapshotDiff", opts || {{}}),
+    queryAx: async (filter) => __host("queryAx", filter || {{}}),
     state: async () => __host("state", {{}}),
     paintDamageSince: async (seq, opts) => __host("paintDamageSince", Object.assign({{ seq: Number(seq || 0) }}, opts || {{}})),
     title: async () => __host("title", {{}}),
@@ -781,6 +782,12 @@ async fn dispatch_script_op(
             let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(ctx).await?;
             let meta = engine.get_tab_metadata(&sid, cfg.action_timeout).await?;
             Ok(Value::String(meta.title))
+        }
+        "queryAx" => {
+            check_tool_policy(&cfg_snapshot, "browser_query_ax")?;
+            let filter = crate::tools::ax_query::parse_ax_query_filter(&args)?;
+            let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(ctx).await?;
+            engine.query_ax(&sid, &filter, cfg.action_timeout).await
         }
         "state" => {
             check_tool_policy(&cfg_snapshot, "browser_snapshot")?;

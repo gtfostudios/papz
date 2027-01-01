@@ -11,15 +11,318 @@ pub mod sfnt;
 use papz_style::{
     AlignMode, ComputedStyle, DisplayMode, FlexDirection as CssFlexDir, GridTrack, PositionMode,
 };
-use sfnt::{measure_wrapped_text, SfntFontMetrics};
+use sfnt::{fallback_char_advance_em, measure_wrapped_text, SfntFontMetrics};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use taffy::prelude::*;
 use taffy::{
     compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
     compute_hidden_layout, compute_leaf_layout, compute_oof_layout, compute_root_layout,
     round_layout, Cache, CacheTree, CalcHandle, LayoutOutput,
 };
+
+/// Offscreen eviction margin measured in multiples of `viewport_height` above and below
+/// the active scroll viewport `[scroll_y, scroll_y + viewport_height]`.
+pub const OFFSCREEN_EVICTION_VIEWPORT_MARGIN: f32 = 2.0;
+
+/// Single wrapped line segment computed for a resident inline text box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WrappedInlineLine {
+    pub byte_start: u32,
+    pub byte_len: u32,
+    pub width_px: f32,
+    pub y_offset_px: f32,
+}
+
+/// Fixed-size compact summary retained for evicted offscreen inline text boxes
+/// (`> 2 * viewport_height` away from the current scroll viewport) so layout geometry
+/// and `scroll_height` remain stable while dropping resident text strings and wrapped-line vectors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvictedInlineSummary {
+    pub char_count: u32,
+    pub byte_len: u32,
+    pub measured_width: f32,
+    pub measured_height: f32,
+    pub content_hash: u64,
+    pub snippet: [u8; 32],
+    pub snippet_len: u8,
+    pub font_size_px: f32,
+    pub line_height_px: f32,
+    pub font_weight: u16,
+    pub monospace: bool,
+    pub wrap_width_px: Option<f32>,
+}
+
+impl EvictedInlineSummary {
+    /// Builds a zero-allocation eviction summary from resident inline text and its measured box.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_text(
+        text: &str,
+        measured_width: f32,
+        measured_height: f32,
+        font_size_px: f32,
+        line_height_px: f32,
+        font_weight: u16,
+        monospace: bool,
+        wrap_width_px: Option<f32>,
+    ) -> Self {
+        let mut snippet = [0u8; 32];
+        let mut snippet_len = 0usize;
+        for ch in text.chars() {
+            let n = ch.len_utf8();
+            if snippet_len + n > snippet.len() {
+                break;
+            }
+            ch.encode_utf8(&mut snippet[snippet_len..snippet_len + n]);
+            snippet_len += n;
+        }
+        Self {
+            char_count: text.chars().count().min(u32::MAX as usize) as u32,
+            byte_len: text.len().min(u32::MAX as usize) as u32,
+            measured_width,
+            measured_height,
+            content_hash: compact_inline_text_hash(text),
+            snippet,
+            snippet_len: snippet_len as u8,
+            font_size_px,
+            line_height_px,
+            font_weight,
+            monospace,
+            wrap_width_px,
+        }
+    }
+
+    /// Returns the lightweight UTF-8 preview snippet preserved across eviction.
+    #[must_use]
+    pub fn snippet_str(&self) -> &str {
+        let len = (self.snippet_len as usize).min(self.snippet.len());
+        std::str::from_utf8(&self.snippet[..len]).unwrap_or("")
+    }
+}
+
+/// Accounting counters for offscreen inline-text eviction and scroll re-hydration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InlineEvictionStats {
+    pub resident_inline_nodes: usize,
+    pub evicted_inline_nodes: usize,
+    pub resident_text_bytes: usize,
+    pub resident_line_entries: usize,
+    pub evicted_original_bytes: usize,
+    pub total_evictions: u64,
+    pub total_rehydrations: u64,
+}
+
+/// Resident vs. evicted inline text entry stored in `InlineTextCache` (`Send + Sync`, zero `taffy::Style` retention).
+#[derive(Debug, Clone, PartialEq)]
+pub enum InlineTextEntry {
+    Resident {
+        content: String,
+        wrapped_lines: Vec<WrappedInlineLine>,
+        rect: LayoutRect,
+        font_size_px: f32,
+        line_height_px: f32,
+        font_weight: u16,
+        monospace: bool,
+    },
+    Evicted {
+        summary: EvictedInlineSummary,
+        rect: LayoutRect,
+    },
+}
+
+/// `Send + Sync` persistent inline-text layout cache retained across scrolls without keeping
+/// ephemeral `TaffyArenaTree` / `taffy::Style` allocations alive between layout passes.
+#[derive(Debug, Clone, Default)]
+pub struct InlineTextCache {
+    pub entries: HashMap<u32, InlineTextEntry>,
+    total_evictions: u64,
+    total_rehydrations: u64,
+    stats: InlineEvictionStats,
+}
+
+impl InlineTextCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Evicts resident inline entries `> 2 * viewport_h` away from `[scroll_y, scroll_y + viewport_h]`
+    /// and lazily re-hydrates evicted entries that have scrolled back within range.
+    pub fn compact_offscreen<F>(
+        &mut self,
+        scroll_y: f32,
+        viewport_h: f32,
+        sfnt: Option<&SfntFontMetrics>,
+        mut hydrate_text: F,
+    ) -> InlineEvictionStats
+    where
+        F: FnMut(u32) -> Option<String>,
+    {
+        let mut stats = InlineEvictionStats::default();
+        let node_ids: Vec<u32> = self.entries.keys().copied().collect();
+
+        for nid in node_ids {
+            let Some(entry) = self.entries.get_mut(&nid) else {
+                continue;
+            };
+            match entry {
+                InlineTextEntry::Resident {
+                    content,
+                    wrapped_lines,
+                    rect,
+                    font_size_px,
+                    line_height_px,
+                    font_weight,
+                    monospace,
+                } => {
+                    let r = *rect;
+                    let in_window =
+                        TaffyArenaTree::is_box_within_eviction_window(r, scroll_y, viewport_h);
+                    if !in_window && (r.height > 0.0 || r.width > 0.0) {
+                        let summary = EvictedInlineSummary::from_text(
+                            content,
+                            r.width,
+                            r.height,
+                            *font_size_px,
+                            *line_height_px,
+                            *font_weight,
+                            *monospace,
+                            (r.width > 0.0).then_some(r.width),
+                        );
+                        stats.evicted_inline_nodes += 1;
+                        stats.evicted_original_bytes += summary.byte_len as usize;
+                        *entry = InlineTextEntry::Evicted { summary, rect: r };
+                        self.total_evictions = self.total_evictions.saturating_add(1);
+                    } else {
+                        if wrapped_lines.is_empty() && !content.is_empty() {
+                            let max_w = (r.width > 0.0).then_some(r.width);
+                            let (lines, _, _) = compute_wrapped_inline_lines(
+                                content,
+                                *font_size_px,
+                                *line_height_px,
+                                *font_weight,
+                                *monospace,
+                                max_w,
+                                sfnt,
+                            );
+                            *wrapped_lines = lines;
+                        }
+                        stats.resident_inline_nodes += 1;
+                        stats.resident_text_bytes += content.len();
+                        stats.resident_line_entries += wrapped_lines.len();
+                    }
+                }
+                InlineTextEntry::Evicted { summary, rect } => {
+                    let r = *rect;
+                    let in_window =
+                        TaffyArenaTree::is_box_within_eviction_window(r, scroll_y, viewport_h);
+                    if in_window {
+                        let sum = summary.clone();
+                        if let Some(restored) = hydrate_text(nid) {
+                            let max_w = sum
+                                .wrap_width_px
+                                .or((r.width > 0.0).then_some(r.width));
+                            let (lines, _, _) = compute_wrapped_inline_lines(
+                                &restored,
+                                sum.font_size_px,
+                                sum.line_height_px,
+                                sum.font_weight,
+                                sum.monospace,
+                                max_w,
+                                sfnt,
+                            );
+                            stats.resident_inline_nodes += 1;
+                            stats.resident_text_bytes += restored.len();
+                            stats.resident_line_entries += lines.len();
+                            *entry = InlineTextEntry::Resident {
+                                content: restored,
+                                wrapped_lines: lines,
+                                rect: r,
+                                font_size_px: sum.font_size_px,
+                                line_height_px: sum.line_height_px,
+                                font_weight: sum.font_weight,
+                                monospace: sum.monospace,
+                            };
+                            self.total_rehydrations = self.total_rehydrations.saturating_add(1);
+                        } else {
+                            stats.evicted_inline_nodes += 1;
+                            stats.evicted_original_bytes += sum.byte_len as usize;
+                        }
+                    } else {
+                        stats.evicted_inline_nodes += 1;
+                        stats.evicted_original_bytes += summary.byte_len as usize;
+                    }
+                }
+            }
+        }
+
+        stats.total_evictions = self.total_evictions;
+        stats.total_rehydrations = self.total_rehydrations;
+        self.stats = stats;
+        stats
+    }
+
+    #[must_use]
+    pub const fn stats(&self) -> InlineEvictionStats {
+        self.stats
+    }
+
+    #[must_use]
+    pub fn evicted_summary(&self, node_id: u32) -> Option<&EvictedInlineSummary> {
+        match self.entries.get(&node_id)? {
+            InlineTextEntry::Evicted { summary, .. } => Some(summary),
+            InlineTextEntry::Resident { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn wrapped_lines(&self, node_id: u32) -> &[WrappedInlineLine] {
+        match self.entries.get(&node_id) {
+            Some(InlineTextEntry::Resident { wrapped_lines, .. }) => wrapped_lines.as_slice(),
+            _ => &[],
+        }
+    }
+
+    #[must_use]
+    pub fn resident_heap_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .map(|entry| match entry {
+                InlineTextEntry::Resident {
+                    content,
+                    wrapped_lines,
+                    ..
+                } => {
+                    content.capacity()
+                        + wrapped_lines.capacity() * std::mem::size_of::<WrappedInlineLine>()
+                }
+                InlineTextEntry::Evicted { .. } => 0,
+            })
+            .sum()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.stats = InlineEvictionStats {
+            total_evictions: self.total_evictions,
+            total_rehydrations: self.total_rehydrations,
+            ..InlineEvictionStats::default()
+        };
+    }
+}
+
+/// Fast 64-bit FNV-1a content fingerprint used to validate evicted inline text summaries.
+#[must_use]
+pub fn compact_inline_text_hash(text: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in text.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LayoutRect {
@@ -90,6 +393,8 @@ pub enum LeafPayload {
         font_weight: u16,
         monospace: bool,
     },
+    /// Compact offscreen inline-text summary retained after eviction (`0` heap allocations).
+    EvictedText(EvictedInlineSummary),
     IntrinsicBox {
         width: f32,
         height: f32,
@@ -101,6 +406,10 @@ pub struct ArenaLayoutSlot {
     pub style: Style,
     pub children: Vec<u32>,
     pub leaf: LeafPayload,
+    /// Resident wrapped inline line runs (cleared + shrunk to 0 capacity when evicted offscreen).
+    pub wrapped_lines: Vec<WrappedInlineLine>,
+    /// Cached page-space layout box from the most recent layout pass.
+    pub world_rect: LayoutRect,
     cache: Cache,
     unrounded: Layout,
     final_layout: Layout,
@@ -113,6 +422,8 @@ impl Default for ArenaLayoutSlot {
             style: Style::default(),
             children: Vec::new(),
             leaf: LeafPayload::None,
+            wrapped_lines: Vec::new(),
+            world_rect: LayoutRect::default(),
             cache: Cache::new(),
             unrounded: Layout::with_order(0),
             final_layout: Layout::with_order(0),
@@ -125,6 +436,9 @@ impl Default for ArenaLayoutSlot {
 pub struct TaffyArenaTree {
     pub slots: Vec<ArenaLayoutSlot>,
     pub sfnt: Option<SfntFontMetrics>,
+    total_evictions: u64,
+    total_rehydrations: u64,
+    eviction_stats: InlineEvictionStats,
 }
 
 impl TaffyArenaTree {
@@ -132,7 +446,13 @@ impl TaffyArenaTree {
     pub fn with_capacity(node_count: usize) -> Self {
         let mut slots = Vec::with_capacity(node_count);
         slots.resize_with(node_count, ArenaLayoutSlot::default);
-        Self { slots, sfnt: None }
+        Self {
+            slots,
+            sfnt: None,
+            total_evictions: 0,
+            total_rehydrations: 0,
+            eviction_stats: InlineEvictionStats::default(),
+        }
     }
 
     /// Translates `papz-style::ComputedStyle` into a `taffy::Style` on slot `id`.
@@ -149,7 +469,232 @@ impl TaffyArenaTree {
         slot.style = css_to_taffy_style(css, &leaf);
         slot.children = children;
         slot.leaf = leaf;
+        slot.wrapped_lines.clear();
         slot.cache.clear();
+    }
+
+    /// Returns true when `rect` lies within `2 * viewport_h` of `[scroll_y, scroll_y + viewport_h]`.
+    #[must_use]
+    pub fn is_box_within_eviction_window(rect: LayoutRect, scroll_y: f32, viewport_h: f32) -> bool {
+        let vh = viewport_h.max(1.0);
+        let margin = vh * OFFSCREEN_EVICTION_VIEWPORT_MARGIN;
+        let min_y = scroll_y - margin;
+        let max_y = scroll_y + vh + margin;
+        let box_bottom = rect.y + rect.height;
+        box_bottom >= min_y && rect.y <= max_y
+    }
+
+    /// Evicts resident inline text strings and wrapped-line vectors for layout boxes more than
+    /// `2 * viewport_h` away from `[scroll_y, scroll_y + viewport_h]`, replacing them with a
+    /// compact `EvictedInlineSummary`, and lazily re-hydrates previously evicted boxes that have
+    /// scrolled back within range using `hydrate_text`.
+    pub fn compact_offscreen_inline_text<F>(
+        &mut self,
+        scroll_y: f32,
+        viewport_h: f32,
+        mut hydrate_text: F,
+    ) -> InlineEvictionStats
+    where
+        F: FnMut(u32) -> Option<String>,
+    {
+        let mut stats = InlineEvictionStats {
+            total_evictions: self.total_evictions,
+            total_rehydrations: self.total_rehydrations,
+            ..InlineEvictionStats::default()
+        };
+
+        // 1. Walk all slots, evicting far-offscreen inline text and re-hydrating in-window text.
+        let sfnt_ref = self.sfnt.as_ref();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let rect = slot.world_rect;
+            let in_window = Self::is_box_within_eviction_window(rect, scroll_y, viewport_h);
+
+            match &slot.leaf {
+                LeafPayload::Text {
+                    content,
+                    font_size_px,
+                    line_height_px,
+                    font_weight,
+                    monospace,
+                } => {
+                    if content.is_empty() {
+                        continue;
+                    }
+                    if !in_window && (rect.height > 0.0 || rect.width > 0.0) {
+                        let summary = EvictedInlineSummary::from_text(
+                            content,
+                            rect.width,
+                            rect.height,
+                            *font_size_px,
+                            *line_height_px,
+                            *font_weight,
+                            *monospace,
+                            (rect.width > 0.0).then_some(rect.width),
+                        );
+                        stats.evicted_inline_nodes += 1;
+                        stats.evicted_original_bytes += summary.byte_len as usize;
+                        slot.leaf = LeafPayload::EvictedText(summary);
+                        slot.wrapped_lines.clear();
+                        slot.wrapped_lines.shrink_to_fit();
+                        self.total_evictions = self.total_evictions.saturating_add(1);
+                    } else {
+                        if slot.wrapped_lines.is_empty() {
+                            let max_w = (rect.width > 0.0).then_some(rect.width);
+                            let (lines, _, _) = compute_wrapped_inline_lines(
+                                content,
+                                *font_size_px,
+                                *line_height_px,
+                                *font_weight,
+                                *monospace,
+                                max_w,
+                                sfnt_ref,
+                            );
+                            slot.wrapped_lines = lines;
+                        }
+                        stats.resident_inline_nodes += 1;
+                        stats.resident_text_bytes += content.len();
+                        stats.resident_line_entries += slot.wrapped_lines.len();
+                    }
+                }
+                LeafPayload::EvictedText(summary) => {
+                    if in_window {
+                        let summary_copy = summary.clone();
+                        if let Some(restored) = hydrate_text(idx as u32) {
+                            let max_w = summary_copy
+                                .wrap_width_px
+                                .or((rect.width > 0.0).then_some(rect.width));
+                            let (lines, _, _) = compute_wrapped_inline_lines(
+                                &restored,
+                                summary_copy.font_size_px,
+                                summary_copy.line_height_px,
+                                summary_copy.font_weight,
+                                summary_copy.monospace,
+                                max_w,
+                                sfnt_ref,
+                            );
+                            stats.resident_inline_nodes += 1;
+                            stats.resident_text_bytes += restored.len();
+                            stats.resident_line_entries += lines.len();
+                            slot.wrapped_lines = lines;
+                            slot.leaf = LeafPayload::Text {
+                                content: restored,
+                                font_size_px: summary_copy.font_size_px,
+                                line_height_px: summary_copy.line_height_px,
+                                font_weight: summary_copy.font_weight,
+                                monospace: summary_copy.monospace,
+                            };
+                            self.total_rehydrations = self.total_rehydrations.saturating_add(1);
+                        } else {
+                            stats.evicted_inline_nodes += 1;
+                            stats.evicted_original_bytes += summary_copy.byte_len as usize;
+                        }
+                    } else {
+                        stats.evicted_inline_nodes += 1;
+                        stats.evicted_original_bytes += summary.byte_len as usize;
+                    }
+                }
+                LeafPayload::None | LeafPayload::IntrinsicBox { .. } => {}
+            }
+        }
+
+        // 2. Snapshot cumulative counters onto the tree for O(1) inspection.
+        stats.total_evictions = self.total_evictions;
+        stats.total_rehydrations = self.total_rehydrations;
+        self.eviction_stats = stats;
+        stats
+    }
+
+    /// Returns the most recent offscreen inline-text eviction & residency accounting stats.
+    #[must_use]
+    pub const fn inline_eviction_stats(&self) -> InlineEvictionStats {
+        self.eviction_stats
+    }
+
+    /// Returns the compact eviction summary if slot `node_id` is currently evicted offscreen.
+    #[must_use]
+    pub fn evicted_summary(&self, node_id: u32) -> Option<&EvictedInlineSummary> {
+        match &self.slots.get(node_id as usize)?.leaf {
+            LeafPayload::EvictedText(summary) => Some(summary),
+            _ => None,
+        }
+    }
+
+    /// Returns resident wrapped line segments for `node_id` (empty when evicted or non-text).
+    #[must_use]
+    pub fn wrapped_lines(&self, node_id: u32) -> &[WrappedInlineLine] {
+        self.slots
+            .get(node_id as usize)
+            .map_or(&[], |s| s.wrapped_lines.as_slice())
+    }
+
+    /// Estimates resident heap memory (in bytes) held by inline text strings and wrapped-line
+    /// vectors across all slots — used to verify bounded memory under scroll eviction.
+    #[must_use]
+    pub fn resident_inline_heap_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .map(|slot| {
+                let text_cap = match &slot.leaf {
+                    LeafPayload::Text { content, .. } => content.capacity(),
+                    _ => 0,
+                };
+                let lines_cap = slot.wrapped_lines.capacity()
+                    * std::mem::size_of::<WrappedInlineLine>();
+                text_cap + lines_cap
+            })
+            .sum()
+    }
+
+    /// Preserves cumulative eviction/rehydration counters when rebuilding a tree across layouts.
+    pub fn inherit_eviction_counters(&mut self, prev: &Self) {
+        self.total_evictions = prev.total_evictions;
+        self.total_rehydrations = prev.total_rehydrations;
+    }
+
+    /// Exports all resident and evicted inline-text slots into a compact `Send + Sync`
+    /// `InlineTextCache` so `ArenaDom` can discard ephemeral `taffy::Style` state after layout.
+    pub fn into_inline_cache(self, prev_evictions: u64, prev_rehydrations: u64) -> InlineTextCache {
+        let mut entries = HashMap::new();
+        for (idx, slot) in self.slots.into_iter().enumerate() {
+            let rect = slot.world_rect;
+            match slot.leaf {
+                LeafPayload::Text {
+                    content,
+                    font_size_px,
+                    line_height_px,
+                    font_weight,
+                    monospace,
+                } if !content.is_empty() => {
+                    entries.insert(
+                        idx as u32,
+                        InlineTextEntry::Resident {
+                            content,
+                            wrapped_lines: slot.wrapped_lines,
+                            rect,
+                            font_size_px,
+                            line_height_px,
+                            font_weight,
+                            monospace,
+                        },
+                    );
+                }
+                LeafPayload::EvictedText(summary) => {
+                    entries.insert(idx as u32, InlineTextEntry::Evicted { summary, rect });
+                }
+                _ => {}
+            }
+        }
+        let total_evictions = prev_evictions.saturating_add(self.total_evictions);
+        let total_rehydrations = prev_rehydrations.saturating_add(self.total_rehydrations);
+        let mut stats = self.eviction_stats;
+        stats.total_evictions = total_evictions;
+        stats.total_rehydrations = total_rehydrations;
+        InlineTextCache {
+            entries,
+            total_evictions,
+            total_rehydrations,
+            stats,
+        }
     }
 
     /// Invalidates cached Taffy measurements along dirty subtrees popped from `SpinelessDirtyQueue`
@@ -212,7 +757,7 @@ impl TaffyArenaTree {
     }
 
     fn collect_world_rects(
-        &self,
+        &mut self,
         id: u32,
         parent_x: f32,
         parent_y: f32,
@@ -220,10 +765,11 @@ impl TaffyArenaTree {
         max_right: &mut f32,
         max_bottom: &mut f32,
     ) {
-        let Some(slot) = self.slots.get(id as usize) else {
+        let Some(slot) = self.slots.get_mut(id as usize) else {
             return;
         };
         if slot.style.display == Display::None {
+            slot.world_rect = LayoutRect::default();
             out.push((id, LayoutRect::default()));
             return;
         }
@@ -236,10 +782,12 @@ impl TaffyArenaTree {
             width: lay.size.width,
             height: lay.size.height,
         };
+        slot.world_rect = rect;
+        let children = slot.children.clone();
         *max_right = max_right.max(rect.x + rect.width);
         *max_bottom = max_bottom.max(rect.y + rect.height);
         out.push((id, rect));
-        for &ch in &slot.children {
+        for ch in children {
             self.collect_world_rects(ch, wx, wy, out, max_right, max_bottom);
         }
     }
@@ -482,6 +1030,10 @@ fn measure_leaf_payload(
             width: known_dims.width.unwrap_or(*width),
             height: known_dims.height.unwrap_or(*height),
         },
+        LeafPayload::EvictedText(summary) => Size {
+            width: known_dims.width.unwrap_or(summary.measured_width),
+            height: known_dims.height.unwrap_or(summary.measured_height),
+        },
         LeafPayload::Text {
             content,
             font_size_px,
@@ -509,6 +1061,129 @@ fn measure_leaf_payload(
             }
         }
     }
+}
+
+/// Computes wrapped inline line segments and total `(width_px, height_px)` matching
+/// `sfnt::measure_wrapped_text` for resident inline text boxes.
+#[must_use]
+pub fn compute_wrapped_inline_lines(
+    text: &str,
+    font_size_px: f32,
+    line_height_px: f32,
+    font_weight: u16,
+    monospace: bool,
+    max_width: Option<f32>,
+    sfnt: Option<&SfntFontMetrics>,
+) -> (Vec<WrappedInlineLine>, f32, f32) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), 0.0, 0.0);
+    }
+    let trim_offset = text.len().saturating_sub(text.trim_start().len());
+    let bold_scale = if font_weight >= 600 { 1.04 } else { 1.0 };
+    let space_w = sfnt.map_or_else(
+        || fallback_char_advance_em(' ', monospace) * font_size_px,
+        |f| f.char_advance_px(' ', font_size_px),
+    ) * bold_scale;
+    let lh = line_height_px.max(font_size_px * 1.2);
+    let limit = max_width.filter(|&w| w > 1.0);
+
+    let mut lines = Vec::new();
+    let mut max_line_w = 0.0f32;
+    let mut cur_line_w = 0.0f32;
+    let mut cur_start: Option<usize> = None;
+    let mut cur_end = trim_offset;
+
+    let bytes = trimmed.as_bytes();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() {
+            break;
+        }
+        let word_rel_start = cursor;
+        while cursor < bytes.len() && !bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let word = &trimmed[word_rel_start..cursor];
+        let abs_start = trim_offset + word_rel_start;
+        let abs_end = trim_offset + cursor;
+
+        let word_w: f32 = word
+            .chars()
+            .map(|ch| {
+                sfnt.map_or_else(
+                    || fallback_char_advance_em(ch, monospace) * font_size_px,
+                    |f| f.char_advance_px(ch, font_size_px),
+                ) * bold_scale
+            })
+            .sum();
+
+        if cur_line_w == 0.0 {
+            cur_start = Some(abs_start);
+            cur_end = abs_end;
+            if let Some(lim) = limit {
+                if word_w > lim && lim > font_size_px {
+                    let extra_lines = (word_w / lim).ceil().max(1.0) as u32;
+                    for sub in 0..extra_lines {
+                        let y_off = lines.len() as f32 * lh;
+                        let w = if sub + 1 == extra_lines {
+                            let rem = word_w % lim;
+                            if rem > 0.0 { rem } else { lim }
+                        } else {
+                            lim
+                        };
+                        lines.push(WrappedInlineLine {
+                            byte_start: abs_start as u32,
+                            byte_len: (abs_end - abs_start) as u32,
+                            width_px: w,
+                            y_offset_px: y_off,
+                        });
+                    }
+                    max_line_w = max_line_w.max(lim);
+                    cur_line_w = 0.0;
+                    cur_start = None;
+                    continue;
+                }
+            }
+            cur_line_w = word_w;
+        } else if let Some(lim) = limit {
+            if cur_line_w + space_w + word_w > lim {
+                let start = cur_start.unwrap_or(abs_start);
+                lines.push(WrappedInlineLine {
+                    byte_start: start as u32,
+                    byte_len: cur_end.saturating_sub(start) as u32,
+                    width_px: cur_line_w,
+                    y_offset_px: lines.len() as f32 * lh,
+                });
+                max_line_w = max_line_w.max(cur_line_w);
+                cur_line_w = word_w;
+                cur_start = Some(abs_start);
+                cur_end = abs_end;
+            } else {
+                cur_line_w += space_w + word_w;
+                cur_end = abs_end;
+            }
+        } else {
+            cur_line_w += space_w + word_w;
+            cur_end = abs_end;
+        }
+    }
+
+    if let Some(start) = cur_start {
+        lines.push(WrappedInlineLine {
+            byte_start: start as u32,
+            byte_len: cur_end.saturating_sub(start) as u32,
+            width_px: cur_line_w,
+            y_offset_px: lines.len() as f32 * lh,
+        });
+        max_line_w = max_line_w.max(cur_line_w);
+    }
+
+    let total_h = (lines.len().max(1) as f32 * lh).ceil();
+    (lines, max_line_w.ceil(), total_h)
 }
 
 fn css_to_taffy_style(css: &ComputedStyle, leaf: &LeafPayload) -> Style {
@@ -789,5 +1464,108 @@ mod tests {
 
         let gif = [b'G', b'I', b'F', b'8', b'9', b'a', 64, 0, 48, 0];
         assert_eq!(probe_image_dimensions(&gif), Some((64, 48)));
+    }
+
+    #[test]
+    fn evicts_offscreen_inline_text_bounds_memory_and_rehydrates_on_scroll() {
+        const TOTAL_NODES: usize = 3_000;
+        const VIEWPORT_W: f32 = 800.0;
+        const VIEWPORT_H: f32 = 600.0;
+
+        let mut tree = TaffyArenaTree::with_capacity(TOTAL_NODES + 2);
+        let mut root_css = ComputedStyle::default();
+        root_css.apply_declarations("display: block; width: 800px;", VIEWPORT_W, VIEWPORT_H);
+        let mut item_css = ComputedStyle::default();
+        item_css.apply_declarations("display: block; width: 760px;", VIEWPORT_W, VIEWPORT_H);
+
+        let mut texts: Vec<String> = Vec::with_capacity(TOTAL_NODES);
+        let mut child_ids = Vec::with_capacity(TOTAL_NODES);
+        for i in 0..TOTAL_NODES {
+            let nid = (i + 2) as u32;
+            let body = format!(
+                "Paragraph #{i:04}: Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua."
+            );
+            texts.push(body.clone());
+            child_ids.push(nid);
+            tree.configure_node(
+                nid,
+                &item_css,
+                Vec::new(),
+                LeafPayload::Text {
+                    content: body,
+                    font_size_px: 16.0,
+                    line_height_px: 22.0,
+                    font_weight: 400,
+                    monospace: false,
+                },
+            );
+        }
+        tree.configure_node(1, &root_css, child_ids, LeafPayload::None);
+
+        // 1. Initial full layout before eviction.
+        let (rects_before, sw_before, sh_before) = tree.compute_full(1, VIEWPORT_W, VIEWPORT_H);
+        let heap_before = tree.resident_inline_heap_bytes();
+        assert!(sh_before > VIEWPORT_H * 50.0, "expected giant scroll height, got {sh_before}");
+        assert!(heap_before > 300_000, "expected substantial uncompacted text heap, got {heap_before}");
+
+        // 2. Evict inline text > 2 * viewport_height away from scroll_y = 0.
+        let stats_top = tree.compact_offscreen_inline_text(0.0, VIEWPORT_H, |id| {
+            texts.get((id as usize).saturating_sub(2)).cloned()
+        });
+        let heap_top = tree.resident_inline_heap_bytes();
+        assert!(stats_top.evicted_inline_nodes > 2_500);
+        assert!(stats_top.resident_inline_nodes > 0 && stats_top.resident_inline_nodes < 300);
+        assert!(
+            heap_top * 5 < heap_before,
+            "resident heap should drop >80% after eviction (before={heap_before}, after={heap_top})"
+        );
+        assert!(!tree.wrapped_lines(2).is_empty(), "top node must stay resident with wrapped lines");
+        let far_id = (TOTAL_NODES + 1) as u32;
+        let far_summary = tree.evicted_summary(far_id).expect("far node must be evicted");
+        assert!(far_summary.snippet_str().starts_with("Paragraph #2999"));
+        assert_eq!(far_summary.char_count as usize, texts[TOTAL_NODES - 1].chars().count());
+        assert_eq!(far_summary.byte_len as usize, texts[TOTAL_NODES - 1].len());
+        assert!(tree.wrapped_lines(far_id).is_empty());
+
+        // 3. Re-running layout with evicted summaries keeps scroll_height & all boxes stable.
+        let (rects_after, sw_after, sh_after) = tree.compute_full(1, VIEWPORT_W, VIEWPORT_H);
+        assert!((sw_after - sw_before).abs() <= 0.5);
+        assert!((sh_after - sh_before).abs() <= 0.5);
+        assert_eq!(rects_before.len(), rects_after.len());
+        let far_rect_before = rects_before.iter().find(|(id, _)| *id == far_id).unwrap().1;
+        let far_rect_after = rects_after.iter().find(|(id, _)| *id == far_id).unwrap().1;
+        assert!((far_rect_before.y - far_rect_after.y).abs() <= 0.5);
+        assert!((far_rect_before.height - far_rect_after.height).abs() <= 0.5);
+
+        // 4. Scroll down to the middle: top nodes evict, middle nodes lazily re-hydrate!
+        let mid_idx = TOTAL_NODES / 2;
+        let mid_id = (mid_idx + 2) as u32;
+        let mid_y = rects_before.iter().find(|(id, _)| *id == mid_id).unwrap().1.y;
+        assert!(tree.evicted_summary(mid_id).is_some());
+
+        let stats_mid = tree.compact_offscreen_inline_text(mid_y, VIEWPORT_H, |id| {
+            texts.get((id as usize).saturating_sub(2)).cloned()
+        });
+        let heap_mid = tree.resident_inline_heap_bytes();
+        assert!(tree.evicted_summary(2).is_some(), "top node must now be evicted");
+        assert!(tree.evicted_summary(mid_id).is_none(), "middle node must be re-hydrated");
+        assert!(!tree.wrapped_lines(mid_id).is_empty());
+        assert!(stats_mid.total_rehydrations > 0);
+        assert!(
+            heap_mid * 4 < heap_before,
+            "resident heap must stay bounded mid-document (before={heap_before}, mid={heap_mid})"
+        );
+        match &tree.slots[mid_id as usize].leaf {
+            LeafPayload::Text { content, .. } => assert_eq!(content, &texts[mid_idx]),
+            other => panic!("expected re-hydrated LeafPayload::Text, got {other:?}"),
+        }
+
+        // 5. Scroll back to top: top node re-hydrates accurately!
+        let stats_back = tree.compact_offscreen_inline_text(0.0, VIEWPORT_H, |id| {
+            texts.get((id as usize).saturating_sub(2)).cloned()
+        });
+        assert!(tree.evicted_summary(2).is_none(), "top node must re-hydrate on scroll back");
+        assert!(tree.evicted_summary(mid_id).is_some(), "middle node must evict again");
+        assert!(stats_back.total_rehydrations > stats_mid.total_rehydrations);
     }
 }
