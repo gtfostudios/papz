@@ -12,6 +12,7 @@ pub mod ai_render;
 pub mod bidi;
 pub mod browser;
 pub mod cdp;
+pub mod cdp_server;
 pub mod config;
 pub mod context;
 pub mod engine;

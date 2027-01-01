@@ -138,6 +138,8 @@ pub enum QaCommand {
     Relay(RelayArgs),
     /// Mint a fresh 10-minute one-time Crockford Base32 pairing code for the browser extension.
     Pair(PairArgs),
+    /// Expose `--browser builtin` over a loopback HTTP + WebSocket Chrome DevTools Protocol server.
+    ServeCdp(crate::cdp_server::ServeCdpArgs),
 }
 
 #[derive(Debug, Args)]
@@ -374,6 +376,10 @@ pub async fn run_qa_command_with_ai(
         QaCommand::Doctor(args) => run_doctor(args, base_cfg, ai).await,
         QaCommand::Relay(args) => run_relay_command(args, base_cfg).await,
         QaCommand::Pair(args) => run_pair_command(args, base_cfg, ai).await,
+        QaCommand::ServeCdp(args) => {
+            crate::cdp_server::run_serve_cdp_cli(args, base_cfg).await?;
+            Ok(0)
+        }
     }
 }
 

@@ -48,11 +48,23 @@ async fn main() {
 
 async fn run_main(args: CliArgs) -> Result<()> {
     let ai = args.ai;
-    let cfg = ResolvedConfig::from_cli(&args)?;
+    let mut cfg = ResolvedConfig::from_cli(&args)?;
+    let is_serve_cdp = matches!(args.command, Some(papz::qa::QaCommand::ServeCdp(_)));
+    if is_serve_cdp
+        && args.browser.is_none()
+        && std::env::var("PAPZ_BROWSER")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
+    {
+        cfg.browser = papz::engine::BrowserKind::Builtin;
+    }
     if cfg.browser == papz::engine::BrowserKind::Builtin {
         papz::sandbox::apply_builtin_sandbox(&cfg)?;
     }
     if let Some(cmd) = args.command {
+        if let papz::qa::QaCommand::ServeCdp(serve_args) = cmd {
+            return papz::cdp_server::run_serve_cdp_cli(serve_args, cfg).await;
+        }
         let code = run_qa_command_with_ai(cmd, cfg, ai).await?;
         if code != 0 {
             std::process::exit(code);

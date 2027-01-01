@@ -30,7 +30,7 @@ pub struct CliArgs {
     pub mode: Option<String>,
 
     /// Target browser engine (`builtin`, `chromium`, `firefox`, `webkit`, `servo`; overrides config & PAPZ_BROWSER).
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub browser: Option<String>,
 
     /// Explicit path to Chromium / Chrome binary (overrides auto-discovery and PAPZ_CHROMIUM).
