@@ -22,6 +22,7 @@ pub mod recorder;
 pub mod route;
 pub mod screenshot;
 pub mod script;
+pub mod sheet;
 pub mod snapshot;
 pub mod storage;
 pub mod tabs;
@@ -69,6 +70,7 @@ impl ToolRegistry {
             &common::BROWSER_RESIZE,
             &emulation::BROWSER_EMULATE_MEDIA,
             &screenshot::BROWSER_TAKE_SCREENSHOT,
+            &sheet::BROWSER_CONTACT_SHEET,
             &evaluate::BROWSER_EVALUATE,
             &console::BROWSER_CONSOLE_MESSAGES,
             &console::BROWSER_CONSOLE_CLEAR,

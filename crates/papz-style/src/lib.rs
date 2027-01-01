@@ -49,6 +49,23 @@ pub enum AlignMode {
     SpaceEvenly,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ObjectFit {
+    #[default]
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageRendering {
+    #[default]
+    Auto,
+    Pixelated,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GridTrack {
     Px(f32),
@@ -240,6 +257,8 @@ pub struct ComputedStyle {
     pub background: RgbaColor,
     pub border_color: Option<RgbaColor>,
     pub border_width_px: f32,
+    pub object_fit: ObjectFit,
+    pub image_rendering: ImageRendering,
 }
 
 impl Default for ComputedStyle {
@@ -287,6 +306,8 @@ impl Default for ComputedStyle {
             background: RgbaColor::TRANSPARENT,
             border_color: None,
             border_width_px: 0.0,
+            object_fit: ObjectFit::Fill,
+            image_rendering: ImageRendering::Auto,
         }
     }
 }
@@ -661,6 +682,23 @@ impl ComputedStyle {
                     }
                 }
             }
+            CssPropAtom::ObjectFit => {
+                self.object_fit = match val {
+                    "contain" => ObjectFit::Contain,
+                    "cover" => ObjectFit::Cover,
+                    "none" => ObjectFit::None,
+                    "scale-down" => ObjectFit::ScaleDown,
+                    _ => ObjectFit::Fill,
+                };
+            }
+            CssPropAtom::ImageRendering => {
+                self.image_rendering = match val {
+                    "pixelated" | "crisp-edges" | "-webkit-optimize-contrast" => {
+                        ImageRendering::Pixelated
+                    }
+                    _ => ImageRendering::Auto,
+                };
+            }
         }
     }
 }
@@ -719,6 +757,8 @@ pub enum CssPropAtom {
     Color,
     Background,
     Border,
+    ObjectFit,
+    ImageRendering,
 }
 
 impl CssPropAtom {
@@ -835,6 +875,8 @@ impl CssPropAtom {
                     Some(Self::Overflow)
                 } else if p.eq_ignore_ascii_case("column-gap") {
                     Some(Self::ColumnGap)
+                } else if p.eq_ignore_ascii_case("object-fit") {
+                    Some(Self::ObjectFit)
                 } else {
                     None
                 }
@@ -887,9 +929,15 @@ impl CssPropAtom {
                     None
                 }
             }
-            15 => p
-                .eq_ignore_ascii_case("justify-content")
-                .then_some(Self::JustifyContent),
+            15 => {
+                if p.eq_ignore_ascii_case("justify-content") {
+                    Some(Self::JustifyContent)
+                } else if p.eq_ignore_ascii_case("image-rendering") {
+                    Some(Self::ImageRendering)
+                } else {
+                    None
+                }
+            }
             16 => p
                 .eq_ignore_ascii_case("background-color")
                 .then_some(Self::Background),

@@ -18,14 +18,18 @@ use js_worker::TabJsWorker;
 use papz_dom::{decode_html_bytes, encode_urlencoded_pairs, ArenaDom, TagAtom, NONE_ID};
 use papz_layout::{probe_image_dimensions, LayoutRect};
 use papz_math::{lz4_compress_block, lz4_decompress_block};
-use papz_paint::{render_selectable_pdf, PaintCommand};
+use papz_paint::{
+    decode_image_rgba, render_selectable_pdf, DecodedImage, ImageDecodeLimits, ImageFit,
+    ImageScaling, PaintCommand, PaintImage,
+};
 use papz_style::RgbaColor;
 use papz_wire::security_headers::{
     is_blocked_mixed_content, verify_sri_integrity, CspPolicySet, FetchCredentials, FetchMode,
     ReferrerPolicy,
 };
 use papz_wire::{
-    resolve_url, StoredCookie, WireClient, WireClientConfig, WireExchangeRecord, WireFetchContext,
+    decode_data_url, resolve_url, StoredCookie, WireClient, WireClientConfig, WireExchangeRecord,
+    WireFetchContext,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -248,10 +252,77 @@ impl BuiltinTab {
     }
 }
 
+/// Bounded LRU cache of decoded Stage-3 RGBA8 `<img>` surfaces keyed by resolved URL.
+struct DecodedImageCache {
+    entries: HashMap<String, (u64, DecodedImage)>,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entries: usize,
+    seq: u64,
+}
+
+impl DecodedImageCache {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            max_entries,
+            seq: 0,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<DecodedImage> {
+        let next_seq = self.seq.wrapping_add(1);
+        let entry = self.entries.get_mut(key)?;
+        self.seq = next_seq;
+        entry.0 = next_seq;
+        Some(entry.1.clone())
+    }
+
+    fn insert(&mut self, key: String, img: DecodedImage) {
+        let byte_len = img.byte_len();
+        if byte_len == 0 || byte_len > self.max_bytes {
+            return;
+        }
+        if let Some((_, prev)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.byte_len());
+        }
+        while (self.total_bytes.saturating_add(byte_len) > self.max_bytes
+            || self.entries.len() >= self.max_entries)
+            && !self.entries.is_empty()
+        {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (stamp, _))| *stamp)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                if let Some((_, evicted)) = self.entries.remove(&k) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.byte_len());
+                }
+            } else {
+                break;
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
+        self.entries.insert(key, (self.seq, img));
+    }
+
+    fn stats(&self) -> (usize, usize) {
+        (self.entries.len(), self.total_bytes)
+    }
+}
+
+const IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const IMAGE_CACHE_MAX_ENTRIES: usize = 128;
+
 pub struct BuiltinBrowser {
     cfg: BuiltinConfig,
     wire: Arc<WireClient>,
     tabs: Mutex<HashMap<String, Arc<BuiltinTab>>>,
+    image_cache: Mutex<DecodedImageCache>,
     next_tab_id: AtomicU64,
 }
 
@@ -267,8 +338,21 @@ impl BuiltinBrowser {
             cfg,
             wire,
             tabs: Mutex::new(HashMap::new()),
+            image_cache: Mutex::new(DecodedImageCache::new(
+                IMAGE_CACHE_MAX_BYTES,
+                IMAGE_CACHE_MAX_ENTRIES,
+            )),
             next_tab_id: AtomicU64::new(1),
         }
+    }
+
+    /// Returns `(cached_image_count, total_cached_rgba_bytes)` for the decoded `<img>` cache.
+    #[must_use]
+    pub fn image_cache_stats(&self) -> (usize, usize) {
+        self.image_cache
+            .lock()
+            .map(|c| c.stats())
+            .unwrap_or((0, 0))
     }
 
     #[must_use]
@@ -1358,9 +1442,144 @@ impl BuiltinBrowser {
         Ok(())
     }
 
+    fn get_cached_image(&self, key: &str) -> Option<DecodedImage> {
+        self.image_cache.lock().ok()?.get(key)
+    }
+
+    fn decode_and_cache_data_image(&self, data_url: &str) -> Option<DecodedImage> {
+        if let Some(cached) = self.get_cached_image(data_url) {
+            return Some(cached);
+        }
+        let (_mime, raw_bytes) = decode_data_url(data_url).ok()?;
+        let decoded = decode_image_rgba(&raw_bytes, &ImageDecodeLimits::default()).ok()?;
+        if let Ok(mut cache) = self.image_cache.lock() {
+            cache.insert(data_url.to_string(), decoded.clone());
+        }
+        Some(decoded)
+    }
+
+    /// Fetches and decodes all rendered `<img>` assets (`data:` URIs and HTTP/HTTPS PNG/JPEG/WebP)
+    /// into the bounded RGBA surface cache prior to Stage-3 painting.
+    pub async fn ensure_images_loaded(&self, tab_id: &str, timeout: Duration) {
+        let Some(tab) = self.get_tab(tab_id) else {
+            return;
+        };
+        // 1. Collect rendered `<img>` elements + page security context without holding lock across I/O.
+        let (page_url, offline, csp, referrer_policy, img_nodes) = {
+            let Ok(mut doc) = tab.doc.lock() else {
+                return;
+            };
+            doc.ensure_layout();
+            let mut nodes: Vec<(u32, String)> = Vec::new();
+            for id in 1..(doc.dom.slots.len() as u32) {
+                if doc.dom.slots[id as usize].atom != TagAtom::Img
+                    || !doc.dom.layout_boxes.contains_key(&id)
+                {
+                    continue;
+                }
+                if let Some(src) = doc
+                    .dom
+                    .get_attribute(id, "src")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    let resolved = resolve_url(&doc.url, &src);
+                    nodes.push((id, resolved));
+                    if nodes.len() >= 64 {
+                        break;
+                    }
+                }
+            }
+            (
+                doc.url.clone(),
+                doc.offline,
+                doc.csp.clone(),
+                doc.referrer_policy,
+                nodes,
+            )
+        };
+
+        if img_nodes.is_empty() {
+            return;
+        }
+
+        // 2. Decode `data:` URIs or fetch HTTP/HTTPS image payloads into the bounded surface cache.
+        let tab_wire = self.wire_for_tab(&tab, &page_url);
+        let sub_timeout = timeout.min(Duration::from_secs(5));
+        let limits = ImageDecodeLimits::default();
+        let mut discovered_dims: Vec<(u32, (f32, f32))> = Vec::new();
+
+        for (node_id, img_url) in img_nodes {
+            if let Some(cached) = self.get_cached_image(&img_url) {
+                discovered_dims.push((node_id, (cached.width as f32, cached.height as f32)));
+                continue;
+            }
+            if !csp.allows_url("img-src", &page_url, &img_url, None) {
+                continue;
+            }
+            if img_url.starts_with("data:") {
+                if let Some(decoded) = self.decode_and_cache_data_image(&img_url) {
+                    discovered_dims.push((node_id, (decoded.width as f32, decoded.height as f32)));
+                }
+                continue;
+            }
+            if offline
+                || (!img_url.starts_with("http://") && !img_url.starts_with("https://"))
+            {
+                continue;
+            }
+            let img_ctx = WireFetchContext {
+                initiator_url: Some(page_url.clone()),
+                mode: FetchMode::NoCors,
+                credentials: FetchCredentials::SameOrigin,
+                dest: "image".to_string(),
+                referrer_policy,
+            };
+            if let Ok(resp) = tab_wire
+                .fetch_with_context("GET", &img_url, &[], None, true, &img_ctx, sub_timeout)
+                .await
+            {
+                if (200..300).contains(&resp.status) {
+                    if let Ok(decoded) = decode_image_rgba(&resp.body, &limits) {
+                        discovered_dims
+                            .push((node_id, (decoded.width as f32, decoded.height as f32)));
+                        if let Ok(mut cache) = self.image_cache.lock() {
+                            cache.insert(img_url, decoded);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Backfill any missing intrinsic dimensions so Taffy lays out `<img>` at true aspect ratio.
+        if !discovered_dims.is_empty() {
+            if let Ok(mut doc) = tab.doc.lock() {
+                let mut changed = false;
+                for (node_id, dims) in discovered_dims {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        doc.dom.intrinsic_dimensions.entry(node_id)
+                    {
+                        e.insert(dims);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    doc.layout_dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Stage-3 on-demand async PNG screenshot capture: fetches & decodes rendered `<img>` assets
+    /// into the bounded RGBA surface cache before invoking the multi-core band painter.
+    pub async fn capture_png_async(&self, tab_id: &str, timeout: Duration) -> Result<Vec<u8>> {
+        self.ensure_images_loaded(tab_id, timeout).await;
+        self.capture_png(tab_id)
+    }
+
     /// Stage-3 on-demand PNG screenshot capture (`0` pixel RAM allocated until called).
-    /// Renders cached TrueType `glyf` alpha masks across multi-core `64`-row bands into our
-    /// single-pass `Up`/SIMD-`Sub` Fixed-Huffman PNG encoder, with zero-font 5x7 bitmap fallback.
+    /// Renders cached TrueType `glyf` alpha masks and decoded `<img>` surfaces across multi-core
+    /// `64`-row bands into our single-pass `Up`/SIMD-`Sub` Fixed-Huffman PNG encoder.
     pub fn capture_png(&self, tab_id: &str) -> Result<Vec<u8>> {
         let (commands, vw, vh) = self.collect_paint_commands(tab_id)?;
         Ok(papz_paint::render_commands_to_png(
@@ -1383,6 +1602,33 @@ impl BuiltinBrowser {
             .get_tab(tab_id)
             .ok_or_else(|| anyhow!("tab not found"))?;
         let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
+        doc.touch_and_unpark();
+
+        // Synchronously backfill `data:` URI `<img>` dimensions before layout so direct sync
+        // `capture_png()` callers also get accurate aspect ratios and pixels.
+        let mut backfill_dims: Vec<(u32, (f32, f32))> = Vec::new();
+        for id in 1..(doc.dom.slots.len() as u32) {
+            if doc.dom.slots[id as usize].atom != TagAtom::Img
+                || doc.dom.intrinsic_dimensions.contains_key(&id)
+            {
+                continue;
+            }
+            if let Some(src) = doc.dom.get_attribute(id, "src") {
+                let trimmed = src.trim();
+                if trimmed.starts_with("data:") {
+                    if let Some(decoded) = self.decode_and_cache_data_image(trimmed) {
+                        backfill_dims.push((id, (decoded.width as f32, decoded.height as f32)));
+                    }
+                }
+            }
+        }
+        if !backfill_dims.is_empty() {
+            for (id, dims) in backfill_dims {
+                doc.dom.intrinsic_dimensions.insert(id, dims);
+            }
+            doc.layout_dirty = true;
+        }
+
         doc.ensure_layout();
         let mut cmds = Vec::new();
         for id in 1..(doc.dom.slots.len() as u32) {
@@ -1403,12 +1649,34 @@ impl BuiltinBrowser {
             let direct_text = direct_element_text(&doc.dom, id);
             let text =
                 (!direct_text.is_empty()).then_some((direct_text, st.color, st.font_size_px));
-            if fill.is_some() || border.is_some() || text.is_some() {
+            let image = if doc.dom.slots[id as usize].atom == TagAtom::Img {
+                doc.dom
+                    .get_attribute(id, "src")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|src| {
+                        let resolved = resolve_url(&doc.url, &src);
+                        if resolved.starts_with("data:") {
+                            self.decode_and_cache_data_image(&resolved)
+                        } else {
+                            self.get_cached_image(&resolved)
+                        }
+                    })
+                    .map(|decoded| PaintImage {
+                        image: decoded,
+                        fit: ImageFit::from(st.object_fit),
+                        scaling: ImageScaling::from(st.image_rendering),
+                    })
+            } else {
+                None
+            };
+            if fill.is_some() || border.is_some() || text.is_some() || image.is_some() {
                 cmds.push(PaintCommand {
                     rect,
                     fill,
                     border,
                     text,
+                    image,
                 });
             }
         }

@@ -721,9 +721,9 @@ impl BrowserEngine for BuiltinEngine {
         &'a self,
         tab: &'a str,
         _req: ScreenshotRequest,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> EngineFuture<'a, Vec<u8>> {
-        Box::pin(async move { self.inner.capture_png(tab) })
+        Box::pin(async move { self.inner.capture_png_async(tab, timeout).await })
     }
 
     fn set_viewport<'a>(

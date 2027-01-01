@@ -5,20 +5,23 @@
 
 #![forbid(unsafe_code)]
 
+pub mod image;
 pub mod sheet;
 pub mod ttf_glyf;
 
+pub use image::{
+    blit_image_into_band, decode_image_rgba, decode_png_rgba_with_limits, DecodedImage,
+    ImageDecodeError, ImageDecodeLimits, ImageFit, ImageScaling, PaintImage,
+};
 pub use sheet::{
     compose_rgba_sheet, parse_hex_color, SheetCaptionPos, SheetError, SheetFit, SheetImage,
     SheetOptions, SheetTile,
 };
 pub use ttf_glyf::{system_default_truetype_font, TrueTypeFont};
 
-use bytes::BytesMut;
 use papz_layout::LayoutRect;
 use papz_math::fast_hash_bytes;
 use papz_style::RgbaColor;
-use sqwsh::http::{HttpDecodeLimits, HttpDecoder, HttpEncoding};
 
 pub const TILE_SIZE: u32 = 64;
 
@@ -28,6 +31,7 @@ pub struct PaintCommand {
     pub fill: Option<RgbaColor>,
     pub border: Option<(f32, RgbaColor)>,
     pub text: Option<(String, RgbaColor, f32)>,
+    pub image: Option<PaintImage>,
 }
 
 /// `64x64`-tiled RGBA8 framebuffer tracking dirty tiles and row hashes (`SimdRowHasher`)
@@ -204,6 +208,14 @@ impl TileFramebuffer {
         self.draw_text_line(x, y + 2.0, text, color, fallback_scale);
     }
 
+    pub fn draw_image(&mut self, rect: LayoutRect, img: &PaintImage) {
+        if let Some((x0, y0, x1, y1)) =
+            blit_image_into_band(&mut self.pixels, self.width, 0, self.height, rect, img)
+        {
+            self.mark_rect_dirty(x0, y0, x1, y1);
+        }
+    }
+
     #[must_use]
     pub fn content_hash(&self) -> u64 {
         fast_hash_bytes(&self.pixels)
@@ -253,6 +265,9 @@ pub fn render_commands_to_png(
             if let Some(fill) = cmd.fill {
                 fb.fill_rect(cmd.rect, fill);
             }
+            if let Some(ref img) = cmd.image {
+                fb.draw_image(cmd.rect, img);
+            }
             if let Some((bw, bc)) = cmd.border {
                 fb.stroke_rect(cmd.rect, bw, bc);
             }
@@ -264,10 +279,10 @@ pub fn render_commands_to_png(
     }
 
     let font = sys_font.unwrap_or_else(|| unreachable!());
-    let mut rects: Vec<(u32, u32, u32, u32, [u8; 4])> = Vec::with_capacity(commands.len() * 2);
+    let mut ops: Vec<BandOp<'_>> = Vec::with_capacity(commands.len() * 2);
     let mut text_lines: Vec<(f32, f32, &str, RgbaColor, f32)> = Vec::with_capacity(commands.len());
 
-    let mut push_clipped = |r: LayoutRect, c: RgbaColor| {
+    let push_clipped = |ops: &mut Vec<BandOp<'_>>, r: LayoutRect, c: RgbaColor| {
         if c.a == 0 {
             return;
         }
@@ -276,18 +291,24 @@ pub fn render_commands_to_png(
         let x1 = ((r.x + r.width).max(0.0) as u32).min(w);
         let y1 = ((r.y + r.height).max(0.0) as u32).min(h);
         if x0 < x1 && y0 < y1 {
-            rects.push((x0, y0, x1, y1, [c.r, c.g, c.b, c.a]));
+            ops.push(BandOp::FillRect(x0, y0, x1, y1, [c.r, c.g, c.b, c.a]));
         }
     };
 
     for cmd in commands {
         if let Some(fill) = cmd.fill {
-            push_clipped(cmd.rect, fill);
+            push_clipped(&mut ops, cmd.rect, fill);
+        }
+        if let Some(ref img) = cmd.image {
+            if cmd.rect.width > 0.0 && cmd.rect.height > 0.0 {
+                ops.push(BandOp::BlitImage(cmd.rect, img));
+            }
         }
         if let Some((bw, bc)) = cmd.border {
             let t = bw.clamp(1.0, 16.0);
             let r = cmd.rect;
             push_clipped(
+                &mut ops,
                 LayoutRect {
                     x: r.x,
                     y: r.y,
@@ -297,6 +318,7 @@ pub fn render_commands_to_png(
                 bc,
             );
             push_clipped(
+                &mut ops,
                 LayoutRect {
                     x: r.x,
                     y: (r.y + r.height - t).max(r.y),
@@ -306,6 +328,7 @@ pub fn render_commands_to_png(
                 bc,
             );
             push_clipped(
+                &mut ops,
                 LayoutRect {
                     x: r.x,
                     y: r.y,
@@ -315,6 +338,7 @@ pub fn render_commands_to_png(
                 bc,
             );
             push_clipped(
+                &mut ops,
                 LayoutRect {
                     x: (r.x + r.width - t).max(r.x),
                     y: r.y,
@@ -347,12 +371,12 @@ pub fn render_commands_to_png(
             0,
             h,
             clear_rgba,
-            &rects,
+            &ops,
             &glyph_blits,
             &atlas_bytes,
         );
     } else {
-        let rects_ref = &rects;
+        let ops_ref = &ops;
         let blits_ref = &glyph_blits;
         let atlas_ref = &atlas_bytes;
         std::thread::scope(|s| {
@@ -364,7 +388,7 @@ pub fn render_commands_to_png(
                 y_cur = y1;
                 s.spawn(move || {
                     paint_band(
-                        band_slice, w, y0, y1, clear_rgba, rects_ref, blits_ref, atlas_ref,
+                        band_slice, w, y0, y1, clear_rgba, ops_ref, blits_ref, atlas_ref,
                     );
                 });
             }
@@ -374,6 +398,11 @@ pub fn render_commands_to_png(
     encode_rgba_png_fast(&pixels, w, h)
 }
 
+enum BandOp<'a> {
+    FillRect(u32, u32, u32, u32, [u8; 4]),
+    BlitImage(LayoutRect, &'a PaintImage),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_band(
     band_pixels: &mut [u8],
@@ -381,24 +410,34 @@ fn paint_band(
     band_y0: u32,
     band_y1: u32,
     clear_rgba: [u8; 4],
-    rects: &[(u32, u32, u32, u32, [u8; 4])],
+    ops: &[BandOp<'_>],
     blits: &[ttf_glyf::PositionedGlyph],
     atlas_bytes: &[u8],
 ) {
     papz_simd::fill_rgba_slice(band_pixels, clear_rgba);
     let stride = (width as usize) * 4;
 
-    for &(rx0, ry0, rx1, ry1, rgba) in rects {
-        if ry1 <= band_y0 || ry0 >= band_y1 {
-            continue;
-        }
-        let cy0 = ry0.max(band_y0);
-        let cy1 = ry1.min(band_y1);
-        let x_off = (rx0 as usize) * 4;
-        let x_end = (rx1 as usize) * 4;
-        for py in cy0..cy1 {
-            let row_base = ((py - band_y0) as usize) * stride;
-            papz_simd::fill_rgba_slice(&mut band_pixels[row_base + x_off..row_base + x_end], rgba);
+    for op in ops {
+        match *op {
+            BandOp::FillRect(rx0, ry0, rx1, ry1, rgba) => {
+                if ry1 <= band_y0 || ry0 >= band_y1 {
+                    continue;
+                }
+                let cy0 = ry0.max(band_y0);
+                let cy1 = ry1.min(band_y1);
+                let x_off = (rx0 as usize) * 4;
+                let x_end = (rx1 as usize) * 4;
+                for py in cy0..cy1 {
+                    let row_base = ((py - band_y0) as usize) * stride;
+                    papz_simd::fill_rgba_slice(
+                        &mut band_pixels[row_base + x_off..row_base + x_end],
+                        rgba,
+                    );
+                }
+            }
+            BandOp::BlitImage(rect, img) => {
+                let _ = blit_image_into_band(band_pixels, width, band_y0, band_y1, rect, img);
+            }
         }
     }
 
@@ -887,155 +926,12 @@ pub struct VisualDiffHtmlEntry {
     pub heatmap_rel: String,
 }
 
-/// Decodes an 8-bit lossless PNG (Color Types `0`, `2`, `4`, `6`; Filter Types `0..=4`) into
+/// Decodes an 8-bit lossless PNG (Color Types `0`, `2`, `3`, `4`, `6`; Filter Types `0..=4`) into
 /// `(width, height, rgba8_pixels)` in pure `#![forbid(unsafe_code)]` Rust via `sqwsh` zlib.
 #[must_use]
 pub fn decode_png_rgba(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    if !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return None;
-    }
-    let mut pos = 8usize;
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut color_type = 0u8;
-    let mut saw_ihdr = false;
-    let mut idat_compressed = Vec::new();
-
-    while pos + 12 <= png_bytes.len() {
-        let len = u32::from_be_bytes([
-            png_bytes[pos],
-            png_bytes[pos + 1],
-            png_bytes[pos + 2],
-            png_bytes[pos + 3],
-        ]) as usize;
-        let kind = &png_bytes[pos + 4..pos + 8];
-        let data_start = pos + 8;
-        let data_end = data_start.checked_add(len)?;
-        if data_end + 4 > png_bytes.len() {
-            return None;
-        }
-        let chunk = &png_bytes[data_start..data_end];
-        match kind {
-            b"IHDR" => {
-                if chunk.len() < 13 {
-                    return None;
-                }
-                width = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                height = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                let bit_depth = chunk[8];
-                color_type = chunk[9];
-                let interlace = chunk[12];
-                if width == 0
-                    || height == 0
-                    || width > 8_192
-                    || height > 8_192
-                    || bit_depth != 8
-                    || !matches!(color_type, 0 | 2 | 4 | 6)
-                    || interlace != 0
-                {
-                    return None;
-                }
-                saw_ihdr = true;
-            }
-            b"IDAT" => {
-                if idat_compressed.len().saturating_add(chunk.len()) > 32 * 1024 * 1024 {
-                    return None;
-                }
-                idat_compressed.extend_from_slice(chunk);
-            }
-            b"IEND" => break,
-            _ => {}
-        }
-        pos = data_end + 4;
-    }
-
-    if !saw_ihdr || idat_compressed.is_empty() {
-        return None;
-    }
-    let bpp: usize = match color_type {
-        0 => 1,
-        4 => 2,
-        2 => 3,
-        6 => 4,
-        _ => return None,
-    };
-    let stride = (width as usize).checked_mul(bpp)?;
-    let expected_raw = (height as usize).checked_mul(stride + 1)?;
-    if expected_raw > 128 * 1024 * 1024 {
-        return None;
-    }
-
-    let limits = HttpDecodeLimits {
-        max_output_bytes: (expected_raw + 64) as u64,
-        max_ratio: 4096.0,
-        ratio_grace_bytes: (expected_raw + 64) as u64,
-    };
-    let mut dec = HttpDecoder::new(HttpEncoding::Deflate, limits).ok()?;
-    let mut raw = BytesMut::with_capacity(expected_raw);
-    dec.push_chunk(&idat_compressed, &mut raw).ok()?;
-    dec.finish(&mut raw).ok()?;
-    if raw.len() < expected_raw {
-        return None;
-    }
-
-    let mut prev_row = vec![0u8; stride];
-    let mut cur_row = vec![0u8; stride];
-    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
-
-    for y in 0..(height as usize) {
-        let row_off = y * (stride + 1);
-        let filter = raw[row_off];
-        let src = &raw[row_off + 1..row_off + 1 + stride];
-        for i in 0..stride {
-            let left = if i >= bpp { cur_row[i - bpp] } else { 0 };
-            let up = prev_row[i];
-            let up_left = if i >= bpp { prev_row[i - bpp] } else { 0 };
-            cur_row[i] = match filter {
-                0 => src[i],
-                1 => src[i].wrapping_add(left),
-                2 => src[i].wrapping_add(up),
-                3 => src[i].wrapping_add(((u16::from(left) + u16::from(up)) / 2) as u8),
-                4 => src[i].wrapping_add(paeth_predictor(left, up, up_left)),
-                _ => return None,
-            };
-        }
-        match color_type {
-            6 => rgba.extend_from_slice(&cur_row),
-            2 => {
-                for rgb in cur_row.as_chunks::<3>().0 {
-                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-                }
-            }
-            4 => {
-                for ga in cur_row.as_chunks::<2>().0 {
-                    rgba.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
-                }
-            }
-            0 => {
-                for &g in &cur_row {
-                    rgba.extend_from_slice(&[g, g, g, 255]);
-                }
-            }
-            _ => return None,
-        }
-        prev_row.copy_from_slice(&cur_row);
-    }
-    Some((width, height, rgba))
-}
-
-#[inline]
-fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
-    let p = i32::from(a) + i32::from(b) - i32::from(c);
-    let pa = (p - i32::from(a)).abs();
-    let pb = (p - i32::from(b)).abs();
-    let pc = (p - i32::from(c)).abs();
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
-    }
+    let decoded = decode_png_rgba_with_limits(png_bytes, &ImageDecodeLimits::for_sheet()).ok()?;
+    Some((decoded.width, decoded.height, decoded.rgba.to_vec()))
 }
 
 /// Computes `8x8`-block SSIM across two RGBA8 buffers and emits a lossless PNG diff heatmap
@@ -1247,6 +1143,64 @@ pub fn compose_png_sheet(
     let composed = compose_rgba_sheet(&tiles, opts)?;
     let png = encode_rgba_png_fast(&composed.rgba, composed.width, composed.height);
     Ok((composed.width, composed.height, png))
+}
+
+/// Decodes one or more PNG, JPEG, or WebP images, composes them with the shared `sheet` engine,
+/// and encodes a fast lossless PNG without external tools.
+///
+/// # Errors
+/// Returns `SheetError` if `inputs` is empty, any image fails decoding, or dimensions exceed limits.
+pub fn compose_image_sheet(
+    inputs: &[PngSheetInput<'_>],
+    opts: &SheetOptions,
+) -> Result<(u32, u32, Vec<u8>), SheetError> {
+    if inputs.is_empty() {
+        return Err(SheetError::EmptyTiles);
+    }
+    let limits = ImageDecodeLimits::for_sheet();
+    let mut decoded: Vec<DecodedImage> = Vec::with_capacity(inputs.len());
+    for (index, item) in inputs.iter().enumerate() {
+        let Ok(img) = decode_image_rgba(item.png_bytes, &limits) else {
+            return Err(SheetError::InvalidTileBuffer { index });
+        };
+        decoded.push(img);
+    }
+    let tiles: Vec<SheetTile<'_>> = decoded
+        .iter()
+        .zip(inputs.iter())
+        .map(|(img, item)| SheetTile {
+            width: img.width,
+            height: img.height,
+            rgba: img.rgba.as_ref(),
+            label: item.label,
+            label_color: item.label_color,
+        })
+        .collect();
+    let composed = compose_rgba_sheet(&tiles, opts)?;
+    let png = encode_rgba_png_fast(&composed.rgba, composed.width, composed.height);
+    Ok((composed.width, composed.height, png))
+}
+
+/// Decodes two PNG, JPEG, or WebP screenshots, normalizes mismatched dimensions onto a union
+/// canvas, and computes an `8x8` SSIM score + lossless diff heatmap PNG.
+#[must_use]
+pub fn compare_image_ssim_heatmap(baseline: &[u8], current: &[u8]) -> Option<SsimDiffResult> {
+    let limits = ImageDecodeLimits::for_sheet();
+    let img_a = decode_image_rgba(baseline, &limits).ok()?;
+    let img_b = decode_image_rgba(current, &limits).ok()?;
+    if img_a.width == img_b.width && img_a.height == img_b.height {
+        return compute_rgba_ssim_heatmap(
+            img_a.rgba.as_ref(),
+            img_b.rgba.as_ref(),
+            img_a.width,
+            img_a.height,
+        );
+    }
+    let uw = img_a.width.max(img_b.width);
+    let uh = img_a.height.max(img_b.height);
+    let norm_a = blit_onto_canvas(img_a.rgba.as_ref(), img_a.width, img_a.height, uw, uh);
+    let norm_b = blit_onto_canvas(img_b.rgba.as_ref(), img_b.width, img_b.height, uw, uh);
+    compute_rgba_ssim_heatmap(&norm_a, &norm_b, uw, uh)
 }
 
 /// Decodes two PNG screenshots, normalizes mismatched viewport heights onto a union canvas,
@@ -1672,6 +1626,7 @@ mod tests {
                 fill: None,
                 border: None,
                 text: Some(("Hello Vector PDF".into(), RgbaColor::BLACK, 14.0)),
+                image: None,
             }],
             612.0,
             792.0,

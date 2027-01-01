@@ -389,6 +389,7 @@ const READ_ONLY_ALLOWED_TOOLS: &[&str] = &[
     "browser_resize",
     "browser_emulate_media",
     "browser_take_screenshot",
+    "browser_contact_sheet",
     "browser_snapshot",
     "browser_find",
     "browser_console_messages",
