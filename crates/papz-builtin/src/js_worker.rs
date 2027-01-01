@@ -6,13 +6,16 @@ use crate::{JsEvalResult, TabDocState};
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
-use papz_dom::{TagAtom, NONE_ID};
+use papz_dom::{decode_html_bytes, TagAtom, NONE_ID};
 use papz_style::eval_media_query;
 use papz_wire::security_headers::{
     is_blocked_mixed_content, is_loopback_host, FetchCredentials, FetchMode,
 };
 use papz_wire::{resolve_url, ParsedUrl, WireClient, WireFetchContext};
-use rquickjs::{Context, Function, Object, Persistent, Runtime};
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
+use rquickjs::module::Declared;
+use rquickjs::promise::PromiseState;
+use rquickjs::{Context, Ctx, Error as QjsError, Function, Module, Object, Persistent, Runtime};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -24,6 +27,12 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 enum JsCmd {
     Eval {
+        code: String,
+        timeout: Duration,
+        reply: oneshot::Sender<JsEvalResult>,
+    },
+    EvalModule {
+        name: String,
         code: String,
         timeout: Duration,
         reply: oneshot::Sender<JsEvalResult>,
@@ -99,6 +108,26 @@ impl TabJsWorker {
             .map_err(|_| anyhow!("QuickJS tab worker dropped reply"))
     }
 
+    pub(crate) async fn eval_module(
+        &self,
+        name: &str,
+        code: &str,
+        timeout: Duration,
+    ) -> Result<JsEvalResult> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(JsCmd::EvalModule {
+                name: name.to_string(),
+                code: code.to_string(),
+                timeout,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("QuickJS tab worker exited"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow!("QuickJS tab worker dropped module reply"))
+    }
+
     pub(crate) async fn dispatch_dom_event(
         &self,
         node_id: u32,
@@ -126,6 +155,129 @@ struct SealedBridgeHooks {
     refresh_meta: Persistent<Function<'static>>,
     dispatch_native: Persistent<Function<'static>>,
     on_ws_event: Persistent<Function<'static>>,
+}
+
+/// Resolves ES module specifiers (`./`, `../`, `/`, and `http(s)://`/`data:` URLs) against the
+/// importing module's URL (or the active document URL for inline modules).
+struct PapzModuleResolver {
+    doc_state: Arc<Mutex<TabDocState>>,
+}
+
+impl Resolver for PapzModuleResolver {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        let trimmed = name.trim();
+        let is_url = trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with("data:");
+        let is_relative_or_abs_path =
+            trimmed.starts_with("./") || trimmed.starts_with("../") || trimmed.starts_with('/');
+        if !is_url && !is_relative_or_abs_path {
+            return Err(QjsError::new_resolving_message(
+                base,
+                trimmed,
+                "bare module specifiers require an explicit relative or URL path",
+            ));
+        }
+        let effective_base = if base.starts_with("http://") || base.starts_with("https://") {
+            base.split('#').next().unwrap_or(base).to_string()
+        } else {
+            self.doc_state
+                .lock()
+                .ok()
+                .map(|s| s.url.clone())
+                .unwrap_or_else(|| "http://localhost/".into())
+        };
+        let resolved = resolve_url(&effective_base, trimmed);
+        if resolved.is_empty() {
+            return Err(QjsError::new_resolving(base, trimmed));
+        }
+        Ok(resolved)
+    }
+}
+
+/// Fetches resolved ES modules over `WireClient` with mixed-content & CSP `script-src` checks.
+struct PapzModuleLoader {
+    doc_state: Arc<Mutex<TabDocState>>,
+    wire: Arc<WireClient>,
+    io_rt: Arc<tokio::runtime::Runtime>,
+}
+
+impl Loader for PapzModuleLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, Declared>> {
+        let (page_url, offline, csp, referrer_policy) = self
+            .doc_state
+            .lock()
+            .ok()
+            .map(|s| (s.url.clone(), s.offline, s.csp.clone(), s.referrer_policy))
+            .unwrap_or_else(|| {
+                (
+                    "about:blank".into(),
+                    false,
+                    papz_wire::security_headers::CspPolicySet::default(),
+                    papz_wire::security_headers::ReferrerPolicy::default(),
+                )
+            });
+
+        if offline && !name.starts_with("data:") {
+            return Err(QjsError::new_loading_message(name, "offline"));
+        }
+        if is_blocked_mixed_content(&page_url, name, true) {
+            return Err(QjsError::new_loading_message(
+                name,
+                "blocked mixed content module",
+            ));
+        }
+        if !csp.allows_url("script-src", &page_url, name, None) {
+            return Err(QjsError::new_loading_message(
+                name,
+                "blocked by Content Security Policy",
+            ));
+        }
+
+        let fetch_ctx = WireFetchContext {
+            initiator_url: Some(page_url),
+            mode: FetchMode::Cors,
+            credentials: FetchCredentials::SameOrigin,
+            dest: "script".to_string(),
+            referrer_policy,
+        };
+        let resp = self
+            .io_rt
+            .block_on(self.wire.fetch_with_context(
+                "GET",
+                name,
+                &[],
+                None,
+                true,
+                &fetch_ctx,
+                Duration::from_secs(10),
+            ))
+            .map_err(|e| QjsError::new_loading_message(name, e.to_string()))?;
+
+        if !(200..300).contains(&resp.status) {
+            return Err(QjsError::new_loading_message(
+                name,
+                format!("HTTP {}", resp.status),
+            ));
+        }
+        let code = decode_html_bytes(&resp.body, &resp.content_type).into_owned();
+        let module = Module::declare(ctx.clone(), name, code)?;
+        if let Ok(meta) = module.meta() {
+            let _ = meta.set("url", name);
+        }
+        Ok(module)
+    }
 }
 
 fn run_worker_loop(
@@ -157,6 +309,16 @@ fn run_worker_loop(
     };
     rt.set_memory_limit(heap_cap_bytes);
     rt.set_max_stack_size(stack_cap_bytes);
+    rt.set_loader(
+        PapzModuleResolver {
+            doc_state: Arc::clone(&doc_state),
+        },
+        PapzModuleLoader {
+            doc_state: Arc::clone(&doc_state),
+            wire: Arc::clone(&wire),
+            io_rt: Arc::clone(&io_rt),
+        },
+    );
 
     let deadline_ms = Arc::new(Mutex::new(Instant::now() + default_timeout));
     let timed_out = Arc::new(AtomicBool::new(false));
@@ -246,6 +408,28 @@ fn run_worker_loop(
                     *dl = Instant::now() + timeout.min(default_timeout);
                 }
                 let mut res = execute_in_ctx(&ctx, &hooks, &code, &io_rt, &ws_events);
+                wire.storage.flush();
+                collect_and_store_logs(&turn_logs, &doc_state, &mut res);
+                let _ = reply.send(res);
+            }
+            JsCmd::EvalModule {
+                name,
+                code,
+                timeout,
+                reply,
+            } => {
+                if let Ok(mut dl) = deadline_ms.lock() {
+                    *dl = Instant::now() + timeout.min(default_timeout);
+                }
+                let mut res = execute_module_in_ctx(
+                    &ctx,
+                    &hooks,
+                    &name,
+                    &code,
+                    &io_rt,
+                    &ws_senders,
+                    &ws_events,
+                );
                 wire.storage.flush();
                 collect_and_store_logs(&turn_logs, &doc_state, &mut res);
                 let _ = reply.send(res);
@@ -380,6 +564,138 @@ fn dispatch_sealed_event(
                     },
                 )
             }
+        }
+    })
+}
+
+fn format_qjs_exception(ctx: &rquickjs::Ctx<'_>) -> String {
+    let exc = ctx.catch();
+    if let Some(ex) = exc.as_exception() {
+        let msg = ex.message().unwrap_or_default();
+        if let Some(stack) = ex.stack() {
+            let first_line = stack.lines().next().unwrap_or("").trim();
+            if !first_line.is_empty() && !msg.contains(first_line) {
+                return format!("{msg} ({first_line})");
+            }
+        }
+        if !msg.is_empty() {
+            return msg;
+        }
+    }
+    format!("{exc:?}")
+}
+
+fn execute_module_in_ctx(
+    ctx: &Context,
+    hooks: &SealedBridgeHooks,
+    name: &str,
+    code: &str,
+    io_rt: &Arc<tokio::runtime::Runtime>,
+    ws_senders: &Arc<Mutex<HashMap<u32, tokio_mpsc::UnboundedSender<WsMessage>>>>,
+    ws_events: &Arc<Mutex<Vec<WsInboundEvent>>>,
+) -> JsEvalResult {
+    io_rt.block_on(async {
+        tokio::task::yield_now().await;
+    });
+
+    ctx.with(|ctx| {
+        if let Ok(rf) = hooks.refresh_meta.clone().restore(&ctx) {
+            let _ = rf.call::<_, ()>((false,));
+        }
+        for _ in 0..8 {
+            let delivered = deliver_ws_events(&ctx, hooks, ws_events);
+            let _ = ctx.drain_jobs();
+            if !delivered {
+                break;
+            }
+        }
+
+        let ws_before = ws_senders.lock().map(|g| g.len()).unwrap_or(0);
+
+        let declared = match Module::declare(ctx.clone(), name, code) {
+            Ok(m) => m,
+            Err(e) => {
+                let msg = match e {
+                    QjsError::Exception => format_qjs_exception(&ctx),
+                    other => other.to_string(),
+                };
+                return JsEvalResult {
+                    value: None,
+                    undefined: false,
+                    description: None,
+                    exception: Some(msg),
+                    console_logs: Vec::new(),
+                };
+            }
+        };
+        if let Ok(meta) = declared.meta() {
+            let _ = meta.set("url", name);
+        }
+
+        let eval_promise = match declared.eval() {
+            Ok((_eval_mod, promise)) => promise,
+            Err(e) => {
+                let msg = match e {
+                    QjsError::Exception => format_qjs_exception(&ctx),
+                    other => other.to_string(),
+                };
+                return JsEvalResult {
+                    value: None,
+                    undefined: false,
+                    description: None,
+                    exception: Some(msg),
+                    console_logs: Vec::new(),
+                };
+            }
+        };
+
+        // Drain Promise microtasks (including async module boot fetches) and pump WebSocket events.
+        for _ in 0..16 {
+            let _ = ctx.drain_jobs();
+            io_rt.block_on(async {
+                tokio::task::yield_now().await;
+            });
+            if !deliver_ws_events(&ctx, hooks, ws_events) {
+                break;
+            }
+        }
+        // If module boot opened a WebSocket, allow a brief settle window for loopback handshake.
+        let ws_after = ws_senders.lock().map(|g| g.len()).unwrap_or(0);
+        if ws_after > ws_before {
+            for _ in 0..10 {
+                io_rt.block_on(async {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                });
+                let delivered = deliver_ws_events(&ctx, hooks, ws_events);
+                let _ = ctx.drain_jobs();
+                if delivered {
+                    break;
+                }
+            }
+        }
+        let _ = ctx.drain_jobs();
+
+        if eval_promise.state() == PromiseState::Rejected {
+            let err_msg = match eval_promise.result::<rquickjs::Value<'_>>() {
+                Some(Err(QjsError::Exception)) => format_qjs_exception(&ctx),
+                Some(Err(other)) => other.to_string(),
+                _ => "module evaluation rejected".to_string(),
+            };
+            return JsEvalResult {
+                value: None,
+                undefined: false,
+                description: None,
+                exception: Some(err_msg),
+                console_logs: Vec::new(),
+            };
+        }
+
+        JsEvalResult {
+            value: None,
+            undefined: true,
+            description: None,
+            exception: None,
+            console_logs: Vec::new(),
         }
     })
 }
@@ -552,6 +868,9 @@ fn install_native_bindings<'js>(
             let html_id = (1..(st.dom.slots.len() as u32))
                 .find(|&id| st.dom.slots[id as usize].atom == TagAtom::Html)
                 .unwrap_or(0);
+            let head_id = (1..(st.dom.slots.len() as u32))
+                .find(|&id| st.dom.slots[id as usize].atom == TagAtom::Head)
+                .unwrap_or(html_id);
             let body_id = (1..(st.dom.slots.len() as u32))
                 .find(|&id| st.dom.slots[id as usize].atom == TagAtom::Body)
                 .unwrap_or(html_id);
@@ -576,6 +895,7 @@ fn install_native_bindings<'js>(
                 "vw": st.viewport_w,
                 "vh": st.viewport_h,
                 "htmlId": html_id,
+                "headId": head_id,
                 "bodyId": body_id,
                 "focusedId": st.focused_node,
                 "historyLen": st.history.len(),
@@ -722,6 +1042,40 @@ fn install_native_bindings<'js>(
         .map_err(|e| e.to_string())?;
         globals
             .set("__papz_detach", f_detach)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_clear_ch = Function::new(ctx.clone(), move |nid: u32| {
+            if let Ok(mut st) = st_c.lock() {
+                st.layout_dirty = true;
+                st.dom.detach_all_children(nid);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_clear_children", f_clear_ch)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_clone = Function::new(ctx.clone(), move |nid: u32, deep: bool| -> Option<u32> {
+            let mut st = st_c.lock().ok()?;
+            st.layout_dirty = true;
+            st.dom.clone_subtree(nid, deep)
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_clone_node", f_clone)
+            .map_err(|e| e.to_string())?;
+
+        let st_c = Arc::clone(doc_state);
+        let f_parse_frag = Function::new(ctx.clone(), move |markup: String| -> Option<u32> {
+            let mut st = st_c.lock().ok()?;
+            st.layout_dirty = true;
+            st.dom.parse_fragment_root(&markup)
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_parse_fragment", f_parse_frag)
             .map_err(|e| e.to_string())?;
 
         let st_c = Arc::clone(doc_state);
@@ -1596,7 +1950,8 @@ const DOM_BRIDGE_JS: &str = r#"
     __papz_get_attr, __papz_set_attr, __papz_rem_attr,
     __papz_get_text, __papz_set_text, __papz_get_box, __papz_get_style,
     __papz_query, __papz_create_el, __papz_create_text,
-    __papz_append_child, __papz_insert_before, __papz_detach, __papz_dom_mut,
+    __papz_append_child, __papz_insert_before, __papz_detach,
+    __papz_clear_children, __papz_clone_node, __papz_parse_fragment, __papz_dom_mut,
     __papz_storage_snapshot, __papz_storage_op, __papz_history_op,
     __papz_resolve_url, __papz_form_entries, __papz_queue_form_submit,
     __papz_match_media, __papz_btoa, __papz_atob, __papz_fetch_sync,
@@ -1774,6 +2129,23 @@ const DOM_BRIDGE_JS: &str = r#"
   };
 
   const toKebab = (s) => String(s).replace(/[A-Z]/g, m => '-' + m.toLowerCase());
+  const normalizeCssProp = (s) => {
+    const str = String(s).trim();
+    return str.startsWith('--') ? str : toKebab(str).toLowerCase();
+  };
+  const parseStyleMap = (raw) => {
+    const map = new _Map();
+    for (const part of String(raw || '').split(';')) {
+      const idx = part.indexOf(':');
+      if (idx > 0) {
+        const rawKey = part.slice(0, idx).trim();
+        const key = rawKey.startsWith('--') ? rawKey : rawKey.toLowerCase();
+        map.set(key, part.slice(idx + 1).trim());
+      }
+    }
+    return map;
+  };
+  const serializeStyleMap = (map) => [...map.entries()].map(([a, b]) => `${a}: ${b}`).join('; ');
 
   // Single shared `DomNode` prototype enabling QuickJS-ng Polymorphic Inline Caching (PIC).
   class DomNode extends EventTargetPolyfill {
@@ -1787,6 +2159,8 @@ const DOM_BRIDGE_JS: &str = r#"
       this._styleProxy = null;
       this._datasetProxy = null;
       this._classList = null;
+      this._scrollTop = 0;
+      this._scrollLeft = 0;
     }
     get isConnected() {
       if (this.__nid === 0 || this.tagName === 'HTML') return true;
@@ -1892,32 +2266,47 @@ const DOM_BRIDGE_JS: &str = r#"
     get style() {
       if (!this._styleProxy) {
         const self = this;
+        const getPropertyValue = (name) => {
+          const k = normalizeCssProp(name);
+          const map = parseStyleMap(self.getAttribute('style') || '');
+          const v = map.get(k);
+          if (v === undefined) return '';
+          return v.replace(/\s*!important\s*$/i, '').trim();
+        };
+        const setProperty = (name, value, priority = '') => {
+          const k = normalizeCssProp(name);
+          const map = parseStyleMap(self.getAttribute('style') || '');
+          const sv = (value === null || value === undefined) ? '' : String(value).trim();
+          if (!sv) {
+            map.delete(k);
+          } else {
+            const prio = String(priority || '').trim().toLowerCase() === 'important' ? ' !important' : '';
+            map.set(k, sv + prio);
+          }
+          self.setAttribute('style', serializeStyleMap(map));
+        };
+        const removeProperty = (name) => {
+          const k = normalizeCssProp(name);
+          const map = parseStyleMap(self.getAttribute('style') || '');
+          const prev = map.get(k) || '';
+          if (map.delete(k)) {
+            self.setAttribute('style', serializeStyleMap(map));
+          }
+          return prev.replace(/\s*!important\s*$/i, '').trim();
+        };
         this._styleProxy = new Proxy({}, {
           get(_t, prop) {
             if (typeof prop !== 'string') return '';
-            const raw = self.getAttribute('style') || '';
-            if (prop === 'cssText') return raw;
-            const k = toKebab(prop);
-            for (const part of raw.split(';')) {
-              const idx = part.indexOf(':');
-              if (idx > 0 && part.slice(0, idx).trim().toLowerCase() === k) {
-                return part.slice(idx + 1).trim();
-              }
-            }
-            return '';
+            if (prop === 'setProperty') return setProperty;
+            if (prop === 'getPropertyValue') return getPropertyValue;
+            if (prop === 'removeProperty') return removeProperty;
+            if (prop === 'cssText') return self.getAttribute('style') || '';
+            return getPropertyValue(prop);
           },
           set(_t, prop, val) {
             if (typeof prop !== 'string') return true;
             if (prop === 'cssText') { self.setAttribute('style', String(val)); return true; }
-            const k = toKebab(prop);
-            const map = new Map();
-            for (const part of (self.getAttribute('style') || '').split(';')) {
-              const idx = part.indexOf(':');
-              if (idx > 0) map.set(part.slice(0, idx).trim().toLowerCase(), part.slice(idx + 1).trim());
-            }
-            const sv = String(val ?? '').trim();
-            if (!sv) map.delete(k); else map.set(k, sv);
-            self.setAttribute('style', [...map.entries()].map(([a, b]) => `${a}: ${b}`).join('; '));
+            setProperty(prop, val);
             return true;
           },
         });
@@ -1954,13 +2343,25 @@ const DOM_BRIDGE_JS: &str = r#"
     }
     hasAttribute(k) { return __papz_get_attr(this.__nid, String(k)) !== null && __papz_get_attr(this.__nid, String(k)) !== undefined; }
     appendChild(child) {
-      if (!child || child.__nid === undefined) return child;
+      if (!child) return child;
+      if (child.nodeType === 11 && Array.isArray(child._fragChildren)) {
+        const kids = child._fragChildren.splice(0);
+        for (const k of kids) this.appendChild(k);
+        return child;
+      }
+      if (child.__nid === undefined) return child;
       __papz_append_child(this.__nid, child.__nid);
       if (observers.size) queueMutationRecord({ type: 'childList', target: this, addedNodes: [child] });
       return child;
     }
     insertBefore(newChild, refChild) {
-      if (!newChild || newChild.__nid === undefined) return newChild;
+      if (!newChild) return newChild;
+      if (newChild.nodeType === 11 && Array.isArray(newChild._fragChildren)) {
+        const kids = newChild._fragChildren.splice(0);
+        for (const k of kids) this.insertBefore(k, refChild);
+        return newChild;
+      }
+      if (newChild.__nid === undefined) return newChild;
       const refId = (refChild && refChild.__nid !== undefined) ? refChild.__nid : null;
       __papz_insert_before(this.__nid, newChild.__nid, refId);
       if (observers.size) queueMutationRecord({ type: 'childList', target: this, addedNodes: [newChild] });
@@ -1972,6 +2373,42 @@ const DOM_BRIDGE_JS: &str = r#"
       if (observers.size) queueMutationRecord({ type: 'childList', target: this, removedNodes: [child] });
       return child;
     }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n === undefined || n === null) continue;
+        if (n instanceof DomNode) this.appendChild(n);
+        else this.appendChild(globalThis.document.createTextNode(String(n)));
+      }
+    }
+    prepend(...nodes) {
+      const first = this.childNodes[0] || null;
+      for (const n of nodes) {
+        if (n === undefined || n === null) continue;
+        const child = (n instanceof DomNode) ? n : globalThis.document.createTextNode(String(n));
+        this.insertBefore(child, first);
+      }
+    }
+    replaceChildren(...nodes) {
+      __papz_clear_children(this.__nid);
+      for (const n of nodes) {
+        if (n === undefined || n === null) continue;
+        if (n instanceof DomNode) this.appendChild(n);
+        else this.appendChild(globalThis.document.createTextNode(String(n)));
+      }
+      if (observers.size) queueMutationRecord({ type: 'childList', target: this });
+    }
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode || null;
+      }
+      return false;
+    }
+    cloneNode(deep = false) {
+      const nid = __papz_clone_node(this.__nid, Boolean(deep));
+      return (nid === null || nid === undefined) ? null : wrapNode(nid);
+    }
     remove() { __papz_detach(this.__nid); }
     matches(sel) { return Boolean(__papz_dom_mut(this.__nid, 'matches', String(sel), '')); }
     closest(sel) {
@@ -1982,6 +2419,20 @@ const DOM_BRIDGE_JS: &str = r#"
       }
       return null;
     }
+    get isContentEditable() {
+      const v = this.getAttribute('contenteditable');
+      return v === '' || v === 'true';
+    }
+    get scrollTop() { return this._scrollTop; }
+    set scrollTop(v) { this._scrollTop = Math.max(0, Number(v) || 0); }
+    get scrollLeft() { return this._scrollLeft; }
+    set scrollLeft(v) { this._scrollLeft = Math.max(0, Number(v) || 0); }
+    get clientWidth() { return __papz_get_box(this.__nid)[2] || 0; }
+    get clientHeight() { return __papz_get_box(this.__nid)[3] || 0; }
+    get offsetWidth() { return this.clientWidth; }
+    get offsetHeight() { return this.clientHeight; }
+    get scrollWidth() { return this.clientWidth; }
+    get scrollHeight() { return this.clientHeight; }
     getBoundingClientRect() {
       const [x, y, width, height] = __papz_get_box(this.__nid);
       return { x, y, left: x, top: y, right: x + width, bottom: y + height, width, height };
@@ -1989,6 +2440,10 @@ const DOM_BRIDGE_JS: &str = r#"
     getClientRects() { return [this.getBoundingClientRect()]; }
     scrollIntoView() {}
     focus() { __papz_dom_mut(this.__nid, 'focus', '', ''); globalThis.document.activeElement = this; }
+    blur() { if (globalThis.document.activeElement === this) globalThis.document.activeElement = globalThis.document.body; }
+    select() {}
+    setPointerCapture() {}
+    releasePointerCapture() {}
     click() { this.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true })); }
     querySelector(sel) {
       const ids = __papz_query(this.__nid, String(sel), true);
@@ -1998,6 +2453,155 @@ const DOM_BRIDGE_JS: &str = r#"
       return __papz_query(this.__nid, String(sel), false).map(id => wrapNode(id)).filter(Boolean);
     }
   }
+
+  DomNode.ELEMENT_NODE = 1;
+  DomNode.TEXT_NODE = 3;
+  DomNode.DOCUMENT_NODE = 9;
+  DomNode.DOCUMENT_FRAGMENT_NODE = 11;
+
+  class DocumentFragment extends DomNode {
+    constructor() {
+      super(-1, '#document-fragment', 11);
+      this._fragChildren = [];
+    }
+    get childNodes() { return [...this._fragChildren]; }
+    get children() { return this._fragChildren.filter(n => n && n.nodeType === 1); }
+    appendChild(child) {
+      if (!child) return child;
+      if (child.nodeType === 11 && Array.isArray(child._fragChildren)) {
+        for (const k of child._fragChildren.splice(0)) this._fragChildren.push(k);
+        return child;
+      }
+      this._fragChildren.push(child);
+      return child;
+    }
+    insertBefore(newChild, refChild) {
+      if (!newChild) return newChild;
+      const idx = refChild ? this._fragChildren.indexOf(refChild) : -1;
+      const items = (newChild.nodeType === 11 && Array.isArray(newChild._fragChildren))
+        ? newChild._fragChildren.splice(0)
+        : [newChild];
+      if (idx >= 0) this._fragChildren.splice(idx, 0, ...items);
+      else this._fragChildren.push(...items);
+      return newChild;
+    }
+    replaceChildren(...nodes) {
+      this._fragChildren.length = 0;
+      this.append(...nodes);
+    }
+    cloneNode(deep = false) {
+      const copy = new DocumentFragment();
+      if (deep) {
+        for (const k of this._fragChildren) {
+          if (k && typeof k.cloneNode === 'function') copy.appendChild(k.cloneNode(true));
+        }
+      }
+      return copy;
+    }
+  }
+
+  globalThis.Node = DomNode;
+  globalThis.Element = DomNode;
+  globalThis.HTMLElement = DomNode;
+  globalThis.SVGElement = DomNode;
+  globalThis.DocumentFragment = DocumentFragment;
+
+  globalThis.DOMParser = class DOMParser {
+    parseFromString(str, _type = 'text/html') {
+      const rootId = __papz_parse_fragment(String(str ?? ''));
+      const rootEl = (rootId === null || rootId === undefined) ? null : wrapNode(rootId);
+      return {
+        nodeType: 9,
+        documentElement: rootEl,
+        body: rootEl,
+        querySelector: (sel) => rootEl ? rootEl.querySelector(sel) : null,
+        querySelectorAll: (sel) => rootEl ? rootEl.querySelectorAll(sel) : [],
+      };
+    }
+  };
+
+  globalThis.ResizeObserver = class ResizeObserver {
+    constructor(cb) { this._cb = cb; this._observed = new _Set(); }
+    observe(target) {
+      if (!target || this._observed.has(target)) return;
+      this._observed.add(target);
+      if (typeof this._cb === 'function') {
+        _Promise.resolve().then(() => {
+          if (!this._observed.has(target)) return;
+          const rect = typeof target.getBoundingClientRect === 'function'
+            ? target.getBoundingClientRect()
+            : { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
+          this._cb([{ target, contentRect: rect }], this);
+        });
+      }
+    }
+    unobserve(target) { this._observed.delete(target); }
+    disconnect() { this._observed.clear(); }
+  };
+
+  globalThis.IntersectionObserver = class IntersectionObserver {
+    constructor(cb) { this._cb = cb; this._observed = new _Set(); }
+    observe(target) {
+      if (!target || this._observed.has(target)) return;
+      this._observed.add(target);
+      if (typeof this._cb === 'function') {
+        _Promise.resolve().then(() => {
+          if (!this._observed.has(target)) return;
+          const rect = typeof target.getBoundingClientRect === 'function'
+            ? target.getBoundingClientRect()
+            : { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
+          this._cb([{ target, isIntersecting: true, intersectionRatio: 1, boundingClientRect: rect }], this);
+        });
+      }
+    }
+    unobserve(target) { this._observed.delete(target); }
+    disconnect() { this._observed.clear(); }
+  };
+
+  globalThis.Blob = class Blob {
+    constructor(parts = [], opts = {}) {
+      this._parts = Array.isArray(parts) ? parts : [parts];
+      this.type = String((opts && opts.type) || '').toLowerCase();
+      let total = 0;
+      for (const p of this._parts) {
+        if (typeof p === 'string') total += new globalThis.TextEncoder().encode(p).length;
+        else if (p instanceof Uint8Array) total += p.byteLength;
+        else if (p instanceof ArrayBuffer) total += p.byteLength;
+        else if (p instanceof Blob) total += p.size;
+      }
+      this.size = total;
+    }
+    async text() {
+      const dec = new globalThis.TextDecoder();
+      let out = '';
+      for (const p of this._parts) {
+        if (typeof p === 'string') out += p;
+        else if (p instanceof Uint8Array) out += dec.decode(p);
+        else if (p instanceof ArrayBuffer) out += dec.decode(new Uint8Array(p));
+        else if (p instanceof Blob) out += await p.text();
+      }
+      return out;
+    }
+    async arrayBuffer() {
+      const enc = new globalThis.TextEncoder();
+      const chunks = [];
+      let total = 0;
+      for (const p of this._parts) {
+        let u8;
+        if (typeof p === 'string') u8 = enc.encode(p);
+        else if (p instanceof Uint8Array) u8 = p;
+        else if (p instanceof ArrayBuffer) u8 = new Uint8Array(p);
+        else if (p instanceof Blob) u8 = new Uint8Array(await p.arrayBuffer());
+        else u8 = new Uint8Array(0);
+        chunks.push(u8);
+        total += u8.byteLength;
+      }
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+      return out.buffer;
+    }
+  };
 
   const wrapNode = (id, knownTag, knownType) => {
     if (id === null || id === undefined || id < 0 || id === 0xFFFFFFFF) return null;
@@ -2112,7 +2716,14 @@ const DOM_BRIDGE_JS: &str = r#"
 
   globalThis.navigator = {
     userAgent: 'Mozilla/5.0 (X11; Linux x86_64) papz-builtin/0.2',
+    appVersion: '5.0 (X11; Linux x86_64)',
+    platform: 'Linux x86_64',
+    vendor: '',
     language: 'en-US',
+    languages: ['en-US', 'en'],
+    hardwareConcurrency: 4,
+    maxTouchPoints: 0,
+    onLine: true,
     modelContext,
   };
   Object.defineProperties(globalThis, {
@@ -2151,13 +2762,27 @@ const DOM_BRIDGE_JS: &str = r#"
     if (r === null || r === undefined) throw new Error('InvalidCharacterError');
     return r;
   };
-  globalThis.queueMicrotask = (fn) => Promise.resolve().then(fn);
-  globalThis.setTimeout = (fn, _ms, ...args) => {
-    Promise.resolve().then(() => { if (typeof fn === 'function') fn(...args); });
-    return 1;
+  globalThis.queueMicrotask = (fn) => _Promise.resolve().then(fn);
+  let nextTimerId = 1;
+  const activeTimers = new _Set();
+  globalThis.setTimeout = (fn, ms = 0, ...args) => {
+    const id = nextTimerId++;
+    const delay = Number(ms) || 0;
+    // Run short/immediate timers via microtask; defer long reconnect/toast timers so page boot doesn't spin.
+    if (delay < 250) {
+      activeTimers.add(id);
+      _Promise.resolve().then(() => {
+        if (!activeTimers.delete(id)) return;
+        if (typeof fn === 'function') fn(...args);
+      });
+    }
+    return id;
   };
-  globalThis.clearTimeout = () => {};
+  globalThis.clearTimeout = (id) => { activeTimers.delete(id); };
+  globalThis.setInterval = (_fn, _ms, ..._args) => nextTimerId++;
+  globalThis.clearInterval = (id) => { activeTimers.delete(id); };
   globalThis.requestAnimationFrame = (fn) => globalThis.setTimeout(() => fn(Date.now()), 0);
+  globalThis.cancelAnimationFrame = (id) => { activeTimers.delete(id); };
 
   globalThis.TextEncoder = class TextEncoder {
     encode(str = '') {
@@ -2505,13 +3130,16 @@ const DOM_BRIDGE_JS: &str = r#"
   });
 
   const doc = new EventTargetPolyfill();
+  let docReadyState = 'interactive';
   Object.defineProperties(doc, {
     nodeType: { value: 9 },
+    readyState: { get() { return docReadyState; } },
     title: {
       get() { return meta.title || ''; },
       set(v) { meta.title = String(v); __papz_dom_mut(0, 'title', meta.title, ''); },
     },
     documentElement: { get() { return wrapNode(meta.htmlId); } },
+    head: { get() { return wrapNode(meta.headId); } },
     body: { get() { return wrapNode(meta.bodyId); } },
   });
   doc.activeElement = wrapNode(meta.bodyId);
@@ -2529,9 +3157,19 @@ const DOM_BRIDGE_JS: &str = r#"
     const id = __papz_create_el(t);
     return (id === null || id === undefined) ? null : wrapNode(id, t.toUpperCase(), 1);
   };
+  doc.createElementNS = (_ns, tag) => {
+    const t = String(tag);
+    const id = __papz_create_el(t);
+    return (id === null || id === undefined) ? null : wrapNode(id, t, 1);
+  };
   doc.createTextNode = (txt) => {
     const id = __papz_create_text(String(txt ?? ''));
     return (id === null || id === undefined) ? null : wrapNode(id, '#TEXT', 3);
+  };
+  doc.createDocumentFragment = () => new DocumentFragment();
+  doc.importNode = (node, deep = false) => {
+    if (!node || typeof node.cloneNode !== 'function') return null;
+    return node.cloneNode(Boolean(deep));
   };
   doc.createRange = () => ({
     _el: null,
@@ -2555,7 +3193,7 @@ const DOM_BRIDGE_JS: &str = r#"
   globalThis.getComputedStyle = (el) => {
     const raw = (el && el.__nid !== undefined) ? __papz_get_style(el.__nid) : null;
     const n = raw ? JSON.parse(raw) : null;
-    return {
+    const computed = {
       display: (n && n.display) || 'block',
       visibility: (n && n.visibility) || 'visible',
       opacity: (n && n.opacity) || '1',
@@ -2565,6 +3203,13 @@ const DOM_BRIDGE_JS: &str = r#"
       fontSize: (n && n.fontSize) || '16px',
       fontWeight: (n && n.fontWeight) || '400',
     };
+    computed.getPropertyValue = (prop) => {
+      const k = normalizeCssProp(prop);
+      if (k.startsWith('--') && el && el.style) return el.style.getPropertyValue(k);
+      const camel = k.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      return (camel in computed && typeof computed[camel] === 'string') ? computed[camel] : '';
+    };
+    return computed;
   };
 
   let scrollPropsBound = false;
@@ -2589,11 +3234,11 @@ const DOM_BRIDGE_JS: &str = r#"
     globalThis.innerHeight = meta.vh;
     const docEl = wrapNode(meta.htmlId, 'HTML', 1);
     if (docEl) {
-      docEl.clientWidth = meta.vw;
-      docEl.clientHeight = meta.vh;
       if (!scrollPropsBound) {
         scrollPropsBound = true;
         Object.defineProperties(docEl, {
+          clientWidth: { get() { return meta.vw; }, configurable: true },
+          clientHeight: { get() { return meta.vh; }, configurable: true },
           scrollWidth: { get() { return __papz_scroll_dims()[0]; }, configurable: true },
           scrollHeight: { get() { return __papz_scroll_dims()[1]; }, configurable: true },
         });
@@ -2616,11 +3261,13 @@ const DOM_BRIDGE_JS: &str = r#"
       return _jsonStringify({ dispatched: true, defaultPrevented: ev.defaultPrevented });
     }
     if (nid === 0 && type === 'load') {
+      docReadyState = 'complete';
       const ev = new globalThis.Event('load', { bubbles: false });
       globalThis.dispatchEvent(ev);
       return _jsonStringify({ dispatched: true, defaultPrevented: ev.defaultPrevented });
     }
     if (nid === 0 && type === 'DOMContentLoaded') {
+      docReadyState = 'interactive';
       const ev = new globalThis.Event('DOMContentLoaded', { bubbles: true });
       globalThis.document.dispatchEvent(ev);
       return _jsonStringify({ dispatched: true, defaultPrevented: ev.defaultPrevented });

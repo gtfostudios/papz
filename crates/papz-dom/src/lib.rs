@@ -548,7 +548,7 @@ pub struct AttrSpan {
     pub cap: u16,
 }
 
-/// Document-order `<script>` descriptor (inline or external `src`, plus CSP `nonce` & SRI `integrity`).
+/// Document-order `<script>` descriptor (inline or external `src`, module/defer flags, plus CSP `nonce` & SRI `integrity`).
 #[derive(Debug, Clone)]
 pub struct ScriptEntry {
     pub node_id: u32,
@@ -556,6 +556,8 @@ pub struct ScriptEntry {
     pub inline_code: String,
     pub nonce: Option<String>,
     pub integrity: Option<String>,
+    pub is_module: bool,
+    pub is_defer: bool,
 }
 
 /// Filter criteria for targeted ARIA / accessibility tree queries on `ArenaDom`.
@@ -1091,6 +1093,29 @@ impl ArenaDom {
         self.mark_layout_dirty(old_parent);
     }
 
+    pub fn detach_all_children(&mut self, parent: u32) {
+        let mut cur = self
+            .slots
+            .get(parent as usize)
+            .map_or(NONE_ID, |s| s.first_child);
+        let had_children = cur != NONE_ID;
+        while cur != NONE_ID {
+            let next = self.slots[cur as usize].next_sibling;
+            self.slots[cur as usize].parent = NONE_ID;
+            self.slots[cur as usize].prev_sibling = NONE_ID;
+            self.slots[cur as usize].next_sibling = NONE_ID;
+            cur = next;
+        }
+        if let Some(p) = self.slots.get_mut(parent as usize) {
+            p.first_child = NONE_ID;
+            p.last_child = NONE_ID;
+        }
+        self.mark_layout_dirty(parent);
+        if had_children {
+            let _ = self.record_mutation(parent);
+        }
+    }
+
     pub fn clear_children(&mut self, parent: u32) {
         let mut cur = self
             .slots
@@ -1155,6 +1180,77 @@ impl ArenaDom {
         self.graft_children_from(&parsed, 0, node);
         self.mark_layout_dirty(node);
         let _ = self.record_mutation(node);
+    }
+
+    /// Parses an HTML or SVG snippet into detached nodes inside this arena and returns the first
+    /// root element ID (backing `DOMParser.parseFromString`).
+    pub fn parse_fragment_root(&mut self, fragment_html: &str) -> Option<u32> {
+        let budget = self.max_nodes.saturating_sub(self.slots.len() as u32);
+        if budget == 0 {
+            return None;
+        }
+        let parsed = Self::parse_html(fragment_html, budget);
+        let mut cur = parsed.slots[0].first_child;
+        while cur != NONE_ID {
+            let oslot = parsed.slots[cur as usize];
+            if (oslot.flags & FLAG_TEXT) == 0 {
+                return self.graft_single_detached(&parsed, cur);
+            }
+            cur = oslot.next_sibling;
+        }
+        None
+    }
+
+    /// Clones a DOM element or text node (optionally with its full subtree) as a detached node.
+    pub fn clone_subtree(&mut self, src_id: u32, deep: bool) -> Option<u32> {
+        let slot = *self.slots.get(src_id as usize)?;
+        if (slot.flags & FLAG_TEXT) != 0 {
+            let txt = self.slab.get_str(self.text_views[slot.payload_idx as usize]);
+            return self.alloc_text(&txt);
+        }
+        let cname = self.custom_tags.get(&src_id).map(|v| self.slab.get_str(*v));
+        let new_el = self.alloc_element(slot.atom, cname.as_deref())?;
+        let attrs_copy: Vec<(String, String)> = self
+            .attrs_of(src_id)
+            .iter()
+            .map(|a| (self.slab.get_str(a.name), self.slab.get_str(a.value)))
+            .collect();
+        for (k, v) in attrs_copy {
+            self.set_attribute(new_el, &k, &v);
+        }
+        if deep {
+            let mut ch = slot.first_child;
+            while ch != NONE_ID {
+                let next = self.slots[ch as usize].next_sibling;
+                if let Some(cloned_ch) = self.clone_subtree(ch, true) {
+                    self.append_child(new_el, cloned_ch);
+                }
+                ch = next;
+            }
+        }
+        Some(new_el)
+    }
+
+    fn graft_single_detached(&mut self, other: &Self, src_node: u32) -> Option<u32> {
+        let oslot = *other.slots.get(src_node as usize)?;
+        if (oslot.flags & FLAG_TEXT) != 0 {
+            let txt = other
+                .slab
+                .get_str(other.text_views[oslot.payload_idx as usize]);
+            return self.alloc_text(&txt);
+        }
+        let cname = other
+            .custom_tags
+            .get(&src_node)
+            .map(|v| other.slab.get_str(*v));
+        let new_el = self.alloc_element(oslot.atom, cname.as_deref())?;
+        for attr in other.attrs_of(src_node) {
+            let k = other.slab.resolve(&attr.name);
+            let v = other.slab.resolve(&attr.value);
+            self.set_attribute(new_el, k, v);
+        }
+        self.graft_children_from(other, src_node, new_el);
+        Some(new_el)
     }
 
     fn graft_children_from(&mut self, other: &Self, other_parent: u32, dst_parent: u32) {
@@ -1477,16 +1573,23 @@ impl ArenaDom {
                 && slot.atom == TagAtom::Script
                 && !self.is_inside_template(id)
             {
+                let mut is_module = false;
                 if let Some(ty) = self.get_attribute(id, "type") {
                     let t = ty.trim().to_ascii_lowercase();
-                    if !t.is_empty()
-                        && t != "module"
+                    if t == "module" {
+                        is_module = true;
+                    } else if !t.is_empty()
                         && !t.contains("javascript")
                         && !t.contains("ecmascript")
                     {
                         continue;
                     }
                 }
+                // HTML spec: classic `<script nomodule>` is ignored by ES-module-capable engines.
+                if !is_module && self.get_attribute(id, "nomodule").is_some() {
+                    continue;
+                }
+                let is_defer = is_module || self.get_attribute(id, "defer").is_some();
                 let src = self
                     .get_attribute(id, "src")
                     .filter(|s| !s.trim().is_empty());
@@ -1511,6 +1614,8 @@ impl ArenaDom {
                     inline_code: code,
                     nonce,
                     integrity,
+                    is_module,
+                    is_defer,
                 });
             }
         }
@@ -1930,6 +2035,36 @@ impl ArenaDom {
         }
     }
 
+    /// Collects all alive element IDs in DOM pre-order so style inheritance and painting
+    /// always process parents strictly before children regardless of dynamic JS allocation order.
+    #[must_use]
+    pub fn preorder_elements(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.slots.len());
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        stack.push(0);
+        while let Some(nid) = stack.pop() {
+            if nid != 0 {
+                let slot = self.slots[nid as usize];
+                if (slot.flags & FLAG_ALIVE) != 0 && (slot.flags & FLAG_TEXT) == 0 {
+                    out.push(nid);
+                }
+            }
+            let Some(slot) = self.slots.get(nid as usize) else {
+                continue;
+            };
+            // Push children in reverse sibling order so `pop()` visits first_child -> next_sibling.
+            let mut ch = slot.last_child;
+            while ch != NONE_ID {
+                let cslot = self.slots[ch as usize];
+                if (cslot.flags & FLAG_ALIVE) != 0 && (cslot.flags & FLAG_TEXT) == 0 {
+                    stack.push(ch);
+                }
+                ch = cslot.prev_sibling;
+            }
+        }
+        out
+    }
+
     /// Runs Stage-2 CSS cascade (specificity + custom properties + `@media` + `!important`)
     /// and `TaffyArenaTree` Block/Flexbox/Grid layout (`0` RGBA pixel buffers).
     pub fn compute_layout(&mut self, viewport_w: u32, viewport_h: u32) {
@@ -1964,17 +2099,18 @@ impl ArenaDom {
                     );
                 }
             }
+            if let Some(inline_css) = self.get_attribute(html_id, "style") {
+                root_st.apply_declarations_with_vars(&inline_css, vw, vh, &mut root_vars, false);
+            }
         }
 
-        for id in 1..(self.slots.len() as u32) {
+        let preorder = self.preorder_elements();
+        for id in preorder {
             let slot = self.slots[id as usize];
-            if (slot.flags & FLAG_ALIVE) == 0 || (slot.flags & FLAG_TEXT) != 0 {
-                continue;
-            }
             let mut st = default_style_for_atom(slot.atom);
-            // Inherit basic font/text properties from parent element when present.
-            if slot.parent != 0 && slot.parent != NONE_ID {
-                if let Some(pst) = self.computed_styles.get(&slot.parent) {
+            // Inherit basic font/text properties from parent element (always styled first in pre-order).
+            let parent_color = if slot.parent != 0 && slot.parent != NONE_ID {
+                self.computed_styles.get(&slot.parent).map(|pst| {
                     if !matches!(
                         slot.atom,
                         TagAtom::H1 | TagAtom::H2 | TagAtom::H3 | TagAtom::Button | TagAtom::Input
@@ -1985,8 +2121,11 @@ impl ArenaDom {
                         st.monospace = pst.monospace;
                         st.color = pst.color;
                     }
-                }
-            }
+                    pst.color
+                })
+            } else {
+                None
+            };
 
             // HTML presentational width/height attributes on `<img>`, `<iframe>`, `<svg>`.
             if matches!(slot.atom, TagAtom::Img | TagAtom::Iframe | TagAtom::Svg) {
@@ -2029,6 +2168,11 @@ impl ArenaDom {
             }
             for imp_decl in matched_important {
                 st.apply_declarations_with_vars(imp_decl, vw, vh, &mut node_vars, true);
+            }
+            if st.color_inherit {
+                if let Some(pc) = parent_color {
+                    st.color = pc;
+                }
             }
             if self.get_attribute(id, "hidden").is_some()
                 || matches!(
@@ -2101,17 +2245,34 @@ impl ArenaDom {
             }
 
             let mut css = self.computed_styles.get(&id).cloned().unwrap_or_default();
-            if (id == 0 || slot.atom == TagAtom::Body) && css.width_px.is_none() {
+            if (id == 0 || slot.atom == TagAtom::Body)
+                && css.width_px.is_none()
+                && css.width_pct.is_none()
+            {
                 css.width_px = Some(vw);
             }
-
-            let mut children = Vec::new();
-            let mut ch = slot.first_child;
-            while ch != NONE_ID {
-                if (self.slots[ch as usize].flags & FLAG_ALIVE) != 0 {
-                    children.push(ch);
+            if slot.atom == TagAtom::Body {
+                if css.width_pct.is_some() {
+                    css.width_px = Some(vw);
+                    css.width_pct = None;
                 }
-                ch = self.slots[ch as usize].next_sibling;
+                if css.height_pct.is_some() {
+                    css.height_px = Some(vh);
+                    css.height_pct = None;
+                }
+            }
+
+            // Treat `<svg>` as an atomic replaced element in Taffy so child vector primitives
+            // (`<path>`, `<rect>`, etc.) do not distort its styled icon box.
+            let mut children = Vec::new();
+            if slot.atom != TagAtom::Svg {
+                let mut ch = slot.first_child;
+                while ch != NONE_ID {
+                    if (self.slots[ch as usize].flags & FLAG_ALIVE) != 0 {
+                        children.push(ch);
+                    }
+                    ch = self.slots[ch as usize].next_sibling;
+                }
             }
 
             let leaf = self.intrinsic_leaf_for(id, slot.atom, &css, children.is_empty());
@@ -3447,6 +3608,7 @@ fn default_style_for_atom(atom: TagAtom) -> ComputedStyle {
                 a: 255,
             });
             st.border_width_px = 1.0;
+            st.border_sides = Sides::uniform(1.0);
             st.padding = Sides::uniform(6.0);
             st.padding_px = 6.0;
         }

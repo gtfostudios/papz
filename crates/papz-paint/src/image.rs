@@ -1078,12 +1078,14 @@ mod tests {
             },
             fill: None,
             border: None,
+            border_sides: None,
             text: None,
             image: Some(PaintImage {
                 image: img,
                 fit: ImageFit::Contain,
                 scaling: ImageScaling::Nearest,
             }),
+            svg: None,
         };
         let png = render_commands_to_png(&[cmd], 400, 300, RgbaColor::WHITE);
         let decoded = decode_image_rgba(&png, &ImageDecodeLimits::default()).expect("decode out");

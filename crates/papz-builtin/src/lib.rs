@@ -20,10 +20,10 @@ use papz_dom::{decode_html_bytes, encode_urlencoded_pairs, ArenaDom, TagAtom, NO
 use papz_layout::{probe_image_dimensions, LayoutRect};
 use papz_math::{lz4_compress_block, lz4_decompress_block};
 use papz_paint::{
-    decode_image_rgba, render_selectable_pdf, DecodedImage, ImageDecodeLimits, ImageFit,
-    ImageScaling, PaintCommand, PaintImage,
+    decode_image_rgba, parse_svg_points, render_selectable_pdf, DecodedImage, ImageDecodeLimits,
+    ImageFit, ImageScaling, PaintCommand, PaintImage, PaintSvg, SvgShape,
 };
-use papz_style::RgbaColor;
+use papz_style::{parse_css_color, RgbaColor};
 use papz_wire::security_headers::{
     is_blocked_mixed_content, verify_sri_integrity, CspPolicySet, FetchCredentials, FetchMode,
     ReferrerPolicy,
@@ -897,8 +897,15 @@ impl BuiltinBrowser {
         }
 
         // 3. Collect ordered `<script>` descriptors (enforcing CSP Level 3, Mixed Content, and SRI).
+        struct PendingScript {
+            url: String,
+            code: String,
+            is_module: bool,
+            is_defer: bool,
+        }
         let script_entries = dom.ordered_scripts();
-        let mut scripts_to_run: Vec<String> = Vec::with_capacity(script_entries.len());
+        let mut scripts_to_run: Vec<PendingScript> = Vec::with_capacity(script_entries.len());
+        let mut inline_mod_idx = 0usize;
         for entry in script_entries.into_iter().take(32) {
             if let Some(src) = entry.src {
                 let script_url = resolve_url(&final_url, &src);
@@ -914,7 +921,11 @@ impl BuiltinBrowser {
                 }
                 let script_ctx = WireFetchContext {
                     initiator_url: Some(final_url.clone()),
-                    mode: FetchMode::NoCors,
+                    mode: if entry.is_module {
+                        FetchMode::Cors
+                    } else {
+                        FetchMode::NoCors
+                    },
                     credentials: FetchCredentials::SameOrigin,
                     dest: "script".to_string(),
                     referrer_policy,
@@ -940,14 +951,30 @@ impl BuiltinBrowser {
                         let code =
                             decode_html_bytes(&s_resp.body, &s_resp.content_type).into_owned();
                         if !code.trim().is_empty() {
-                            scripts_to_run.push(code);
+                            scripts_to_run.push(PendingScript {
+                                url: s_resp.final_url,
+                                code,
+                                is_module: entry.is_module,
+                                is_defer: entry.is_defer,
+                            });
                         }
                     }
                 }
             } else if !entry.inline_code.trim().is_empty()
                 && csp.allows_inline_script(entry.nonce.as_deref(), &entry.inline_code)
             {
-                scripts_to_run.push(entry.inline_code);
+                let mod_url = if entry.is_module {
+                    inline_mod_idx += 1;
+                    format!("{final_url}#inline-module-{inline_mod_idx}")
+                } else {
+                    final_url.clone()
+                };
+                scripts_to_run.push(PendingScript {
+                    url: mod_url,
+                    code: entry.inline_code,
+                    is_module: entry.is_module,
+                    is_defer: entry.is_defer,
+                });
             }
         }
 
@@ -1008,10 +1035,27 @@ impl BuiltinBrowser {
             }
         }
 
+        // Execute immediate classic scripts first, then deferred classic & ES module scripts in document order.
+        let mut deferred_scripts: Vec<PendingScript> = Vec::new();
         for script in scripts_to_run {
-            let _ = self
-                .evaluate_js_raw(tab_id, &script, self.cfg.js_timeout)
-                .await;
+            if script.is_defer || script.is_module {
+                deferred_scripts.push(script);
+            } else {
+                let _ = self
+                    .evaluate_js_raw(tab_id, &script.code, self.cfg.js_timeout)
+                    .await;
+            }
+        }
+        for script in deferred_scripts {
+            if script.is_module {
+                let _ = self
+                    .evaluate_module_raw(tab_id, &script.url, &script.code, self.cfg.js_timeout)
+                    .await;
+            } else {
+                let _ = self
+                    .evaluate_js_raw(tab_id, &script.code, self.cfg.js_timeout)
+                    .await;
+            }
         }
         let _ = self
             .dispatch_dom_event_if_worker_active(tab_id, 0, "DOMContentLoaded", "{}")
@@ -1668,11 +1712,12 @@ impl BuiltinBrowser {
 
         doc.ensure_layout();
         let mut cmds = Vec::new();
-        for id in 1..(doc.dom.slots.len() as u32) {
-            let Some(&rect) = doc.dom.layout_boxes.get(&id) else {
+        let mut clip_map: HashMap<u32, LayoutRect> = HashMap::new();
+        for id in doc.dom.preorder_elements() {
+            let Some(&raw_rect) = doc.dom.layout_boxes.get(&id) else {
                 continue;
             };
-            if rect.width <= 0.0 || rect.height <= 0.0 {
+            if raw_rect.width <= 0.0 || raw_rect.height <= 0.0 {
                 continue;
             }
             let st = doc
@@ -1681,9 +1726,59 @@ impl BuiltinBrowser {
                 .get(&id)
                 .cloned()
                 .unwrap_or_default();
+            let parent_id = doc.dom.slots[id as usize].parent;
+            let parent_clip = clip_map.get(&parent_id).copied();
+
+            // Propagate clip rect to descendants when this element has `overflow: hidden/auto/scroll`.
+            let own_clip = if st.overflow_x_hidden || st.overflow_y_hidden {
+                let c = match parent_clip {
+                    Some(pc) => intersect_layout_rect(pc, raw_rect),
+                    None => Some(raw_rect),
+                };
+                if let Some(cr) = c {
+                    clip_map.insert(id, cr);
+                }
+                c
+            } else {
+                if let Some(pc) = parent_clip {
+                    clip_map.insert(id, pc);
+                }
+                parent_clip
+            };
+
+            if st.opacity_zero || st.hidden_visibility {
+                continue;
+            }
+
+            // Skip elements completely outside an ancestor's overflow clip box; clip fills/borders to it.
+            let rect = if let Some(pc) = parent_clip {
+                let Some(clipped) = intersect_layout_rect(pc, raw_rect) else {
+                    continue;
+                };
+                // Skip rows/items whose top or bottom is mostly clipped off at a scroll container edge.
+                if clipped.height < raw_rect.height * 0.5 || clipped.width < raw_rect.width * 0.25 {
+                    continue;
+                }
+                clipped
+            } else {
+                raw_rect
+            };
+            let _ = own_clip;
             let fill = (st.background.a > 0).then_some(st.background);
-            let border = st.border_color.map(|c| (st.border_width_px.max(1.0), c));
-            let direct_text = direct_element_text(&doc.dom, id);
+            let has_side_borders = st.border_sides.top > 0.0
+                || st.border_sides.right > 0.0
+                || st.border_sides.bottom > 0.0
+                || st.border_sides.left > 0.0;
+            let (border, border_sides) = match st.border_color.filter(|c| c.a > 0) {
+                Some(c) if has_side_borders => (None, Some((st.border_sides, c))),
+                Some(c) if st.border_width_px > 0.0 => (Some((st.border_width_px.max(1.0), c)), None),
+                _ => (None, None),
+            };
+            let direct_text = if doc.dom.slots[id as usize].atom == TagAtom::Svg {
+                String::new()
+            } else {
+                direct_element_text(&doc.dom, id)
+            };
             let text =
                 (!direct_text.is_empty()).then_some((direct_text, st.color, st.font_size_px));
             let image = if doc.dom.slots[id as usize].atom == TagAtom::Img {
@@ -1707,13 +1802,26 @@ impl BuiltinBrowser {
             } else {
                 None
             };
-            if fill.is_some() || border.is_some() || text.is_some() || image.is_some() {
+            let svg = if doc.dom.slots[id as usize].atom == TagAtom::Svg {
+                extract_paint_svg(&doc.dom, id, st.color)
+            } else {
+                None
+            };
+            if fill.is_some()
+                || border.is_some()
+                || border_sides.is_some()
+                || text.is_some()
+                || image.is_some()
+                || svg.is_some()
+            {
                 cmds.push(PaintCommand {
                     rect,
                     fill,
                     border,
+                    border_sides,
                     text,
                     image,
+                    svg,
                 });
             }
         }
@@ -1835,6 +1943,30 @@ impl BuiltinBrowser {
         }
     }
 
+    async fn evaluate_module_raw(
+        &self,
+        tab_id: &str,
+        module_url: &str,
+        code: &str,
+        timeout: Duration,
+    ) -> Result<JsEvalResult> {
+        #[cfg(feature = "quickjs")]
+        {
+            let tab = self
+                .get_tab(tab_id)
+                .ok_or_else(|| anyhow!("tab not found"))?;
+            let worker = self.ensure_js_worker(&tab)?;
+            worker.eval_module(module_url, code, timeout).await
+        }
+        #[cfg(not(feature = "quickjs"))]
+        {
+            let _ = (tab_id, module_url, code, timeout);
+            Err(anyhow!(
+                "papz was built without the 'quickjs' feature; JavaScript evaluation is unavailable"
+            ))
+        }
+    }
+
     #[cfg(feature = "quickjs")]
     fn ensure_js_worker(&self, tab: &Arc<BuiltinTab>) -> Result<TabJsWorker> {
         let mut guard = tab
@@ -1914,6 +2046,164 @@ impl BuiltinBrowser {
     }
 }
 
+fn resolve_svg_paint_attr(raw: Option<String>, current_color: RgbaColor) -> Option<Option<RgbaColor>> {
+    let s = raw?;
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    if t.eq_ignore_ascii_case("currentcolor") {
+        return Some(Some(current_color));
+    }
+    parse_css_color(t).map(Some)
+}
+
+fn extract_paint_svg(dom: &ArenaDom, svg_id: u32, current_color: RgbaColor) -> Option<PaintSvg> {
+    let view_box = dom
+        .get_attribute(svg_id, "viewBox")
+        .or_else(|| dom.get_attribute(svg_id, "viewbox"))
+        .and_then(|vb| {
+            let nums: Vec<f32> = vb
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter_map(|t| t.parse::<f32>().ok())
+                .collect();
+            (nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0)
+                .then_some((nums[0], nums[1], nums[2], nums[3]))
+        })
+        .unwrap_or((0.0, 0.0, 24.0, 24.0));
+
+    // Inline SVG icons (e.g. Lucide) default to stroke="currentColor", fill="none" when styled via CSS classes.
+    let stroke = resolve_svg_paint_attr(dom.get_attribute(svg_id, "stroke"), current_color)
+        .unwrap_or(Some(current_color));
+    let fill =
+        resolve_svg_paint_attr(dom.get_attribute(svg_id, "fill"), current_color).unwrap_or(None);
+    let stroke_width = dom
+        .get_attribute(svg_id, "stroke-width")
+        .and_then(|s| s.trim_end_matches("px").parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.9);
+
+    let mut shapes = Vec::new();
+    collect_svg_shapes(dom, svg_id, current_color, &mut shapes);
+    if shapes.is_empty() {
+        return None;
+    }
+    Some(PaintSvg {
+        view_box,
+        stroke,
+        fill,
+        stroke_width,
+        shapes,
+    })
+}
+
+fn collect_svg_shapes(
+    dom: &ArenaDom,
+    parent: u32,
+    current_color: RgbaColor,
+    out: &mut Vec<SvgShape>,
+) {
+    let mut ch = dom.slots[parent as usize].first_child;
+    while ch != NONE_ID {
+        let slot = dom.slots[ch as usize];
+        if slot.atom != TagAtom::Text {
+            let tag = dom.tag_name(ch).to_ascii_lowercase();
+            let s_override =
+                resolve_svg_paint_attr(dom.get_attribute(ch, "stroke"), current_color).flatten();
+            let f_override =
+                resolve_svg_paint_attr(dom.get_attribute(ch, "fill"), current_color).flatten();
+            let attr_f = |k: &str| -> f32 {
+                dom.get_attribute(ch, k)
+                    .and_then(|v| v.trim_end_matches("px").parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+            };
+            match tag.as_str() {
+                "path" => {
+                    if let Some(d) = dom.get_attribute(ch, "d") {
+                        if !d.trim().is_empty() {
+                            out.push(SvgShape::Path {
+                                d,
+                                stroke: s_override,
+                                fill: f_override,
+                            });
+                        }
+                    }
+                }
+                "rect" => {
+                    let w = attr_f("width");
+                    let h = attr_f("height");
+                    if w > 0.0 && h > 0.0 {
+                        out.push(SvgShape::Rect {
+                            x: attr_f("x"),
+                            y: attr_f("y"),
+                            w,
+                            h,
+                            rx: attr_f("rx").max(attr_f("ry")),
+                            stroke: s_override,
+                            fill: f_override,
+                        });
+                    }
+                }
+                "circle" => {
+                    let r = attr_f("r");
+                    if r > 0.0 {
+                        out.push(SvgShape::Circle {
+                            cx: attr_f("cx"),
+                            cy: attr_f("cy"),
+                            r,
+                            stroke: s_override,
+                            fill: f_override,
+                        });
+                    }
+                }
+                "ellipse" => {
+                    let rx = attr_f("rx");
+                    let ry = attr_f("ry");
+                    if rx > 0.0 && ry > 0.0 {
+                        out.push(SvgShape::Ellipse {
+                            cx: attr_f("cx"),
+                            cy: attr_f("cy"),
+                            rx,
+                            ry,
+                            stroke: s_override,
+                            fill: f_override,
+                        });
+                    }
+                }
+                "line" => {
+                    out.push(SvgShape::Line {
+                        x1: attr_f("x1"),
+                        y1: attr_f("y1"),
+                        x2: attr_f("x2"),
+                        y2: attr_f("y2"),
+                        stroke: s_override,
+                    });
+                }
+                "polyline" | "polygon" => {
+                    if let Some(pts_raw) = dom.get_attribute(ch, "points") {
+                        let points = parse_svg_points(&pts_raw);
+                        if !points.is_empty() {
+                            out.push(SvgShape::Polyline {
+                                points,
+                                closed: tag == "polygon",
+                                stroke: s_override,
+                                fill: f_override,
+                            });
+                        }
+                    }
+                }
+                "g" => collect_svg_shapes(dom, ch, current_color, out),
+                _ => {}
+            }
+        }
+        ch = slot.next_sibling;
+    }
+}
+
 fn direct_element_text(dom: &ArenaDom, node: u32) -> String {
     let mut parts = Vec::new();
     let mut ch = dom.slots[node as usize].first_child;
@@ -1941,6 +2231,23 @@ fn direct_element_text(dom: &ArenaDom, node: u32) -> String {
 #[inline]
 const fn submit_prevented_flag(prevented: bool) -> bool {
     prevented
+}
+
+fn intersect_layout_rect(a: LayoutRect, b: LayoutRect) -> Option<LayoutRect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some(LayoutRect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    }
 }
 
 fn union_layout_rect(a: LayoutRect, b: LayoutRect) -> LayoutRect {
@@ -2440,5 +2747,224 @@ mod tests {
         assert_eq!(focused.nodes.len(), 1);
         assert_eq!(focused.nodes[0].name, "Deploy Release");
         assert!(focused.nodes[0].states.focused);
+    }
+
+    #[tokio::test]
+    async fn es_modules_inline_external_relative_imports_defer_and_nomodule() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body) = match path {
+                        "/assets/math.js" => (
+                            "application/javascript",
+                            "export const FACTOR = 6;\nexport function mul(a, b) { return a * b; }\n",
+                        ),
+                        "/assets/root-helper.js" => (
+                            "application/javascript",
+                            "export const TAG = 'esm-ok';\n",
+                        ),
+                        "/assets/main.js" => (
+                            "application/javascript",
+                            r#"
+                            import { FACTOR, mul } from './math.js';
+                            import { TAG } from '/assets/root-helper.js';
+                            export const ANSWER = mul(FACTOR, 7);
+                            window.__order.push('ext-module');
+                            window.__metaUrl = import.meta.url;
+                            document.getElementById('out').textContent = `${TAG}:${ANSWER}`;
+                            "#,
+                        ),
+                        _ => (
+                            "text/html; charset=utf-8",
+                            r#"<!doctype html><html><head><title>ESM Suite</title>
+                            <script>window.__order = ['classic'];</script>
+                            <script nomodule>window.__order.push('nomodule-should-skip');</script>
+                            <script type="module" src="/assets/main.js"></script>
+                            <script type="module">
+                              import { mul } from './assets/math.js';
+                              export const inlineVal = mul(3, 4);
+                              window.__order.push('inline-module:' + inlineVal);
+                            </script>
+                            </head><body><p id="out">pending</p></body></html>"#,
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let browser = BuiltinBrowser::new(BuiltinConfig::default());
+        let tab = browser.create_tab(1024, 768);
+        let url = format!("http://127.0.0.1:{port}/");
+        assert!(browser
+            .navigate(&tab, &url, Duration::from_secs(5))
+            .await
+            .expect("nav")
+            .is_none());
+
+        let logs = browser.drain_console_logs(&tab);
+        assert!(logs.is_empty(), "unexpected console logs: {logs:?}");
+
+        let probe = browser
+            .evaluate_js(
+                &tab,
+                "({ out: document.getElementById('out').textContent, order: window.__order, metaUrl: window.__metaUrl, readyState: document.readyState })",
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("probe")
+            .value
+            .expect("val");
+
+        assert_eq!(probe["out"], json!("esm-ok:42"));
+        assert_eq!(
+            probe["order"],
+            json!(["classic", "ext-module", "inline-module:12"])
+        );
+        assert_eq!(
+            probe["metaUrl"],
+            json!(format!("http://127.0.0.1:{port}/assets/main.js"))
+        );
+        assert_eq!(probe["readyState"], json!("complete"));
+    }
+
+    #[tokio::test]
+    async fn cssom_style_methods_dom_parser_svg_and_modern_web_apis() {
+        let html = r#"<!doctype html><html><head><title>DOM & SVG Suite</title>
+        <style>
+          :root { --row-height: 24px; --accent: #38bdf8; }
+          body { margin: 0; background: #09090b; color: #fafafa; }
+          .row { height: var(--row-height); display: grid; grid-template-columns: minmax(120px, 1fr) 80px; }
+          .ico { width: 20px; height: 20px; display: inline-block; color: var(--accent); }
+        </style>
+        </head><body>
+          <div id="icon-slot" class="ico"></div>
+          <div id="list"></div>
+          <script type="module">
+            // 1. CSSOM style.setProperty / getPropertyValue / removeProperty (including custom props)
+            const rootStyle = document.documentElement.style;
+            rootStyle.setProperty('--row-height', '36px');
+            rootStyle.setProperty('--temp-Var', '123px');
+            rootStyle.setProperty('background-color', '#111113', 'important');
+            window.__cssProps = {
+              rowH: rootStyle.getPropertyValue('--row-height'),
+              tempCase: rootStyle.getPropertyValue('--temp-Var'),
+              bg: rootStyle.getPropertyValue('background-color'),
+              removed: rootStyle.removeProperty('--temp-Var'),
+              afterRemove: rootStyle.getPropertyValue('--temp-Var'),
+            };
+
+            // 2. DOMParser + importNode + cloneNode + replaceChildren + DocumentFragment + instanceof Node
+            const parser = new DOMParser();
+            const svgDoc = parser.parseFromString(
+              '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg>',
+              'image/svg+xml'
+            );
+            const imported = document.importNode(svgDoc.documentElement, true);
+            const cloned = imported.cloneNode(true);
+            document.getElementById('icon-slot').replaceChildren(cloned);
+
+            const frag = document.createDocumentFragment();
+            const row = document.createElement('div');
+            row.className = 'row';
+            row.id = 'r1';
+            const c1 = document.createElement('span');
+            c1.textContent = 'alpha.txt';
+            const c2 = document.createElement('span');
+            c2.textContent = '4 KiB';
+            row.append(c1, c2);
+            frag.appendChild(row);
+            const list = document.getElementById('list');
+            list.replaceChildren(frag);
+
+            // 3. ResizeObserver + Blob + createElementNS + timers + scroll metrics
+            window.__roFired = false;
+            const ro = new ResizeObserver((entries) => {
+              if (entries.length > 0 && entries[0].target === list) window.__roFired = true;
+            });
+            ro.observe(list);
+            const iv = setInterval(() => {}, 25000);
+            clearInterval(iv);
+            const svgEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            const blob = new Blob(['hello'], { type: 'text/plain' });
+            list.scrollTop = 15;
+            window.__checks = {
+              isNode: row instanceof Node,
+              containsChild: list.contains(c1),
+              svgTag: svgEl.tagName,
+              blobOk: (blob instanceof Blob) && blob.size === 5,
+              scrollTop: list.scrollTop,
+              rowRectH: row.getBoundingClientRect().height,
+            };
+          </script>
+        </body></html>"#;
+
+        let browser = BuiltinBrowser::new(BuiltinConfig {
+            viewport_width: 400,
+            viewport_height: 200,
+            ..Default::default()
+        });
+        let tab = browser.create_tab(400, 200);
+        use base64::Engine as _;
+        let data_url = format!(
+            "data:text/html;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(html.as_bytes())
+        );
+        assert!(browser
+            .navigate(&tab, &data_url, Duration::from_secs(5))
+            .await
+            .expect("nav")
+            .is_none());
+
+        let logs = browser.drain_console_logs(&tab);
+        assert!(logs.is_empty(), "unexpected console logs: {logs:?}");
+
+        let res = browser
+            .evaluate_js(
+                &tab,
+                "({ css: window.__cssProps, checks: window.__checks, ro: window.__roFired })",
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("eval")
+            .value
+            .expect("val");
+
+        assert_eq!(res["css"]["rowH"], json!("36px"));
+        assert_eq!(res["css"]["tempCase"], json!("123px"));
+        assert_eq!(res["css"]["bg"], json!("#111113"));
+        assert_eq!(res["css"]["removed"], json!("123px"));
+        assert_eq!(res["css"]["afterRemove"], json!(""));
+        assert_eq!(res["checks"]["isNode"], json!(true));
+        assert_eq!(res["checks"]["containsChild"], json!(true));
+        assert_eq!(res["checks"]["svgTag"], json!("svg"));
+        assert_eq!(res["checks"]["blobOk"], json!(true));
+        assert_eq!(res["checks"]["scrollTop"], json!(15));
+        assert_eq!(res["checks"]["rowRectH"].as_f64(), Some(36.0));
+        assert_eq!(res["ro"], json!(true));
+
+        // Verify inline SVG was collected into PaintCommand and rasterized into non-blank PNG pixels.
+        let (cmds, _, _) = browser.collect_paint_commands(&tab).expect("cmds");
+        assert!(
+            cmds.iter().any(|c| c.svg.is_some()),
+            "expected inline <svg> paint command"
+        );
+        let png = browser.capture_png(&tab).expect("png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

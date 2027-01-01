@@ -1232,9 +1232,22 @@ fn css_to_taffy_style(css: &ComputedStyle, leaf: &LeafPayload) -> Style {
         .map(|t| match *t {
             GridTrack::Px(px) => length(px),
             GridTrack::Fr(v) => fr(v),
+            GridTrack::MinMax(min_px, v) => {
+                taffy::prelude::minmax(taffy::prelude::length(min_px), taffy::prelude::fr(v))
+            }
             GridTrack::Auto => auto(),
         })
         .collect();
+
+    let border_has_sides = css.border_sides.top > 0.0
+        || css.border_sides.right > 0.0
+        || css.border_sides.bottom > 0.0
+        || css.border_sides.left > 0.0;
+    let b_sides = if border_has_sides {
+        css.border_sides
+    } else {
+        papz_style::Sides::uniform(css.border_width_px)
+    };
 
     Style {
         display,
@@ -1245,30 +1258,48 @@ fn css_to_taffy_style(css: &ComputedStyle, leaf: &LeafPayload) -> Style {
         flex_grow: css.flex_grow,
         flex_shrink: css.flex_shrink,
         flex_basis: css
-            .flex_basis_px
-            .map_or(Dimension::auto(), Dimension::length),
+            .flex_basis_pct
+            .map(Dimension::percent)
+            .or_else(|| css.flex_basis_px.map(Dimension::length))
+            .unwrap_or_else(Dimension::auto),
         justify_content,
         align_items,
         grid_template_columns,
         size: Size {
-            width: css.width_px.map_or(Dimension::auto(), Dimension::length),
-            height: css.height_px.map_or(Dimension::auto(), Dimension::length),
+            width: css
+                .width_pct
+                .map(Dimension::percent)
+                .or_else(|| css.width_px.map(Dimension::length))
+                .unwrap_or_else(Dimension::auto),
+            height: css
+                .height_pct
+                .map(Dimension::percent)
+                .or_else(|| css.height_px.map(Dimension::length))
+                .unwrap_or_else(Dimension::auto),
         },
         min_size: Size {
             width: css
-                .min_width_px
-                .map_or(LengthPercentageAuto::auto(), LengthPercentageAuto::length),
+                .min_width_pct
+                .map(LengthPercentageAuto::percent)
+                .or_else(|| css.min_width_px.map(LengthPercentageAuto::length))
+                .unwrap_or_else(LengthPercentageAuto::auto),
             height: css
-                .min_height_px
-                .map_or(LengthPercentageAuto::auto(), LengthPercentageAuto::length),
+                .min_height_pct
+                .map(LengthPercentageAuto::percent)
+                .or_else(|| css.min_height_px.map(LengthPercentageAuto::length))
+                .unwrap_or_else(LengthPercentageAuto::auto),
         },
         max_size: Size {
             width: css
-                .max_width_px
-                .map_or(LengthPercentageAuto::auto(), LengthPercentageAuto::length),
+                .max_width_pct
+                .map(LengthPercentageAuto::percent)
+                .or_else(|| css.max_width_px.map(LengthPercentageAuto::length))
+                .unwrap_or_else(LengthPercentageAuto::auto),
             height: css
-                .max_height_px
-                .map_or(LengthPercentageAuto::auto(), LengthPercentageAuto::length),
+                .max_height_pct
+                .map(LengthPercentageAuto::percent)
+                .or_else(|| css.max_height_px.map(LengthPercentageAuto::length))
+                .unwrap_or_else(LengthPercentageAuto::auto),
         },
         padding: Rect {
             top: LengthPercentage::length(css.padding.top),
@@ -1283,10 +1314,10 @@ fn css_to_taffy_style(css: &ComputedStyle, leaf: &LeafPayload) -> Style {
             left: LengthPercentageAuto::length(css.margin.left),
         },
         border: Rect {
-            top: LengthPercentage::length(css.border_width_px),
-            right: LengthPercentage::length(css.border_width_px),
-            bottom: LengthPercentage::length(css.border_width_px),
-            left: LengthPercentage::length(css.border_width_px),
+            top: LengthPercentage::length(b_sides.top),
+            right: LengthPercentage::length(b_sides.right),
+            bottom: LengthPercentage::length(b_sides.bottom),
+            left: LengthPercentage::length(b_sides.left),
         },
         inset: Rect {
             top: css

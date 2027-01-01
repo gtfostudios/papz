@@ -8,6 +8,7 @@
 pub mod cff;
 pub mod image;
 pub mod sheet;
+pub mod svg;
 pub mod ttf_glyf;
 pub mod woff;
 
@@ -19,6 +20,7 @@ pub use sheet::{
     compose_rgba_sheet, parse_hex_color, SheetCaptionPos, SheetError, SheetFit, SheetImage,
     SheetOptions, SheetTile,
 };
+pub use svg::{blit_svg_into_band, parse_svg_points, PaintSvg, SvgShape};
 pub use ttf_glyf::{system_default_truetype_font, TrueTypeFont};
 pub use woff::{
     is_sfnt, is_woff1, is_woff2, unpack_font_to_sfnt, unpack_woff1, unpack_woff2,
@@ -27,7 +29,7 @@ pub use woff::{
 
 use papz_layout::LayoutRect;
 use papz_math::fast_hash_bytes;
-use papz_style::RgbaColor;
+use papz_style::{RgbaColor, Sides};
 
 pub const TILE_SIZE: u32 = 64;
 
@@ -36,8 +38,10 @@ pub struct PaintCommand {
     pub rect: LayoutRect,
     pub fill: Option<RgbaColor>,
     pub border: Option<(f32, RgbaColor)>,
+    pub border_sides: Option<(Sides, RgbaColor)>,
     pub text: Option<(String, RgbaColor, f32)>,
     pub image: Option<PaintImage>,
+    pub svg: Option<PaintSvg>,
 }
 
 /// `64x64`-tiled RGBA8 framebuffer tracking dirty tiles and row hashes (`SimdRowHasher`)
@@ -103,9 +107,63 @@ impl TileFramebuffer {
         for y in y0..y1 {
             let row_start = ((y * self.width + x0) as usize) * 4;
             let row_end = ((y * self.width + x1) as usize) * 4;
-            papz_simd::fill_rgba_slice(&mut self.pixels[row_start..row_end], rgba);
+            blend_or_fill_rgba_span(&mut self.pixels[row_start..row_end], rgba);
         }
         self.mark_rect_dirty(x0, y0, x1, y1);
+    }
+
+    pub fn stroke_sides(&mut self, rect: LayoutRect, sides: Sides, color: RgbaColor) {
+        if color.a == 0 {
+            return;
+        }
+        if sides.top > 0.0 {
+            let t = sides.top.clamp(1.0, 16.0);
+            self.fill_rect(
+                LayoutRect {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: t,
+                },
+                color,
+            );
+        }
+        if sides.bottom > 0.0 {
+            let t = sides.bottom.clamp(1.0, 16.0);
+            self.fill_rect(
+                LayoutRect {
+                    x: rect.x,
+                    y: (rect.y + rect.height - t).max(rect.y),
+                    width: rect.width,
+                    height: t,
+                },
+                color,
+            );
+        }
+        if sides.left > 0.0 {
+            let t = sides.left.clamp(1.0, 16.0);
+            self.fill_rect(
+                LayoutRect {
+                    x: rect.x,
+                    y: rect.y,
+                    width: t,
+                    height: rect.height,
+                },
+                color,
+            );
+        }
+        if sides.right > 0.0 {
+            let t = sides.right.clamp(1.0, 16.0);
+            self.fill_rect(
+                LayoutRect {
+                    x: (rect.x + rect.width - t).max(rect.x),
+                    y: rect.y,
+                    width: t,
+                    height: rect.height,
+                },
+                color,
+            );
+        }
     }
 
     pub fn stroke_rect(&mut self, rect: LayoutRect, thickness: f32, color: RgbaColor) {
@@ -222,6 +280,14 @@ impl TileFramebuffer {
         }
     }
 
+    pub fn draw_svg(&mut self, rect: LayoutRect, svg: &PaintSvg) {
+        if let Some((x0, y0, x1, y1)) =
+            blit_svg_into_band(&mut self.pixels, self.width, 0, self.height, rect, svg)
+        {
+            self.mark_rect_dirty(x0, y0, x1, y1);
+        }
+    }
+
     #[must_use]
     pub fn content_hash(&self) -> u64 {
         fast_hash_bytes(&self.pixels)
@@ -274,7 +340,12 @@ pub fn render_commands_to_png(
             if let Some(ref img) = cmd.image {
                 fb.draw_image(cmd.rect, img);
             }
-            if let Some((bw, bc)) = cmd.border {
+            if let Some(ref svg) = cmd.svg {
+                fb.draw_svg(cmd.rect, svg);
+            }
+            if let Some((sides, bc)) = cmd.border_sides {
+                fb.stroke_sides(cmd.rect, sides, bc);
+            } else if let Some((bw, bc)) = cmd.border {
                 fb.stroke_rect(cmd.rect, bw, bc);
             }
             if let Some((ref txt, tc, size)) = cmd.text {
@@ -310,7 +381,66 @@ pub fn render_commands_to_png(
                 ops.push(BandOp::BlitImage(cmd.rect, img));
             }
         }
-        if let Some((bw, bc)) = cmd.border {
+        if let Some(ref svg) = cmd.svg {
+            if cmd.rect.width > 0.0 && cmd.rect.height > 0.0 {
+                ops.push(BandOp::BlitSvg(cmd.rect, svg));
+            }
+        }
+        if let Some((sides, bc)) = cmd.border_sides {
+            let r = cmd.rect;
+            if sides.top > 0.0 {
+                let t = sides.top.clamp(1.0, 16.0);
+                push_clipped(
+                    &mut ops,
+                    LayoutRect {
+                        x: r.x,
+                        y: r.y,
+                        width: r.width,
+                        height: t,
+                    },
+                    bc,
+                );
+            }
+            if sides.bottom > 0.0 {
+                let t = sides.bottom.clamp(1.0, 16.0);
+                push_clipped(
+                    &mut ops,
+                    LayoutRect {
+                        x: r.x,
+                        y: (r.y + r.height - t).max(r.y),
+                        width: r.width,
+                        height: t,
+                    },
+                    bc,
+                );
+            }
+            if sides.left > 0.0 {
+                let t = sides.left.clamp(1.0, 16.0);
+                push_clipped(
+                    &mut ops,
+                    LayoutRect {
+                        x: r.x,
+                        y: r.y,
+                        width: t,
+                        height: r.height,
+                    },
+                    bc,
+                );
+            }
+            if sides.right > 0.0 {
+                let t = sides.right.clamp(1.0, 16.0);
+                push_clipped(
+                    &mut ops,
+                    LayoutRect {
+                        x: (r.x + r.width - t).max(r.x),
+                        y: r.y,
+                        width: t,
+                        height: r.height,
+                    },
+                    bc,
+                );
+            }
+        } else if let Some((bw, bc)) = cmd.border {
             let t = bw.clamp(1.0, 16.0);
             let r = cmd.rect;
             push_clipped(
@@ -407,6 +537,31 @@ pub fn render_commands_to_png(
 enum BandOp<'a> {
     FillRect(u32, u32, u32, u32, [u8; 4]),
     BlitImage(LayoutRect, &'a PaintImage),
+    BlitSvg(LayoutRect, &'a PaintSvg),
+}
+
+/// Fills opaque spans via SIMD and alpha-composites translucent CSS colors (`rgba(...)`)
+/// with Porter-Duff `source-over` so translucent washes layer cleanly over dark backgrounds.
+#[inline]
+fn blend_or_fill_rgba_span(dst: &mut [u8], rgba: [u8; 4]) {
+    let a = u32::from(rgba[3]);
+    if a == 0 {
+        return;
+    }
+    if a == 255 {
+        papz_simd::fill_rgba_slice(dst, rgba);
+        return;
+    }
+    let inv = 255 - a;
+    let sr = u32::from(rgba[0]) * a;
+    let sg = u32::from(rgba[1]) * a;
+    let sb = u32::from(rgba[2]) * a;
+    for px in dst.as_chunks_mut::<4>().0 {
+        px[0] = ((sr + u32::from(px[0]) * inv + 127) / 255) as u8;
+        px[1] = ((sg + u32::from(px[1]) * inv + 127) / 255) as u8;
+        px[2] = ((sb + u32::from(px[2]) * inv + 127) / 255) as u8;
+        px[3] = (a + (u32::from(px[3]) * inv + 127) / 255).min(255) as u8;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -435,7 +590,7 @@ fn paint_band(
                 let x_end = (rx1 as usize) * 4;
                 for py in cy0..cy1 {
                     let row_base = ((py - band_y0) as usize) * stride;
-                    papz_simd::fill_rgba_slice(
+                    blend_or_fill_rgba_span(
                         &mut band_pixels[row_base + x_off..row_base + x_end],
                         rgba,
                     );
@@ -443,6 +598,9 @@ fn paint_band(
             }
             BandOp::BlitImage(rect, img) => {
                 let _ = blit_image_into_band(band_pixels, width, band_y0, band_y1, rect, img);
+            }
+            BandOp::BlitSvg(rect, svg) => {
+                let _ = blit_svg_into_band(band_pixels, width, band_y0, band_y1, rect, svg);
             }
         }
     }
@@ -1631,8 +1789,10 @@ mod tests {
                 },
                 fill: None,
                 border: None,
+                border_sides: None,
                 text: Some(("Hello Vector PDF".into(), RgbaColor::BLACK, 14.0)),
                 image: None,
+                svg: None,
             }],
             612.0,
             792.0,

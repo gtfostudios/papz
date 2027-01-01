@@ -60,12 +60,14 @@ fn pdf_1_7_winansi_stream_passes_qpdf_structural_check() {
             a: 255,
         }),
         border: Some((1.0, RgbaColor::BLACK)),
+        border_sides: None,
         text: Some((
             "Café — €99 © 2026 (papz\\pdf)".to_string(),
             RgbaColor::BLACK,
             16.0,
         )),
         image: None,
+        svg: None,
     }];
     let pdf = render_selectable_pdf("Compliance Report — €99", &cmds, 612.0, 792.0);
     let pdf_str = String::from_utf8_lossy(&pdf);

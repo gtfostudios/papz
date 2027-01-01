@@ -349,7 +349,7 @@ fn matches_pseudo_class(dom: &ArenaDom, node: u32, expr: &str) -> bool {
         }
         "disabled" => dom.get_attribute(node, "disabled").is_some(),
         "enabled" => dom.get_attribute(node, "disabled").is_none(),
-        "hover" | "focus" | "active" | "visited" => false,
+        "hover" | "focus" | "focus-within" | "focus-visible" | "active" | "visited" => false,
         "link" | "any-link" => {
             dom.tag_name(node).eq_ignore_ascii_case("a")
                 && dom.get_attribute(node, "href").is_some()

@@ -70,6 +70,7 @@ pub enum ImageRendering {
 pub enum GridTrack {
     Px(f32),
     Fr(f32),
+    MinMax(f32, f32),
     Auto,
 }
 
@@ -222,6 +223,7 @@ pub struct ComputedStyle {
     pub flex_grow: f32,
     pub flex_shrink: f32,
     pub flex_basis_px: Option<f32>,
+    pub flex_basis_pct: Option<f32>,
     pub justify_content: AlignMode,
     pub align_items: AlignMode,
     pub grid_cols: Vec<GridTrack>,
@@ -234,13 +236,21 @@ pub struct ComputedStyle {
     pub transform_hidden: bool,
     pub z_index: i32,
     pub color_set: bool,
+    pub color_inherit: bool,
     pub overflow_x_hidden: bool,
+    pub overflow_y_hidden: bool,
     pub width_px: Option<f32>,
+    pub width_pct: Option<f32>,
     pub height_px: Option<f32>,
+    pub height_pct: Option<f32>,
     pub min_width_px: Option<f32>,
+    pub min_width_pct: Option<f32>,
     pub min_height_px: Option<f32>,
+    pub min_height_pct: Option<f32>,
     pub max_width_px: Option<f32>,
+    pub max_width_pct: Option<f32>,
     pub max_height_px: Option<f32>,
+    pub max_height_pct: Option<f32>,
     pub padding: Sides,
     pub margin: Sides,
     pub inset: OptionalSides,
@@ -257,6 +267,7 @@ pub struct ComputedStyle {
     pub background: RgbaColor,
     pub border_color: Option<RgbaColor>,
     pub border_width_px: f32,
+    pub border_sides: Sides,
     pub object_fit: ObjectFit,
     pub image_rendering: ImageRendering,
 }
@@ -271,6 +282,7 @@ impl Default for ComputedStyle {
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis_px: None,
+            flex_basis_pct: None,
             justify_content: AlignMode::Stretch,
             align_items: AlignMode::Stretch,
             grid_cols: Vec::new(),
@@ -283,13 +295,21 @@ impl Default for ComputedStyle {
             transform_hidden: false,
             z_index: 0,
             color_set: false,
+            color_inherit: false,
             overflow_x_hidden: false,
+            overflow_y_hidden: false,
             width_px: None,
+            width_pct: None,
             height_px: None,
+            height_pct: None,
             min_width_px: None,
+            min_width_pct: None,
             min_height_px: None,
+            min_height_pct: None,
             max_width_px: None,
+            max_width_pct: None,
             max_height_px: None,
+            max_height_pct: None,
             padding: Sides::default(),
             margin: Sides::default(),
             inset: OptionalSides::default(),
@@ -306,6 +326,7 @@ impl Default for ComputedStyle {
             background: RgbaColor::TRANSPARENT,
             border_color: None,
             border_width_px: 0.0,
+            border_sides: Sides::default(),
             object_fit: ObjectFit::Fill,
             image_rendering: ImageRendering::Auto,
         }
@@ -431,12 +452,23 @@ impl ComputedStyle {
                 }
             }
             CssPropAtom::FlexBasis => {
-                self.flex_basis_px = parse_css_length(val, vw, vh, fs);
+                if let Some(pct) = parse_css_percent(val) {
+                    self.flex_basis_pct = Some(pct);
+                    self.flex_basis_px = None;
+                } else if val == "auto" {
+                    self.flex_basis_pct = None;
+                    self.flex_basis_px = None;
+                } else {
+                    self.flex_basis_pct = None;
+                    self.flex_basis_px = parse_css_length(val, vw, vh, fs);
+                }
             }
             CssPropAtom::Flex => {
                 if val == "none" {
                     self.flex_grow = 0.0;
                     self.flex_shrink = 0.0;
+                    self.flex_basis_px = None;
+                    self.flex_basis_pct = None;
                 } else {
                     let parts: Vec<&str> = val.split_whitespace().collect();
                     if let Some(g) = parts.first().and_then(|p| p.parse::<f32>().ok()) {
@@ -444,13 +476,23 @@ impl ComputedStyle {
                         if parts.len() == 1 {
                             self.flex_shrink = 1.0;
                             self.flex_basis_px = Some(0.0);
+                            self.flex_basis_pct = None;
                         }
                     }
                     if let Some(s) = parts.get(1).and_then(|p| p.parse::<f32>().ok()) {
                         self.flex_shrink = s.max(0.0);
                     }
-                    if let Some(b) = parts.get(2).and_then(|p| parse_css_length(p, vw, vh, fs)) {
-                        self.flex_basis_px = Some(b);
+                    if let Some(&b_tok) = parts.get(2) {
+                        if let Some(pct) = parse_css_percent(b_tok) {
+                            self.flex_basis_pct = Some(pct);
+                            self.flex_basis_px = None;
+                        } else if b_tok == "auto" {
+                            self.flex_basis_pct = None;
+                            self.flex_basis_px = None;
+                        } else if let Some(b) = parse_css_length(b_tok, vw, vh, fs) {
+                            self.flex_basis_pct = None;
+                            self.flex_basis_px = Some(b);
+                        }
                     }
                 }
             }
@@ -474,7 +516,15 @@ impl ComputedStyle {
                 }
             }
             CssPropAtom::Overflow => {
+                let clips = matches!(val, "hidden" | "clip" | "scroll" | "auto");
+                self.overflow_x_hidden = clips;
+                self.overflow_y_hidden = clips;
+            }
+            CssPropAtom::OverflowX => {
                 self.overflow_x_hidden = matches!(val, "hidden" | "clip" | "scroll" | "auto");
+            }
+            CssPropAtom::OverflowY => {
+                self.overflow_y_hidden = matches!(val, "hidden" | "clip" | "scroll" | "auto");
             }
             CssPropAtom::Clip => {
                 let compact: String = val.chars().filter(|c| !c.is_ascii_whitespace()).collect();
@@ -504,22 +554,58 @@ impl ComputedStyle {
                 }
             }
             CssPropAtom::Width => {
-                self.width_px = parse_css_length(val, vw, vh, fs);
+                if let Some(pct) = parse_css_percent(val) {
+                    self.width_pct = Some(pct);
+                    self.width_px = None;
+                } else {
+                    self.width_pct = None;
+                    self.width_px = parse_css_length(val, vw, vh, fs);
+                }
             }
             CssPropAtom::MinWidth => {
-                self.min_width_px = parse_css_length(val, vw, vh, fs);
+                if let Some(pct) = parse_css_percent(val) {
+                    self.min_width_pct = Some(pct);
+                    self.min_width_px = None;
+                } else {
+                    self.min_width_pct = None;
+                    self.min_width_px = parse_css_length(val, vw, vh, fs);
+                }
             }
             CssPropAtom::MaxWidth => {
-                self.max_width_px = parse_css_length(val, vw, vh, fs);
+                if let Some(pct) = parse_css_percent(val) {
+                    self.max_width_pct = Some(pct);
+                    self.max_width_px = None;
+                } else {
+                    self.max_width_pct = None;
+                    self.max_width_px = parse_css_length(val, vw, vh, fs);
+                }
             }
             CssPropAtom::Height => {
-                self.height_px = parse_css_length(val, vw, vh, fs);
+                if let Some(pct) = parse_css_percent(val) {
+                    self.height_pct = Some(pct);
+                    self.height_px = None;
+                } else {
+                    self.height_pct = None;
+                    self.height_px = parse_css_length(val, vw, vh, fs);
+                }
             }
             CssPropAtom::MinHeight => {
-                self.min_height_px = parse_css_length(val, vw, vh, fs);
+                if let Some(pct) = parse_css_percent(val) {
+                    self.min_height_pct = Some(pct);
+                    self.min_height_px = None;
+                } else {
+                    self.min_height_pct = None;
+                    self.min_height_px = parse_css_length(val, vw, vh, fs);
+                }
             }
             CssPropAtom::MaxHeight => {
-                self.max_height_px = parse_css_length(val, vw, vh, fs);
+                if let Some(pct) = parse_css_percent(val) {
+                    self.max_height_pct = Some(pct);
+                    self.max_height_px = None;
+                } else {
+                    self.max_height_pct = None;
+                    self.max_height_px = parse_css_length(val, vw, vh, fs);
+                }
             }
             CssPropAtom::Padding => {
                 if let Some(sides) = parse_box_sides(val, vw, vh, fs) {
@@ -656,9 +742,12 @@ impl ComputedStyle {
                     || val.contains("menlo");
             }
             CssPropAtom::Color => {
-                if let Some(c) = parse_css_color(val) {
+                if val == "inherit" {
+                    self.color_inherit = true;
+                } else if let Some(c) = parse_css_color(val) {
                     self.color = c;
                     self.color_set = true;
+                    self.color_inherit = false;
                 }
             }
             CssPropAtom::Background => {
@@ -674,12 +763,67 @@ impl ComputedStyle {
                 }
             }
             CssPropAtom::Border => {
-                for tok in val.split_whitespace() {
-                    if let Some(px) = parse_css_length(tok, vw, vh, fs) {
-                        self.border_width_px = px;
-                    } else if let Some(c) = parse_css_color(tok) {
-                        self.border_color = Some(c);
+                if val == "none" || val == "0" || val == "0px" {
+                    self.border_width_px = 0.0;
+                    self.border_sides = Sides::default();
+                    self.border_color = None;
+                } else {
+                    let mut parsed_w = None;
+                    for tok in val.split_whitespace() {
+                        if let Some(px) = parse_css_length(tok, vw, vh, fs) {
+                            parsed_w = Some(px);
+                        } else if let Some(c) = parse_css_color(tok) {
+                            self.border_color = (c.a > 0).then_some(c);
+                        }
                     }
+                    if let Some(w) = parsed_w {
+                        self.border_width_px = w;
+                        self.border_sides = Sides::uniform(w);
+                        if w <= 0.0 {
+                            self.border_color = None;
+                        }
+                    }
+                }
+            }
+            CssPropAtom::BorderColor => {
+                if let Some(c) = parse_css_color(val) {
+                    self.border_color = (c.a > 0).then_some(c);
+                }
+            }
+            CssPropAtom::BorderTop
+            | CssPropAtom::BorderRight
+            | CssPropAtom::BorderBottom
+            | CssPropAtom::BorderLeft => {
+                let side_w = if val == "none" || val == "0" || val == "0px" {
+                    0.0
+                } else {
+                    let mut w = 0.0f32;
+                    for tok in val.split_whitespace() {
+                        if let Some(px) = parse_css_length(tok, vw, vh, fs) {
+                            w = px;
+                        } else if let Some(c) = parse_css_color(tok) {
+                            if c.a > 0 {
+                                self.border_color = Some(c);
+                            }
+                        }
+                    }
+                    w
+                };
+                match prop {
+                    CssPropAtom::BorderTop => self.border_sides.top = side_w,
+                    CssPropAtom::BorderRight => self.border_sides.right = side_w,
+                    CssPropAtom::BorderBottom => self.border_sides.bottom = side_w,
+                    CssPropAtom::BorderLeft => self.border_sides.left = side_w,
+                    _ => {}
+                }
+                self.border_width_px = self
+                    .border_sides
+                    .top
+                    .max(self.border_sides.right)
+                    .max(self.border_sides.bottom)
+                    .max(self.border_sides.left);
+                if self.border_width_px <= 0.0 {
+                    self.border_color = None;
                 }
             }
             CssPropAtom::ObjectFit => {
@@ -721,6 +865,8 @@ pub enum CssPropAtom {
     Visibility,
     Opacity,
     Overflow,
+    OverflowX,
+    OverflowY,
     Clip,
     TextIndent,
     Transform,
@@ -757,6 +903,11 @@ pub enum CssPropAtom {
     Color,
     Background,
     Border,
+    BorderColor,
+    BorderTop,
+    BorderRight,
+    BorderBottom,
+    BorderLeft,
     ObjectFit,
     ImageRendering,
 }
@@ -872,11 +1023,15 @@ impl CssPropAtom {
                 } else if p.eq_ignore_ascii_case("flex-basis") {
                     Some(Self::FlexBasis)
                 } else if p.eq_ignore_ascii_case("overflow-x") {
-                    Some(Self::Overflow)
+                    Some(Self::OverflowX)
+                } else if p.eq_ignore_ascii_case("overflow-y") {
+                    Some(Self::OverflowY)
                 } else if p.eq_ignore_ascii_case("column-gap") {
                     Some(Self::ColumnGap)
                 } else if p.eq_ignore_ascii_case("object-fit") {
                     Some(Self::ObjectFit)
+                } else if p.eq_ignore_ascii_case("border-top") {
+                    Some(Self::BorderTop)
                 } else {
                     None
                 }
@@ -898,6 +1053,8 @@ impl CssPropAtom {
                     Some(Self::FlexShrink)
                 } else if p.eq_ignore_ascii_case("text-indent") {
                     Some(Self::TextIndent)
+                } else if p.eq_ignore_ascii_case("border-left") {
+                    Some(Self::BorderLeft)
                 } else {
                     None
                 }
@@ -907,6 +1064,10 @@ impl CssPropAtom {
                     Some(Self::PaddingLeft)
                 } else if p.eq_ignore_ascii_case("margin-right") {
                     Some(Self::MarginRight)
+                } else if p.eq_ignore_ascii_case("border-color") {
+                    Some(Self::BorderColor)
+                } else if p.eq_ignore_ascii_case("border-right") {
+                    Some(Self::BorderRight)
                 } else {
                     None
                 }
@@ -916,6 +1077,8 @@ impl CssPropAtom {
                     Some(Self::PaddingRight)
                 } else if p.eq_ignore_ascii_case("margin-bottom") {
                     Some(Self::MarginBottom)
+                } else if p.eq_ignore_ascii_case("border-bottom") {
+                    Some(Self::BorderBottom)
                 } else {
                     None
                 }
@@ -938,9 +1101,24 @@ impl CssPropAtom {
                     None
                 }
             }
-            16 => p
-                .eq_ignore_ascii_case("background-color")
-                .then_some(Self::Background),
+            16 => {
+                if p.eq_ignore_ascii_case("background-color") {
+                    Some(Self::Background)
+                } else if p.eq_ignore_ascii_case("border-top-color") {
+                    Some(Self::BorderColor)
+                } else {
+                    None
+                }
+            }
+            17 => p
+                .eq_ignore_ascii_case("border-left-color")
+                .then_some(Self::BorderColor),
+            18 => p
+                .eq_ignore_ascii_case("border-right-color")
+                .then_some(Self::BorderColor),
+            19 => p
+                .eq_ignore_ascii_case("border-bottom-color")
+                .then_some(Self::BorderColor),
             21 => p
                 .eq_ignore_ascii_case("grid-template-columns")
                 .then_some(Self::GridTemplateColumns),
@@ -1175,40 +1353,74 @@ fn parse_align_mode(val: &str) -> AlignMode {
 
 fn parse_grid_tracks(val: &str, vw: f32, vh: f32, fs: f32) -> Vec<GridTrack> {
     let mut tracks = Vec::new();
-    let mut rest = val.trim();
-    while !rest.is_empty() && tracks.len() < 32 {
-        if let Some(after_rep) = rest.strip_prefix("repeat(") {
-            if let Some(end) = after_rep.find(')') {
-                let inside = &after_rep[..end];
-                if let Some((cnt_s, trk_s)) = inside.split_once(',') {
-                    let count = cnt_s.trim().parse::<usize>().unwrap_or(1).clamp(1, 16);
-                    let unit = parse_single_grid_track(trk_s.trim(), vw, vh, fs);
-                    for _ in 0..count {
-                        tracks.push(unit);
-                    }
+    let bytes = val.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && tracks.len() < 32 {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && b.is_ascii_whitespace() {
+                break;
+            }
+            i += 1;
+        }
+        let tok = val[start..i].trim();
+        if let Some(inner) = tok.strip_prefix("repeat(").and_then(|s| s.strip_suffix(')')) {
+            if let Some((cnt_s, trk_s)) = inner.split_once(',') {
+                let count = cnt_s.trim().parse::<usize>().unwrap_or(1).clamp(1, 16);
+                let unit = parse_single_grid_track(trk_s.trim(), vw, vh, fs);
+                for _ in 0..count {
+                    tracks.push(unit);
                 }
-                rest = after_rep[end + 1..].trim();
                 continue;
             }
         }
-        let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let tok = &rest[..tok_end];
         tracks.push(parse_single_grid_track(tok, vw, vh, fs));
-        rest = rest[tok_end..].trim();
     }
     tracks
 }
 
 fn parse_single_grid_track(tok: &str, vw: f32, vh: f32, fs: f32) -> GridTrack {
+    if let Some(inner) = tok.strip_prefix("minmax(").and_then(|s| s.strip_suffix(')')) {
+        if let Some((min_s, max_s)) = inner.split_once(',') {
+            let min_px = parse_css_length(min_s.trim(), vw, vh, fs).unwrap_or(0.0);
+            if let Some(fr_s) = max_s.trim().strip_suffix("fr") {
+                if let Ok(fr) = fr_s.trim().parse::<f32>() {
+                    return GridTrack::MinMax(min_px.max(0.0), fr.max(0.1));
+                }
+            }
+            if let Some(max_px) = parse_css_length(max_s.trim(), vw, vh, fs) {
+                return GridTrack::Px(max_px.max(min_px));
+            }
+            return GridTrack::Fr(1.0);
+        }
+    }
     if let Some(fr_s) = tok.strip_suffix("fr") {
         if let Ok(fr) = fr_s.trim().parse::<f32>() {
             return GridTrack::Fr(fr.max(0.1));
         }
     }
-    if tok == "auto" || tok.starts_with("minmax(") {
+    if tok == "auto" {
         return GridTrack::Auto;
     }
     parse_css_length(tok, vw, vh, fs).map_or(GridTrack::Fr(1.0), GridTrack::Px)
+}
+
+fn parse_css_percent(token: &str) -> Option<f32> {
+    let n = token.trim().strip_suffix('%')?;
+    let v = n.trim().parse::<f32>().ok()?;
+    v.is_finite().then_some(v / 100.0)
 }
 
 fn parse_box_sides(val: &str, vw: f32, vh: f32, fs: f32) -> Option<Sides> {
