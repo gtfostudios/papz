@@ -10,6 +10,7 @@
 //!   `--read-only` tool allowlist and `--allow-domains` navigation allowlist as direct MCP tools.
 //! - Host-side `state` mirror survives timeouts/OOM/errors between `browser_run_code` calls.
 
+use crate::config::ResolvedConfig;
 #[cfg(feature = "quickjs")]
 use crate::config::Viewport;
 use crate::context::BrowserContextManager;
@@ -32,19 +33,32 @@ use crate::tools::evaluate::wrap_js_expression;
 use crate::tools::keyboard::parse_key_chord;
 #[cfg(feature = "quickjs")]
 use crate::tools::navigate::navigate_current_tab;
-use anyhow::{anyhow, Result};
 #[cfg(feature = "quickjs")]
-use serde_json::json;
-use serde_json::Value;
+use crate::tools::webmcp::{
+    call_webmcp_tool, list_webmcp_tools, WEBMCP_CALL_UNTRUSTED_WARNING,
+    WEBMCP_LIST_UNTRUSTED_WARNING,
+};
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::Arc;
 #[cfg(feature = "quickjs")]
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::Mutex;
 
 pub const SCRIPT_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 pub const SCRIPT_MAX_STACK_BYTES: usize = 512 * 1024;
 pub const DEFAULT_SCRIPT_TIMEOUT_MS: u64 = 15_000;
 pub const MAX_SCRIPT_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_SPILLBACK_MAX_BYTES: usize = 8_192;
+pub const MIN_SPILLBACK_MAX_BYTES: usize = 512;
+pub const MAX_SPILLBACK_MAX_BYTES: usize = 65_536;
+pub const DEFAULT_SPILLBACK_MAX_LINES: usize = 2_000;
+pub const MIN_SPILLBACK_MAX_LINES: usize = 20;
+pub const MAX_SPILLBACK_MAX_LINES: usize = 2_000;
+const SPILL_WRITE_CHUNK_BYTES: usize = 8_192;
+const MAX_RETAINED_SPILL_FILES: usize = 50;
 #[cfg(feature = "quickjs")]
 const MAX_CONSOLE_LINES: usize = 200;
 #[cfg(feature = "quickjs")]
@@ -65,6 +79,302 @@ pub struct ScriptRunOutcome {
     pub logs: Vec<String>,
     pub state_keys: Vec<String>,
     pub duration_ms: u64,
+}
+
+/// Tail-truncated UTF-8 slice preserving the newest lines/bytes and exact line-offset metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailSlice {
+    pub text: String,
+    pub total_bytes: usize,
+    pub total_lines: usize,
+    pub first_line: usize,
+    pub partial_line: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpillbackStatus {
+    Saved { path: String },
+    NotSaved { reason: String },
+}
+
+/// Structured spillback descriptor emitted when `browser_run_code` exceeds byte or line caps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpillbackMetadata {
+    pub status: SpillbackStatus,
+    pub total_bytes: usize,
+    pub total_lines: usize,
+    pub first_line: usize,
+    pub partial_line: bool,
+}
+
+impl SpillbackMetadata {
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        match &self.status {
+            SpillbackStatus::Saved { path } => json!({
+                "status": "saved",
+                "path": path,
+                "totalBytes": self.total_bytes,
+                "totalLines": self.total_lines,
+                "firstLine": self.first_line,
+                "partialLine": self.partial_line,
+            }),
+            SpillbackStatus::NotSaved { reason } => json!({
+                "status": "not-saved",
+                "reason": reason,
+                "totalBytes": self.total_bytes,
+                "totalLines": self.total_lines,
+                "firstLine": self.first_line,
+                "partialLine": self.partial_line,
+            }),
+        }
+    }
+}
+
+/// Tail-truncate `input` to at most `max_lines` trailing lines and `max_bytes` trailing UTF-8 bytes.
+/// Keeps the end of the output (never cuts mid-UTF-8 codepoint) and marks `partial_line = true`
+/// only when the final retained line itself exceeds `max_bytes`.
+#[must_use]
+pub fn tail_truncate_utf8(input: &str, max_bytes: usize, max_lines: usize) -> TailSlice {
+    let total_bytes = input.len();
+    let total_lines = if input.is_empty() {
+        0
+    } else {
+        input.bytes().filter(|&b| b == b'\n').count() + 1
+    };
+
+    if total_bytes <= max_bytes && total_lines <= max_lines {
+        return TailSlice {
+            text: input.to_string(),
+            total_bytes,
+            total_lines,
+            first_line: usize::from(total_lines > 0),
+            partial_line: false,
+            truncated: false,
+        };
+    }
+
+    let bytes = input.as_bytes();
+    // 1. Locate byte offset of the last `max_lines` lines.
+    let line_start = if max_lines == 0 {
+        total_bytes
+    } else if total_lines <= max_lines {
+        0
+    } else {
+        let mut seen_newlines = 0usize;
+        let mut pos = total_bytes;
+        while pos > 0 {
+            pos -= 1;
+            if bytes[pos] == b'\n' {
+                seen_newlines += 1;
+                if seen_newlines == max_lines {
+                    pos += 1;
+                    break;
+                }
+            }
+        }
+        pos
+    };
+
+    // 2. Enforce `max_bytes` cap from the tail without splitting a UTF-8 codepoint.
+    let (actual_start, partial_line) = if total_bytes.saturating_sub(line_start) <= max_bytes {
+        (line_start, false)
+    } else {
+        let mut byte_start = total_bytes.saturating_sub(max_bytes);
+        while byte_start < total_bytes && !input.is_char_boundary(byte_start) {
+            byte_start += 1;
+        }
+        let at_line_boundary = byte_start == 0 || bytes[byte_start - 1] == b'\n';
+        if at_line_boundary {
+            (byte_start, false)
+        } else if let Some(rel_nl) = input[byte_start..].find('\n') {
+            let next_line = byte_start + rel_nl + 1;
+            if next_line < total_bytes {
+                (next_line, false)
+            } else {
+                // Only a single trailing newline remained; keep the partial final line itself.
+                (byte_start, true)
+            }
+        } else {
+            (byte_start, true)
+        }
+    };
+
+    let first_line = 1 + bytes[..actual_start]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+
+    TailSlice {
+        text: input[actual_start..].to_string(),
+        total_bytes,
+        total_lines,
+        first_line,
+        partial_line,
+        truncated: true,
+    }
+}
+
+/// Stream full output bytes in bounded chunks to a sandboxed spill file in `output_dir`,
+/// pruning older `script-output-*.json` spill files beyond the newest 50.
+pub async fn stream_spill_output(cfg: &ResolvedConfig, content: &[u8]) -> SpillbackStatus {
+    let spill_path = match BrowserContextManager::resolve_output_path(
+        cfg,
+        None,
+        "script-output",
+        "json",
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            return SpillbackStatus::NotSaved {
+                reason: format!("failed to resolve spillback path: {e}"),
+            };
+        }
+    };
+
+    if let Some(parent) = spill_path.parent() {
+        if let Err(e) = tokio::fs::create_dir_all(parent).await {
+            return SpillbackStatus::NotSaved {
+                reason: format!("failed to create spillback dir: {e}"),
+            };
+        }
+    }
+
+    let file = match tokio::fs::File::create(&spill_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return SpillbackStatus::NotSaved {
+                reason: format!("failed to create spillback file: {e}"),
+            };
+        }
+    };
+    let mut writer = BufWriter::with_capacity(SPILL_WRITE_CHUNK_BYTES, file);
+    for chunk in content.chunks(SPILL_WRITE_CHUNK_BYTES) {
+        if let Err(e) = writer.write_all(chunk).await {
+            return SpillbackStatus::NotSaved {
+                reason: format!("failed to stream spillback bytes: {e}"),
+            };
+        }
+    }
+    if let Err(e) = writer.flush().await {
+        return SpillbackStatus::NotSaved {
+            reason: format!("failed to flush spillback file: {e}"),
+        };
+    }
+
+    if let Some(parent) = spill_path.parent() {
+        prune_old_spill_files(parent, MAX_RETAINED_SPILL_FILES).await;
+    }
+
+    SpillbackStatus::Saved {
+        path: spill_path.display().to_string(),
+    }
+}
+
+async fn prune_old_spill_files(dir: &Path, keep_newest: usize) {
+    let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !(name_str.starts_with("script-output-") && name_str.ends_with(".json")) {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata().await {
+            if meta.is_file() {
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                files.push((mtime, entry.path()));
+            }
+        }
+    }
+    if files.len() <= keep_newest {
+        return;
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, old_path) in files.into_iter().skip(keep_newest) {
+        let _ = tokio::fs::remove_file(old_path).await;
+    }
+}
+
+/// Format script output inline if within `(max_bytes, max_lines)`, otherwise stream the full
+/// byte-for-byte payload to a spill file and return tail-truncated JSON with structured metadata.
+pub async fn format_or_spill_script_output(
+    cfg: &ResolvedConfig,
+    outcome: &ScriptRunOutcome,
+    max_bytes: usize,
+    max_lines: usize,
+) -> Result<String> {
+    let payload = json!({
+        "result": outcome.value,
+        "logs": outcome.logs,
+        "stateKeys": outcome.state_keys,
+        "durationMs": outcome.duration_ms
+    });
+    let full_json = serde_json::to_string_pretty(&payload)?;
+    let full_lines = if full_json.is_empty() {
+        0
+    } else {
+        full_json.bytes().filter(|&b| b == b'\n').count() + 1
+    };
+
+    if full_json.len() <= max_bytes && full_lines <= max_lines {
+        return Ok(full_json);
+    }
+
+    let status = stream_spill_output(cfg, full_json.as_bytes()).await;
+    // Reserve headroom for the structured JSON envelope so total returned text fits near `max_bytes`.
+    let tail_budget = max_bytes.saturating_sub(512).max(128);
+    let tail = tail_truncate_utf8(&full_json, tail_budget, max_lines);
+    let spill_meta = SpillbackMetadata {
+        status: status.clone(),
+        total_bytes: tail.total_bytes,
+        total_lines: tail.total_lines,
+        first_line: tail.first_line,
+        partial_line: tail.partial_line,
+    };
+
+    let (status_str, saved_path, reason) = match status {
+        SpillbackStatus::Saved { path } => ("saved", Some(path), None),
+        SpillbackStatus::NotSaved { reason } => ("not-saved", None, Some(reason)),
+    };
+
+    let mut capped = serde_json::Map::new();
+    capped.insert("truncated".to_string(), Value::Bool(true));
+    capped.insert("status".to_string(), Value::String(status_str.to_string()));
+    if let Some(ref p) = saved_path {
+        capped.insert("path".to_string(), Value::String(p.clone()));
+    }
+    if let Some(ref r) = reason {
+        capped.insert("reason".to_string(), Value::String(r.clone()));
+    }
+    capped.insert(
+        "fullOutputPath".to_string(),
+        saved_path.map_or(Value::Null, Value::String),
+    );
+    capped.insert("totalBytes".to_string(), json!(tail.total_bytes));
+    capped.insert("totalLines".to_string(), json!(tail.total_lines));
+    capped.insert("firstLine".to_string(), json!(tail.first_line));
+    capped.insert("partialLine".to_string(), json!(tail.partial_line));
+    capped.insert("maxBytes".to_string(), json!(max_bytes));
+    capped.insert("maxLines".to_string(), json!(max_lines));
+    capped.insert("spillback".to_string(), spill_meta.to_json());
+    capped.insert("stateKeys".to_string(), json!(outcome.state_keys));
+    capped.insert("durationMs".to_string(), json!(outcome.duration_ms));
+    capped.insert("tail".to_string(), Value::String(tail.text));
+    capped.insert(
+        "hint".to_string(),
+        Value::String(
+            "Filter or summarize inside browser_run_code before returning, raise maxBytes/maxLines, or inspect path."
+                .to_string(),
+        ),
+    );
+
+    Ok(serde_json::to_string_pretty(&Value::Object(capped))?)
 }
 
 #[cfg(feature = "quickjs")]
@@ -366,6 +676,8 @@ fn build_sandbox_script(user_code: &str) -> String {
     goto: async (url) => __host("goto", {{ url: String(url) }}),
     snapshot: async (opts) => __host("snapshot", opts || {{}}),
     snapshotDiff: async (opts) => __host("snapshotDiff", opts || {{}}),
+    state: async () => __host("state", {{}}),
+    paintDamageSince: async (seq, opts) => __host("paintDamageSince", Object.assign({{ seq: Number(seq || 0) }}, opts || {{}})),
     title: async () => __host("title", {{}}),
     url: async () => __host("url", {{}}),
     text: async (selector) => __host("text", selector ? {{ selector: String(selector) }} : {{}}),
@@ -386,6 +698,13 @@ fn build_sandbox_script(user_code: &str) -> String {
     consoleMessages: async (opts) => __host("consoleMessages", opts || {{}}),
     networkRequests: async (opts) => __host("networkRequests", opts || {{}}),
     cookies: async (domain) => __host("cookies", domain ? {{ domain: String(domain) }} : {{}}),
+    webmcp: Object.freeze({{
+      list: async () => __host("webmcp.list", {{}}),
+      call: async (name, params, frame) => __host(
+        "webmcp.call",
+        frame ? {{ name: String(name), params: params || {{}}, frame: String(frame) }} : {{ name: String(name), params: params || {{}} }}
+      ),
+    }}),
     close: async () => __host("close", {{}}),
   }});
 
@@ -462,6 +781,50 @@ async fn dispatch_script_op(
             let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(ctx).await?;
             let meta = engine.get_tab_metadata(&sid, cfg.action_timeout).await?;
             Ok(Value::String(meta.title))
+        }
+        "state" => {
+            check_tool_policy(&cfg_snapshot, "browser_snapshot")?;
+            let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(ctx).await?;
+            engine.page_state(&sid, cfg.action_timeout).await
+        }
+        "paintDamageSince" => {
+            check_tool_policy(&cfg_snapshot, "browser_snapshot")?;
+            let since_seq = args.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            let exclude_node_id = args
+                .get("excludeNodeId")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            let (engine, sid, cfg) = BrowserContextManager::active_engine_shared(ctx).await?;
+            engine
+                .paint_damage_since(&sid, since_seq, exclude_node_id, cfg.action_timeout)
+                .await
+        }
+        "webmcp.list" => {
+            check_tool_policy(&cfg_snapshot, "browser_webmcp_list")?;
+            let tools = list_webmcp_tools(ctx).await?;
+            Ok(json!({
+                "untrusted": true,
+                "warning": WEBMCP_LIST_UNTRUSTED_WARNING,
+                "tools": tools
+            }))
+        }
+        "webmcp.call" => {
+            check_tool_policy(&cfg_snapshot, "browser_webmcp_call")?;
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("page.webmcp.call requires a tool name string"))?;
+            let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+            let frame = args.get("frame").and_then(Value::as_str);
+            let outcome = call_webmcp_tool(ctx, name, params, frame).await?;
+            Ok(json!({
+                "name": outcome.name,
+                "frameUrl": outcome.frame_url,
+                "untrusted": true,
+                "warning": WEBMCP_CALL_UNTRUSTED_WARNING,
+                "isError": outcome.is_error,
+                "output": outcome.output
+            }))
         }
         "url" => {
             check_tool_policy(&cfg_snapshot, "browser_snapshot")?;
@@ -1189,5 +1552,43 @@ async fn dispatch_script_op(
             Ok(json!({ "closed": true }))
         }
         other => Err(anyhow!("Unknown sandbox host operation: '{other}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_truncate_utf8_respects_lines_bytes_and_char_boundaries() {
+        let small = "line1\nline2\nline3";
+        let fit = tail_truncate_utf8(small, 1024, 10);
+        assert!(!fit.truncated);
+        assert_eq!(fit.total_lines, 3);
+        assert_eq!(fit.first_line, 1);
+        assert!(!fit.partial_line);
+        assert_eq!(fit.text, small);
+
+        // Line-limit truncation keeps the tail lines.
+        let many_lines = (1..=2500)
+            .map(|i| format!("row-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let by_lines = tail_truncate_utf8(&many_lines, 65_536, 2000);
+        assert!(by_lines.truncated);
+        assert_eq!(by_lines.total_lines, 2500);
+        assert_eq!(by_lines.first_line, 501);
+        assert!(!by_lines.partial_line);
+        assert!(by_lines.text.starts_with("row-501\n"));
+        assert!(by_lines.text.ends_with("row-2500"));
+
+        // Single huge multibyte line sets `partial_line = true` without splitting UTF-8.
+        let emoji_line = "🦀".repeat(500); // 2000 bytes
+        let by_bytes = tail_truncate_utf8(&emoji_line, 101, 2000);
+        assert!(by_bytes.truncated);
+        assert!(by_bytes.partial_line);
+        assert_eq!(by_bytes.first_line, 1);
+        assert!(by_bytes.text.len() <= 101);
+        assert!(by_bytes.text.ends_with('🦀'));
     }
 }

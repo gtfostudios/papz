@@ -616,6 +616,41 @@ fn install_native_bindings<'js>(
         globals
             .set("__papz_scroll_dims", f_scroll)
             .map_err(|e| e.to_string())?;
+
+        let st_gscroll = Arc::clone(doc_state);
+        let f_get_scroll = Function::new(ctx.clone(), move || -> Vec<f64> {
+            let Ok(st) = st_gscroll.lock() else {
+                return vec![0.0, 0.0];
+            };
+            vec![st.scroll_x, st.scroll_y]
+        })
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_get_scroll", f_get_scroll)
+            .map_err(|e| e.to_string())?;
+
+        let st_sscroll = Arc::clone(doc_state);
+        let f_set_scroll =
+            Function::new(ctx.clone(), move |x: f64, y: f64, relative: bool| {
+                if let Ok(mut st) = st_sscroll.lock() {
+                    st.ensure_layout();
+                    let max_x =
+                        (f64::from(st.dom.scroll_width) - f64::from(st.viewport_w)).max(0.0);
+                    let max_y =
+                        (f64::from(st.dom.scroll_height) - f64::from(st.viewport_h)).max(0.0);
+                    if relative {
+                        st.scroll_x = (st.scroll_x + x).clamp(0.0, max_x);
+                        st.scroll_y = (st.scroll_y + y).clamp(0.0, max_y);
+                    } else {
+                        st.scroll_x = x.clamp(0.0, max_x);
+                        st.scroll_y = y.clamp(0.0, max_y);
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        globals
+            .set("__papz_set_scroll", f_set_scroll)
+            .map_err(|e| e.to_string())?;
     }
 
     // 3. Direct zero-JSON numeric DOM reflectors & mutators (shared prototype, 0 Proxy traps)
@@ -901,6 +936,7 @@ fn install_native_bindings<'js>(
                 match op.as_str() {
                     "title" => {
                         st.title = arg1;
+                        let _ = st.dom.record_mutation(0);
                         0
                     }
                     "focus" => {
@@ -964,7 +1000,7 @@ fn install_native_bindings<'js>(
                     }
                     "checked" => {
                         let b = arg1 == "true";
-                        st.dom.checked_states.insert(nid, b);
+                        st.dom.set_checked(nid, b);
                         nid
                     }
                     "getChecked" => {
@@ -1552,6 +1588,7 @@ const DOM_BRIDGE_JS: &str = r#"
 (native) => {
   const {
     __papz_log, __papz_doc_meta, __papz_meta_changed, __papz_scroll_dims,
+    __papz_get_scroll, __papz_set_scroll,
     __papz_node_info, __papz_node_parent, __papz_node_children,
     __papz_get_attr, __papz_set_attr, __papz_rem_attr,
     __papz_get_text, __papz_set_text, __papz_get_box, __papz_get_style,
@@ -1980,7 +2017,126 @@ const DOM_BRIDGE_JS: &str = r#"
   Object.setPrototypeOf(globalThis, new EventTargetPolyfill());
   globalThis.window = globalThis;
   globalThis.self = globalThis;
-  globalThis.navigator = { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) papz-builtin/0.2', language: 'en-US' };
+
+  // W3C WebMCP (`navigator.modelContext`) in-page tool registry with explicit annotation normalization.
+  const webmcpTools = new _Map();
+  const normalizeWebMcpAnnotations = (raw) => {
+    if (!raw || typeof raw !== 'object') return null;
+    const out = {};
+    if (typeof raw.readOnly === 'boolean') out.readOnly = raw.readOnly;
+    else if (typeof raw.readOnlyHint === 'boolean') out.readOnly = raw.readOnlyHint;
+    if (typeof raw.untrustedContent === 'boolean') out.untrustedContent = raw.untrustedContent;
+    if (typeof raw.consequential === 'boolean') out.consequential = raw.consequential;
+    if (typeof raw.autosubmit === 'boolean') out.autosubmit = raw.autosubmit;
+    for (const [k, v] of _objectEntries(raw)) {
+      if (!(k in out) && k !== 'readOnlyHint' && typeof v === 'boolean') out[k] = v;
+    }
+    return Object.keys(out).length ? out : null;
+  };
+  const registerWebMcpEntry = (toolOrName, maybeDef) => {
+    const def = (typeof toolOrName === 'string' && maybeDef && typeof maybeDef === 'object')
+      ? Object.assign({ name: toolOrName }, maybeDef)
+      : toolOrName;
+    if (!def || typeof def !== 'object') {
+      throw new TypeError('modelContext.registerTool requires a tool definition object');
+    }
+    const name = typeof def.name === 'string' ? def.name.trim() : '';
+    if (!name) {
+      throw new TypeError('WebMCP tool requires a non-empty string name');
+    }
+    if (typeof def.execute !== 'function') {
+      throw new TypeError(`WebMCP tool "${name}" requires an execute function`);
+    }
+    const schema = (def.inputSchema && typeof def.inputSchema === 'object')
+      ? _jsonParse(_jsonStringify(def.inputSchema))
+      : null;
+    webmcpTools.set(name, {
+      name,
+      description: def.description === undefined || def.description === null ? '' : String(def.description),
+      inputSchema: schema,
+      annotations: normalizeWebMcpAnnotations(def.annotations),
+      execute: def.execute,
+    });
+  };
+  const serializeWebMcpTools = () => {
+    const out = [];
+    for (const entry of webmcpTools.values()) {
+      out.push({
+        name: entry.name,
+        description: entry.description,
+        inputSchema: entry.inputSchema ? _jsonParse(_jsonStringify(entry.inputSchema)) : null,
+        annotations: entry.annotations ? Object.assign({}, entry.annotations) : null,
+      });
+    }
+    return out;
+  };
+  const modelContext = Object.freeze({
+    registerTool(toolOrName, maybeDef) {
+      registerWebMcpEntry(toolOrName, maybeDef);
+    },
+    unregisterTool(name) {
+      const key = typeof name === 'string' ? name.trim() : String(name || '');
+      return webmcpTools.delete(key);
+    },
+    provideContext(options = {}) {
+      webmcpTools.clear();
+      const list = Array.isArray(options) ? options : (options && Array.isArray(options.tools) ? options.tools : []);
+      for (const item of list) {
+        registerWebMcpEntry(item);
+      }
+    },
+    clearContext() {
+      webmcpTools.clear();
+    },
+    async getTools() {
+      return serializeWebMcpTools();
+    },
+    async listTools() {
+      return serializeWebMcpTools();
+    },
+    async callTool(name, params = {}) {
+      const key = String(name || '');
+      const entry = webmcpTools.get(key);
+      if (!entry) {
+        throw new Error(`No WebMCP tool named "${key}" is registered`);
+      }
+      const client = Object.freeze({
+        requestUserInteraction: async (cb) => (typeof cb === 'function' ? await cb() : undefined),
+      });
+      return await entry.execute(params === undefined || params === null ? {} : params, client);
+    },
+  });
+
+  globalThis.navigator = {
+    userAgent: 'Mozilla/5.0 (X11; Linux x86_64) papz-builtin/0.2',
+    language: 'en-US',
+    modelContext,
+  };
+  Object.defineProperties(globalThis, {
+    scrollX: { get() { return __papz_get_scroll()[0]; }, configurable: true },
+    scrollY: { get() { return __papz_get_scroll()[1]; }, configurable: true },
+    pageXOffset: { get() { return __papz_get_scroll()[0]; }, configurable: true },
+    pageYOffset: { get() { return __papz_get_scroll()[1]; }, configurable: true },
+  });
+  globalThis.scrollTo = (xOrOpts, y) => {
+    if (xOrOpts && typeof xOrOpts === 'object') {
+      const cur = __papz_get_scroll();
+      __papz_set_scroll(
+        xOrOpts.left !== undefined ? Number(xOrOpts.left) || 0 : cur[0],
+        xOrOpts.top !== undefined ? Number(xOrOpts.top) || 0 : cur[1],
+        false,
+      );
+    } else {
+      __papz_set_scroll(Number(xOrOpts) || 0, Number(y) || 0, false);
+    }
+  };
+  globalThis.scrollBy = (xOrOpts, y) => {
+    if (xOrOpts && typeof xOrOpts === 'object') {
+      __papz_set_scroll(Number(xOrOpts.left) || 0, Number(xOrOpts.top) || 0, true);
+    } else {
+      __papz_set_scroll(Number(xOrOpts) || 0, Number(y) || 0, true);
+    }
+  };
   globalThis.performance = { now: () => Date.now() };
   globalThis.NodeFilter = { SHOW_TEXT: 4, SHOW_ELEMENT: 1 };
   globalThis.HTMLInputElement = function HTMLInputElement() {};

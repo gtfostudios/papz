@@ -17,10 +17,20 @@ use selectors::{
     matches_compound as eval_compound, matches_selector_chain, tokenize_selector_chain,
 };
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 pub const NONE_ID: u32 = u32::MAX;
 pub const MAX_DOM_DEPTH: usize = 256;
+/// Bounded ring-buffer cap for per-mutation paint-damage tracking (keeps memory flat on heavy DOM loops).
+pub const MAX_DAMAGE_LOG_ENTRIES: usize = 4096;
+
+/// Single recorded DOM/attribute/text mutation paired with its monotonic `mutation_seq` and pre-mutation rect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DamageEntry {
+    pub seq: u64,
+    pub node_id: u32,
+    pub prev_rect: Option<LayoutRect>,
+}
 
 /// 16-byte German String (`ByteView`, TUM Umbra / Arrow `StringViewArray` layout):
 /// - `len <= 12`: contiguous inline UTF-8 bytes in `buf[..len]` (`0` heap allocations, `0` pointer derefs).
@@ -558,6 +568,9 @@ pub struct ArenaDom {
     pub external_stylesheets: Vec<String>,
     pub media: MediaContext,
     pub dirty_layout: SpinelessDirtyQueue,
+    pub mutation_seq: u64,
+    pub damage_log: VecDeque<DamageEntry>,
+    pub damage_log_truncated_before: u64,
     pub ref_to_handle: HashMap<String, NodeHandle>,
     pub scroll_width: f32,
     pub scroll_height: f32,
@@ -588,6 +601,9 @@ impl ArenaDom {
             external_stylesheets: Vec::new(),
             media: MediaContext::default(),
             dirty_layout: SpinelessDirtyQueue::new(),
+            mutation_seq: 0,
+            damage_log: VecDeque::new(),
+            damage_log_truncated_before: 0,
             ref_to_handle: HashMap::new(),
             scroll_width: 1280.0,
             scroll_height: 900.0,
@@ -789,6 +805,9 @@ impl ArenaDom {
         }
 
         dom.dirty_layout.clear();
+        dom.mutation_seq = 0;
+        dom.damage_log.clear();
+        dom.damage_log_truncated_before = 0;
         dom
     }
 
@@ -822,6 +841,67 @@ impl ArenaDom {
             let depth = self.node_depth(node);
             self.dirty_layout.mark_dirty(node, depth);
         }
+    }
+
+    /// Increment monotonic `mutation_seq` and append a bounded `DamageEntry` for `node`.
+    pub fn record_mutation(&mut self, node: u32) -> u64 {
+        self.mutation_seq = self.mutation_seq.saturating_add(1);
+        let seq = self.mutation_seq;
+        let prev_rect = self.layout_boxes.get(&node).copied().or_else(|| {
+            let p = self.slots.get(node as usize).map_or(NONE_ID, |s| s.parent);
+            (p != NONE_ID)
+                .then(|| self.layout_boxes.get(&p).copied())
+                .flatten()
+        });
+        if self.damage_log.len() >= MAX_DAMAGE_LOG_ENTRIES {
+            self.damage_log.pop_front();
+            self.damage_log_truncated_before = self.damage_log.front().map_or(seq, |e| e.seq);
+        }
+        self.damage_log.push_back(DamageEntry {
+            seq,
+            node_id: node,
+            prev_rect,
+        });
+        seq
+    }
+
+    /// Advance the monotonic counter base (used when replacing `ArenaDom` on navigation or unpark).
+    pub fn set_mutation_seq_base(&mut self, base: u64, mark_full_damage: bool) {
+        self.mutation_seq = base;
+        self.damage_log.clear();
+        self.damage_log_truncated_before = 0;
+        if mark_full_damage {
+            let _ = self.record_mutation(0);
+        }
+    }
+
+    /// Update checkbox/radio checked state and bump `mutation_seq`.
+    pub fn set_checked(&mut self, node: u32, checked: bool) {
+        if (node as usize) < self.slots.len() {
+            self.checked_states.insert(node, checked);
+            self.mark_layout_dirty(node);
+            let _ = self.record_mutation(node);
+        }
+    }
+
+    /// Returns true if `node == ancestor` or `node` is a descendant of `ancestor`.
+    #[must_use]
+    pub fn is_descendant_or_self(&self, mut node: u32, ancestor: u32) -> bool {
+        if node == ancestor {
+            return true;
+        }
+        let mut hops = 0usize;
+        while node != 0 && node != NONE_ID && hops < MAX_DOM_DEPTH + 4 {
+            let Some(slot) = self.slots.get(node as usize) else {
+                break;
+            };
+            if slot.parent == ancestor {
+                return true;
+            }
+            node = slot.parent;
+            hops += 1;
+        }
+        false
     }
 
     pub fn alloc_element(&mut self, atom: TagAtom, custom_name: Option<&str>) -> Option<u32> {
@@ -894,6 +974,7 @@ impl ArenaDom {
         }
         self.slots[parent as usize].last_child = child;
         self.mark_layout_dirty(parent);
+        let _ = self.record_mutation(child);
     }
 
     pub fn insert_before(&mut self, parent: u32, ref_child: u32, new_child: u32) {
@@ -922,6 +1003,7 @@ impl ArenaDom {
             self.slots[parent as usize].first_child = new_child;
         }
         self.mark_layout_dirty(parent);
+        let _ = self.record_mutation(new_child);
     }
 
     pub fn detach(&mut self, node: u32) {
@@ -932,6 +1014,8 @@ impl ArenaDom {
             return;
         }
         let old_parent = slot.parent;
+        // Snapshot pre-detach geometry before unlinking from `old_parent`.
+        let _ = self.record_mutation(node);
         if slot.prev_sibling != NONE_ID {
             self.slots[slot.prev_sibling as usize].next_sibling = slot.next_sibling;
         } else {
@@ -953,6 +1037,7 @@ impl ArenaDom {
             .slots
             .get(parent as usize)
             .map_or(NONE_ID, |s| s.first_child);
+        let had_children = cur != NONE_ID;
         while cur != NONE_ID {
             let next = self.slots[cur as usize].next_sibling;
             self.slots[cur as usize].parent = NONE_ID;
@@ -968,6 +1053,9 @@ impl ArenaDom {
             p.last_child = NONE_ID;
         }
         self.mark_layout_dirty(parent);
+        if had_children {
+            let _ = self.record_mutation(parent);
+        }
     }
 
     pub fn set_text_content(&mut self, node: u32, text: &str) {
@@ -983,6 +1071,7 @@ impl ArenaDom {
             if p != NONE_ID {
                 self.mark_layout_dirty(p);
             }
+            let _ = self.record_mutation(node);
             return;
         }
         self.clear_children(node);
@@ -992,6 +1081,7 @@ impl ArenaDom {
             }
         }
         self.mark_layout_dirty(node);
+        let _ = self.record_mutation(node);
     }
 
     pub fn set_inner_html(&mut self, node: u32, fragment_html: &str) {
@@ -1005,6 +1095,7 @@ impl ArenaDom {
         );
         self.graft_children_from(&parsed, 0, node);
         self.mark_layout_dirty(node);
+        let _ = self.record_mutation(node);
     }
 
     fn graft_children_from(&mut self, other: &Self, other_parent: u32, dst_parent: u32) {
@@ -1098,6 +1189,7 @@ impl ArenaDom {
             if self.slab.eq_str_ascii_ci(entry.name, trimmed) {
                 entry.value = val_view;
                 self.mark_layout_dirty(node);
+                let _ = self.record_mutation(node);
                 return;
             }
         }
@@ -1141,6 +1233,7 @@ impl ArenaDom {
             };
         }
         self.mark_layout_dirty(node);
+        let _ = self.record_mutation(node);
     }
 
     pub fn remove_attribute(&mut self, node: u32, name: &str) {
@@ -1172,6 +1265,7 @@ impl ArenaDom {
         }
         self.attr_spans[span_idx].len = (write - s) as u16;
         self.mark_layout_dirty(node);
+        let _ = self.record_mutation(node);
     }
 
     #[must_use]
@@ -3280,5 +3374,48 @@ mod tests {
         assert!(unfiltered.contains("EXFILTRATE"));
         assert!(unfiltered.contains("WHITE ON WHITE TRAP"));
         assert!(!unfiltered.contains("[security:"));
+    }
+
+    #[test]
+    fn monotonic_mutation_seq_and_damage_log_track_dom_attr_and_text_mutations() {
+        let mut dom = ArenaDom::parse_html(
+            "<!doctype html><html><body><div id=\"box\"><p id=\"p1\">Hello</p></div></body></html>",
+            1024,
+        );
+        assert_eq!(dom.mutation_seq, 0);
+        assert!(dom.damage_log.is_empty());
+
+        let box_id = dom.query_selector("#box").expect("box");
+        let p1_id = dom.query_selector("#p1").expect("p1");
+        assert!(dom.is_descendant_or_self(p1_id, box_id));
+        assert!(dom.is_descendant_or_self(box_id, box_id));
+        assert!(!dom.is_descendant_or_self(box_id, p1_id));
+
+        dom.compute_layout(800, 600);
+        let s0 = dom.mutation_seq;
+
+        dom.set_attribute(p1_id, "data-state", "active");
+        let s1 = dom.mutation_seq;
+        assert!(s1 > s0);
+
+        dom.set_text_content(p1_id, "Updated text");
+        let s2 = dom.mutation_seq;
+        assert!(s2 > s1);
+
+        let span = dom.alloc_element(TagAtom::Span, None).expect("span");
+        dom.append_child(box_id, span);
+        let s3 = dom.mutation_seq;
+        assert!(s3 > s2);
+
+        dom.remove_attribute(p1_id, "data-state");
+        let s4 = dom.mutation_seq;
+        assert!(s4 > s3);
+
+        dom.detach(span);
+        let s5 = dom.mutation_seq;
+        assert!(s5 > s4);
+
+        assert!(dom.damage_log.iter().any(|e| e.node_id == p1_id));
+        assert!(dom.damage_log.iter().any(|e| e.node_id == span));
     }
 }

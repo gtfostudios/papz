@@ -439,7 +439,212 @@ pub trait BrowserEngine: Send + Sync {
     fn drain_telemetry(&self, _tab: &str) -> EngineTelemetry {
         EngineTelemetry::default()
     }
+
+    /// Return lightweight tab state `{ url, title, mutationSeq, scrollX, scrollY }`.
+    /// Uses O(1) native state on `BuiltinEngine` and a lazy `MutationObserver` tracker on external engines.
+    fn page_state<'a>(&'a self, tab: &'a str, timeout: Duration) -> EngineFuture<'a, Value> {
+        Box::pin(async move {
+            let eval = self
+                .evaluate(tab, EXTERNAL_PAGE_STATE_JS, false, timeout)
+                .await?;
+            if let Some(exc) = eval.exception {
+                return Err(anyhow!("page_state evaluation failed: {exc}"));
+            }
+            Ok(eval.value.unwrap_or_else(|| {
+                json!({
+                    "url": "",
+                    "title": "",
+                    "mutationSeq": 0,
+                    "scrollX": 0.0,
+                    "scrollY": 0.0
+                })
+            }))
+        })
+    }
+
+    /// Return DOM nodes and bounding rect mutated strictly after `since_seq`, optionally excluding
+    /// `exclude_node_id` and its descendants.
+    fn paint_damage_since<'a>(
+        &'a self,
+        tab: &'a str,
+        since_seq: u64,
+        exclude_node_id: Option<u32>,
+        timeout: Duration,
+    ) -> EngineFuture<'a, Value> {
+        Box::pin(async move {
+            let ex_lit = match exclude_node_id {
+                Some(id) => id.to_string(),
+                None => "null".to_string(),
+            };
+            let expr = format!("({EXTERNAL_PAINT_DAMAGE_JS})({since_seq}, {ex_lit})");
+            let eval = self.evaluate(tab, &expr, false, timeout).await?;
+            if let Some(exc) = eval.exception {
+                return Err(anyhow!("paint_damage_since evaluation failed: {exc}"));
+            }
+            Ok(eval.value.unwrap_or_else(|| {
+                json!({
+                    "sinceSeq": since_seq,
+                    "currentSeq": since_seq,
+                    "hasDamage": false,
+                    "fullDamage": false,
+                    "damagedNodes": [],
+                    "boundingRect": null
+                })
+            }))
+        })
+    }
 }
+
+const EXTERNAL_PAGE_STATE_JS: &str = r#"(() => {
+    const ensureTracker = () => {
+        if (window.__papzMutationTracker) return window.__papzMutationTracker;
+        let nextNodeId = 1;
+        const nodeIds = new WeakMap();
+        const getNodeId = (n) => {
+            if (!n || typeof n !== 'object') return 0;
+            let id = nodeIds.get(n);
+            if (!id) { id = nextNodeId++; nodeIds.set(n, id); }
+            return id;
+        };
+        const tracker = { seq: 0, log: [], truncatedBefore: 0, getNodeId };
+        const pushEntry = (target) => {
+            if (!target) return;
+            const el = target.nodeType === 1 ? target : target.parentElement;
+            const nodeId = getNodeId(el || target);
+            tracker.seq += 1;
+            const r = (el && typeof el.getBoundingClientRect === 'function')
+                ? el.getBoundingClientRect()
+                : null;
+            if (tracker.log.length >= 4096) {
+                tracker.log.shift();
+                tracker.truncatedBefore = tracker.log.length ? tracker.log[0].seq : tracker.seq;
+            }
+            tracker.log.push({
+                seq: tracker.seq,
+                nodeId,
+                node: el || target,
+                prevRect: r ? { x: r.x, y: r.y, width: r.width, height: r.height } : null,
+            });
+        };
+        if (typeof MutationObserver === 'function' && document.documentElement) {
+            const obs = new MutationObserver((records) => {
+                for (const rec of records) {
+                    pushEntry(rec.target);
+                    if (rec.addedNodes) {
+                        for (const n of rec.addedNodes) pushEntry(n);
+                    }
+                }
+            });
+            obs.observe(document.documentElement, {
+                childList: true,
+                attributes: true,
+                characterData: true,
+                subtree: true,
+            });
+            tracker.observer = obs;
+        }
+        window.__papzMutationTracker = tracker;
+        return tracker;
+    };
+    const t = ensureTracker();
+    return {
+        url: window.location ? window.location.href : '',
+        title: document.title || '',
+        mutationSeq: t.seq,
+        scrollX: Number(window.scrollX || window.pageXOffset || 0),
+        scrollY: Number(window.scrollY || window.pageYOffset || 0),
+    };
+})()"#;
+
+const EXTERNAL_PAINT_DAMAGE_JS: &str = r#"(sinceSeq, excludeNodeId) => {
+    const t = window.__papzMutationTracker;
+    if (!t) {
+        return {
+            sinceSeq,
+            currentSeq: 0,
+            hasDamage: false,
+            fullDamage: false,
+            damagedNodes: [],
+            boundingRect: null,
+        };
+    }
+    const currentSeq = t.seq;
+    if (currentSeq <= sinceSeq) {
+        return {
+            sinceSeq,
+            currentSeq,
+            hasDamage: false,
+            fullDamage: false,
+            damagedNodes: [],
+            boundingRect: null,
+        };
+    }
+    const isExcluded = (node, nodeId) => {
+        if (excludeNodeId === null || excludeNodeId === undefined) return false;
+        if (nodeId === excludeNodeId) return true;
+        let cur = node;
+        while (cur) {
+            if (t.getNodeId(cur) === excludeNodeId) return true;
+            cur = cur.parentElement;
+        }
+        return false;
+    };
+    const unionRect = (a, b) => {
+        if (!a || (a.width <= 0 && a.height <= 0)) return b;
+        if (!b || (b.width <= 0 && b.height <= 0)) return a;
+        const minX = Math.min(a.x, b.x);
+        const minY = Math.min(a.y, b.y);
+        const maxX = Math.max(a.x + a.width, b.x + b.width);
+        const maxY = Math.max(a.y + a.height, b.y + b.height);
+        return { x: minX, y: minY, width: Math.max(0, maxX - minX), height: Math.max(0, maxY - minY) };
+    };
+    const fullDamage = t.truncatedBefore > 0 && sinceSeq < t.truncatedBefore;
+    const byNode = new Map();
+    for (const e of t.log) {
+        if (e.seq <= sinceSeq) continue;
+        if (isExcluded(e.node, e.nodeId)) continue;
+        const prev = byNode.get(e.nodeId);
+        if (!prev || e.seq > prev.seq) {
+            byNode.set(e.nodeId, {
+                nodeId: e.nodeId,
+                seq: e.seq,
+                node: e.node,
+                prevRect: prev ? unionRect(prev.prevRect, e.prevRect) : e.prevRect,
+            });
+        }
+    }
+    const damagedNodes = [];
+    let boundingRect = fullDamage
+        ? { x: 0, y: 0, width: window.innerWidth || 0, height: window.innerHeight || 0 }
+        : null;
+    for (const item of byNode.values()) {
+        const el = item.node && item.node.nodeType === 1 ? item.node : (item.node && item.node.parentElement);
+        const cr = (el && el.isConnected && typeof el.getBoundingClientRect === 'function')
+            ? el.getBoundingClientRect()
+            : null;
+        const curRect = cr ? { x: cr.x, y: cr.y, width: cr.width, height: cr.height } : null;
+        const rect = unionRect(item.prevRect, curRect) || { x: 0, y: 0, width: 0, height: 0 };
+        if (rect.width > 0 || rect.height > 0) {
+            boundingRect = unionRect(boundingRect, rect);
+        }
+        damagedNodes.push({
+            nodeId: item.nodeId,
+            seq: item.seq,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        });
+    }
+    return {
+        sinceSeq,
+        currentSeq,
+        hasDamage: fullDamage || damagedNodes.length > 0,
+        fullDamage,
+        damagedNodes,
+        boundingRect,
+    };
+}"#;
 
 /// In-process zero-copy Rust `BrowserEngine` implementation (`--browser builtin`).
 #[cfg(feature = "builtin")]
@@ -562,8 +767,18 @@ impl BrowserEngine for BuiltinEngine {
         timeout: Duration,
     ) -> EngineFuture<'a, ()> {
         Box::pin(async move {
-            if ev.kind == MouseEventType::Released {
-                self.inner.click_at(tab, ev.x, ev.y, timeout).await?;
+            match ev.kind {
+                MouseEventType::Released => {
+                    self.inner.click_at(tab, ev.x, ev.y, timeout).await?;
+                }
+                MouseEventType::Wheel => {
+                    self.inner.scroll_by(
+                        tab,
+                        ev.delta_x.unwrap_or(0.0),
+                        ev.delta_y.unwrap_or(0.0),
+                    );
+                }
+                MouseEventType::Moved | MouseEventType::Pressed => {}
             }
             Ok(())
         })
@@ -741,6 +956,62 @@ impl BrowserEngine for BuiltinEngine {
             })
             .collect();
         EngineTelemetry { console, network }
+    }
+
+    fn page_state<'a>(&'a self, tab: &'a str, _timeout: Duration) -> EngineFuture<'a, Value> {
+        let st = self.inner.state(tab);
+        Box::pin(async move {
+            Ok(json!({
+                "url": st.url,
+                "title": st.title,
+                "mutationSeq": st.mutation_seq,
+                "scrollX": st.scroll_x,
+                "scrollY": st.scroll_y,
+            }))
+        })
+    }
+
+    fn paint_damage_since<'a>(
+        &'a self,
+        tab: &'a str,
+        since_seq: u64,
+        exclude_node_id: Option<u32>,
+        _timeout: Duration,
+    ) -> EngineFuture<'a, Value> {
+        let res = self.inner.paint_damage_since(tab, since_seq, exclude_node_id);
+        Box::pin(async move {
+            let report = res?;
+            let nodes: Vec<Value> = report
+                .damaged_nodes
+                .into_iter()
+                .map(|n| {
+                    json!({
+                        "nodeId": n.node_id,
+                        "seq": n.seq,
+                        "x": n.x,
+                        "y": n.y,
+                        "width": n.width,
+                        "height": n.height,
+                    })
+                })
+                .collect();
+            let bounding_rect = report.bounding_rect.map(|r| {
+                json!({
+                    "x": r.x,
+                    "y": r.y,
+                    "width": r.width,
+                    "height": r.height,
+                })
+            });
+            Ok(json!({
+                "sinceSeq": report.since_seq,
+                "currentSeq": report.current_seq,
+                "hasDamage": report.has_damage,
+                "fullDamage": report.full_damage,
+                "damagedNodes": nodes,
+                "boundingRect": bounding_rect,
+            }))
+        })
     }
 }
 

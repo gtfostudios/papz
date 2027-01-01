@@ -16,7 +16,7 @@ use anyhow::{anyhow, Result};
 #[cfg(feature = "quickjs")]
 use js_worker::TabJsWorker;
 use papz_dom::{decode_html_bytes, encode_urlencoded_pairs, ArenaDom, TagAtom, NONE_ID};
-use papz_layout::probe_image_dimensions;
+use papz_layout::{probe_image_dimensions, LayoutRect};
 use papz_math::{lz4_compress_block, lz4_decompress_block};
 use papz_paint::{render_selectable_pdf, PaintCommand};
 use papz_style::RgbaColor;
@@ -76,6 +76,38 @@ pub struct JsEvalResult {
     pub console_logs: Vec<(String, String)>,
 }
 
+/// Snapshot of a tab's lightweight runtime state without triggering rasterization or JS eval.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabRuntimeState {
+    pub url: String,
+    pub title: String,
+    pub mutation_seq: u64,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+}
+
+/// Single damaged DOM node entry returned by `BuiltinBrowser::paint_damage_since`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DamagedNode {
+    pub node_id: u32,
+    pub seq: u64,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Aggregated paint-damage report since a prior `mutation_seq` watermark.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaintDamageReport {
+    pub since_seq: u64,
+    pub current_seq: u64,
+    pub has_damage: bool,
+    pub full_damage: bool,
+    pub damaged_nodes: Vec<DamagedNode>,
+    pub bounding_rect: Option<LayoutRect>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct HistoryEntry {
     pub(crate) url: String,
@@ -88,6 +120,7 @@ pub(crate) struct ParkedHtmlPayload {
     pub(crate) raw_len: usize,
     pub(crate) content_type: String,
     pub(crate) lz4_bytes: Vec<u8>,
+    pub(crate) mutation_seq: u64,
     pub(crate) external_stylesheets: Vec<String>,
     pub(crate) intrinsic_dimensions: HashMap<u32, (f32, f32)>,
     pub(crate) form_values: HashMap<u32, String>,
@@ -99,6 +132,8 @@ pub(crate) struct TabDocState {
     pub(crate) title: String,
     pub(crate) viewport_w: u32,
     pub(crate) viewport_h: u32,
+    pub(crate) scroll_x: f64,
+    pub(crate) scroll_y: f64,
     pub(crate) layout_dirty: bool,
     pub(crate) meta_revision: u32,
     pub(crate) max_dom_nodes: u32,
@@ -126,6 +161,8 @@ impl TabDocState {
             title: String::new(),
             viewport_w: width,
             viewport_h: height,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
             layout_dirty: true,
             meta_revision: 1,
             max_dom_nodes: max_nodes,
@@ -165,6 +202,7 @@ impl TabDocState {
                     self.max_dom_nodes,
                 );
                 restored.media = prev_media;
+                restored.set_mutation_seq_base(payload.mutation_seq, false);
                 restored.external_stylesheets = payload.external_stylesheets;
                 restored.intrinsic_dimensions = payload.intrinsic_dimensions;
                 restored.form_values = payload.form_values;
@@ -333,6 +371,7 @@ impl BuiltinBrowser {
                         raw_len,
                         content_type: ct.clone(),
                         lz4_bytes: lz4_bytes.clone(),
+                        mutation_seq: doc.dom.mutation_seq,
                         external_stylesheets: std::mem::take(&mut doc.dom.external_stylesheets),
                         intrinsic_dimensions: std::mem::take(&mut doc.dom.intrinsic_dimensions),
                         form_values: std::mem::take(&mut doc.dom.form_values),
@@ -443,6 +482,188 @@ impl BuiltinBrowser {
             return ("about:blank".into(), String::new());
         };
         (doc.url.clone(), doc.title.clone())
+    }
+
+    /// Return `{ url, title, mutation_seq, scroll_x, scroll_y }` in O(1) without rasterization.
+    #[must_use]
+    pub fn state(&self, tab_id: &str) -> TabRuntimeState {
+        let Some(tab) = self.get_tab(tab_id) else {
+            return TabRuntimeState {
+                url: "about:blank".into(),
+                title: String::new(),
+                mutation_seq: 0,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+            };
+        };
+        let Ok(doc) = tab.doc.lock() else {
+            return TabRuntimeState {
+                url: "about:blank".into(),
+                title: String::new(),
+                mutation_seq: 0,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+            };
+        };
+        TabRuntimeState {
+            url: doc.url.clone(),
+            title: doc.title.clone(),
+            mutation_seq: doc.dom.mutation_seq,
+            scroll_x: doc.scroll_x,
+            scroll_y: doc.scroll_y,
+        }
+    }
+
+    /// Scroll the active tab viewport by `(delta_x, delta_y)` pixels, clamped to document bounds.
+    pub fn scroll_by(&self, tab_id: &str, delta_x: f64, delta_y: f64) {
+        if let Some(tab) = self.get_tab(tab_id) {
+            if let Ok(mut doc) = tab.doc.lock() {
+                doc.ensure_layout();
+                let max_x = (f64::from(doc.dom.scroll_width) - f64::from(doc.viewport_w)).max(0.0);
+                let max_y = (f64::from(doc.dom.scroll_height) - f64::from(doc.viewport_h)).max(0.0);
+                doc.scroll_x = (doc.scroll_x + delta_x).clamp(0.0, max_x);
+                doc.scroll_y = (doc.scroll_y + delta_y).clamp(0.0, max_y);
+            }
+        }
+    }
+
+    /// Set absolute viewport scroll offset `(x, y)` clamped to document scroll bounds.
+    pub fn scroll_to(&self, tab_id: &str, x: f64, y: f64) {
+        if let Some(tab) = self.get_tab(tab_id) {
+            if let Ok(mut doc) = tab.doc.lock() {
+                doc.ensure_layout();
+                let max_x = (f64::from(doc.dom.scroll_width) - f64::from(doc.viewport_w)).max(0.0);
+                let max_y = (f64::from(doc.dom.scroll_height) - f64::from(doc.viewport_h)).max(0.0);
+                doc.scroll_x = x.clamp(0.0, max_x);
+                doc.scroll_y = y.clamp(0.0, max_y);
+            }
+        }
+    }
+
+    /// Return DOM nodes and unioned paint-damage bounding rect mutated strictly after `since_seq`.
+    /// When `exclude_node_id` is provided, mutations targeting that node or any of its descendants
+    /// are filtered out so volatile regions (e.g. clocks/spinners) do not trigger false positives.
+    pub fn paint_damage_since(
+        &self,
+        tab_id: &str,
+        since_seq: u64,
+        exclude_node_id: Option<u32>,
+    ) -> Result<PaintDamageReport> {
+        let tab = self
+            .get_tab(tab_id)
+            .ok_or_else(|| anyhow!("tab not found"))?;
+        let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
+        doc.touch_and_unpark();
+
+        let current_seq = doc.dom.mutation_seq;
+        if current_seq <= since_seq {
+            return Ok(PaintDamageReport {
+                since_seq,
+                current_seq,
+                has_damage: false,
+                full_damage: false,
+                damaged_nodes: Vec::new(),
+                bounding_rect: None,
+            });
+        }
+
+        // 1. Filter ring-buffer entries strictly newer than `since_seq` and outside `exclude_node_id`.
+        let mut full_damage = doc.dom.damage_log_truncated_before > 0
+            && since_seq < doc.dom.damage_log_truncated_before;
+        let mut by_node: HashMap<u32, (u64, Option<LayoutRect>)> = HashMap::new();
+        for entry in &doc.dom.damage_log {
+            if entry.seq <= since_seq {
+                continue;
+            }
+            if entry.node_id == 0 {
+                full_damage = true;
+                continue;
+            }
+            if let Some(ex) = exclude_node_id {
+                if doc.dom.is_descendant_or_self(entry.node_id, ex) {
+                    continue;
+                }
+            }
+            by_node
+                .entry(entry.node_id)
+                .and_modify(|(max_seq, prev_r)| {
+                    if entry.seq > *max_seq {
+                        *max_seq = entry.seq;
+                    }
+                    if let Some(er) = entry.prev_rect {
+                        *prev_r = Some(match *prev_r {
+                            Some(acc) => union_layout_rect(acc, er),
+                            None => er,
+                        });
+                    }
+                })
+                .or_insert((entry.seq, entry.prev_rect));
+        }
+
+        if !full_damage && by_node.is_empty() {
+            return Ok(PaintDamageReport {
+                since_seq,
+                current_seq,
+                has_damage: false,
+                full_damage: false,
+                damaged_nodes: Vec::new(),
+                bounding_rect: None,
+            });
+        }
+
+        // 2. Refresh Stage-2 layout boxes on demand so newly mutated/inserted nodes have exact rects.
+        doc.ensure_layout();
+
+        let mut damaged_nodes: Vec<DamagedNode> = Vec::with_capacity(by_node.len());
+        let mut bounding_rect: Option<LayoutRect> = if full_damage {
+            Some(LayoutRect {
+                x: 0.0,
+                y: 0.0,
+                width: doc.viewport_w as f32,
+                height: doc.viewport_h as f32,
+            })
+        } else {
+            None
+        };
+
+        let mut ordered: Vec<(u32, u64, Option<LayoutRect>)> = by_node
+            .into_iter()
+            .map(|(nid, (seq, pr))| (nid, seq, pr))
+            .collect();
+        ordered.sort_by_key(|&(nid, seq, _)| (seq, nid));
+
+        for (nid, seq, prev_rect) in ordered {
+            let cur_rect = resolve_node_or_ancestor_rect(&doc.dom, nid);
+            let combined = match (prev_rect, cur_rect) {
+                (Some(a), Some(b)) => union_layout_rect(a, b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => LayoutRect::default(),
+            };
+            if combined.width > 0.0 || combined.height > 0.0 {
+                bounding_rect = Some(match bounding_rect {
+                    Some(acc) => union_layout_rect(acc, combined),
+                    None => combined,
+                });
+            }
+            damaged_nodes.push(DamagedNode {
+                node_id: nid,
+                seq,
+                x: combined.x,
+                y: combined.y,
+                width: combined.width,
+                height: combined.height,
+            });
+        }
+
+        Ok(PaintDamageReport {
+            since_seq,
+            current_seq,
+            has_damage: full_damage || !damaged_nodes.is_empty(),
+            full_damage,
+            damaged_nodes,
+            bounding_rect,
+        })
     }
 
     /// Stage-1 navigation: fetches document over `papz-wire`, decodes UTF-8 or legacy
@@ -638,13 +859,18 @@ impl BuiltinBrowser {
         {
             let mut doc = tab.doc.lock().map_err(|_| anyhow!("tab lock poisoned"))?;
             let prev_media = doc.dom.media;
+            let prev_mutation_seq = doc.dom.mutation_seq;
             doc.current_doc_epoch = doc.current_doc_epoch.wrapping_add(1);
             let epoch = doc.current_doc_epoch;
             doc.url = final_url.clone();
             doc.title = title;
+            doc.scroll_x = 0.0;
+            doc.scroll_y = 0.0;
             doc.csp = csp;
             doc.referrer_policy = referrer_policy;
             dom.media = prev_media;
+            // Preserve monotonic tab-level mutation sequence across document navigations.
+            dom.set_mutation_seq_base(prev_mutation_seq, true);
             doc.dom = dom;
             doc.raw_html_lz4 = html_lz4;
             doc.parked = None;
@@ -969,9 +1195,9 @@ impl BuiltinBrowser {
                         .to_ascii_lowercase();
                     if ty == "checkbox" {
                         let prev = doc.dom.checked_states.get(&nid).copied().unwrap_or(false);
-                        doc.dom.checked_states.insert(nid, !prev);
+                        doc.dom.set_checked(nid, !prev);
                     } else if ty == "radio" {
-                        doc.dom.checked_states.insert(nid, true);
+                        doc.dom.set_checked(nid, true);
                     }
                 }
                 has_inline_onclick = doc.dom.get_attribute(nid, "onclick").is_some();
@@ -1412,6 +1638,39 @@ const fn submit_prevented_flag(prevented: bool) -> bool {
     prevented
 }
 
+fn union_layout_rect(a: LayoutRect, b: LayoutRect) -> LayoutRect {
+    if a.width <= 0.0 && a.height <= 0.0 {
+        return b;
+    }
+    if b.width <= 0.0 && b.height <= 0.0 {
+        return a;
+    }
+    let min_x = a.x.min(b.x);
+    let min_y = a.y.min(b.y);
+    let max_x = (a.x + a.width).max(b.x + b.width);
+    let max_y = (a.y + a.height).max(b.y + b.height);
+    LayoutRect {
+        x: min_x,
+        y: min_y,
+        width: (max_x - min_x).max(0.0),
+        height: (max_y - min_y).max(0.0),
+    }
+}
+
+fn resolve_node_or_ancestor_rect(dom: &ArenaDom, mut nid: u32) -> Option<LayoutRect> {
+    let mut hops = 0usize;
+    while nid != 0 && nid != NONE_ID && hops < 64 {
+        if let Some(&r) = dom.layout_boxes.get(&nid) {
+            if r.width > 0.0 || r.height > 0.0 {
+                return Some(r);
+            }
+        }
+        nid = dom.slots.get(nid as usize).map_or(NONE_ID, |s| s.parent);
+        hops += 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1642,5 +1901,155 @@ mod tests {
             .expect("6000-op loop");
         assert_eq!(loop_res.exception, None);
         assert_eq!(loop_res.value, Some(json!("2000:1000")));
+    }
+
+    #[tokio::test]
+    async fn navigator_model_context_and_mutation_paint_damage_tracking() {
+        let browser = BuiltinBrowser::new(BuiltinConfig::default());
+        let tab = browser.create_tab(800, 600);
+        let html = r#"data:text/html,<!doctype html><html><head><title>WebMCP &amp; Damage</title>
+        <style>body{margin:0;height:2000px;} #clock{width:120px;height:30px;} #panel{width:300px;height:80px;}</style>
+        </head><body>
+          <div id="clock">00:00</div>
+          <div id="panel">Initial</div>
+          <script>
+            navigator.modelContext.registerTool({
+              name: 'sum_pair',
+              description: 'Add two numbers',
+              inputSchema: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } } },
+              annotations: { readOnly: true, untrustedContent: true, consequential: false, autosubmit: false },
+              execute: async (params) => ({ sum: (params.a || 0) + (params.b || 0) })
+            });
+          </script>
+        </body></html>"#;
+
+        assert!(browser
+            .navigate(&tab, html, Duration::from_secs(5))
+            .await
+            .expect("nav")
+            .is_none());
+
+        // 1. Verify navigator.modelContext registerTool / getTools / callTool / unregisterTool / provideContext / clearContext.
+        let tools_res = browser
+            .evaluate_js(
+                &tab,
+                "(async () => await navigator.modelContext.getTools())()",
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("getTools");
+        let tools = tools_res
+            .value
+            .as_ref()
+            .and_then(Value::as_array)
+            .expect("tools array");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], json!("sum_pair"));
+        assert_eq!(tools[0]["annotations"]["readOnly"], json!(true));
+        assert_eq!(tools[0]["annotations"]["untrustedContent"], json!(true));
+        assert_eq!(tools[0]["annotations"]["consequential"], json!(false));
+        assert_eq!(tools[0]["annotations"]["autosubmit"], json!(false));
+
+        let call_res = browser
+            .evaluate_js(
+                &tab,
+                "(async () => await navigator.modelContext.callTool('sum_pair', { a: 7, b: 35 }))()",
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("callTool");
+        assert_eq!(call_res.value, Some(json!({ "sum": 42 })));
+
+        let lifecycle_res = browser
+            .evaluate_js(
+                &tab,
+                r#"(async () => {
+                    navigator.modelContext.unregisterTool('sum_pair');
+                    const afterUnreg = (await navigator.modelContext.getTools()).length;
+                    navigator.modelContext.provideContext({
+                        tools: [{
+                            name: 'submit_order',
+                            description: 'Submit order',
+                            annotations: { consequential: true, autosubmit: true },
+                            execute: (p) => ({ ok: true, id: p.id })
+                        }]
+                    });
+                    const afterProvide = await navigator.modelContext.getTools();
+                    const res = await navigator.modelContext.callTool('submit_order', { id: 9 });
+                    navigator.modelContext.clearContext();
+                    const afterClear = (await navigator.modelContext.getTools()).length;
+                    return { afterUnreg, name: afterProvide[0].name, ann: afterProvide[0].annotations, res, afterClear };
+                })()"#,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("lifecycle");
+        let lv = lifecycle_res.value.expect("lifecycle val");
+        assert_eq!(lv["afterUnreg"], json!(0));
+        assert_eq!(lv["name"], json!("submit_order"));
+        assert_eq!(lv["ann"]["consequential"], json!(true));
+        assert_eq!(lv["ann"]["autosubmit"], json!(true));
+        assert_eq!(lv["res"], json!({ "ok": true, "id": 9 }));
+        assert_eq!(lv["afterClear"], json!(0));
+
+        // 2. Verify state(), scroll tracking, monotonic mutationSeq, and paintDamageSince with excludeNodeId.
+        let st0 = browser.state(&tab);
+        assert_eq!(st0.title, "WebMCP & Damage");
+        assert_eq!(st0.scroll_x, 0.0);
+        assert_eq!(st0.scroll_y, 0.0);
+
+        browser.scroll_by(&tab, 0.0, 240.0);
+        let st_scrolled = browser.state(&tab);
+        assert!((st_scrolled.scroll_y - 240.0).abs() <= 0.5);
+
+        let no_dmg = browser
+            .paint_damage_since(&tab, st0.mutation_seq, None)
+            .expect("no damage");
+        assert!(!no_dmg.has_damage);
+        assert!(no_dmg.damaged_nodes.is_empty());
+
+        let clock_nid = browser
+            .evaluate_js(
+                &tab,
+                "(() => { const c = document.getElementById('clock'); c.textContent = '00:01'; return c.__nid; })()",
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("mutate clock")
+            .value
+            .and_then(|v| v.as_u64())
+            .expect("clock nid") as u32;
+
+        let st1 = browser.state(&tab);
+        assert!(st1.mutation_seq > st0.mutation_seq);
+
+        // Excluding `#clock` hides the clock-only tick.
+        let excluded_dmg = browser
+            .paint_damage_since(&tab, st0.mutation_seq, Some(clock_nid))
+            .expect("excluded damage");
+        assert!(!excluded_dmg.has_damage);
+
+        // Including `#clock` reports the damaged node & non-empty rect.
+        let clock_dmg = browser
+            .paint_damage_since(&tab, st0.mutation_seq, None)
+            .expect("clock damage");
+        assert!(clock_dmg.has_damage);
+        assert!(clock_dmg.bounding_rect.is_some());
+
+        // Mutating `#panel` while excluding `#clock` reports `#panel`.
+        let _ = browser
+            .evaluate_js(
+                &tab,
+                "document.getElementById('panel').textContent = 'Updated';",
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("mutate panel");
+        let panel_dmg = browser
+            .paint_damage_since(&tab, st1.mutation_seq, Some(clock_nid))
+            .expect("panel damage");
+        assert!(panel_dmg.has_damage);
+        assert!(!panel_dmg.damaged_nodes.is_empty());
+        assert!(panel_dmg.bounding_rect.is_some());
     }
 }

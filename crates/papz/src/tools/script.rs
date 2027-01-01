@@ -7,7 +7,10 @@
 use crate::context::BrowserContextManager;
 use crate::response::ToolResponse;
 use crate::script::{
-    run_sandboxed_script, ScriptRunOptions, DEFAULT_SCRIPT_TIMEOUT_MS, MAX_SCRIPT_TIMEOUT_MS,
+    format_or_spill_script_output, run_sandboxed_script, ScriptRunOptions,
+    DEFAULT_SCRIPT_TIMEOUT_MS, DEFAULT_SPILLBACK_MAX_BYTES, DEFAULT_SPILLBACK_MAX_LINES,
+    MAX_SCRIPT_TIMEOUT_MS, MAX_SPILLBACK_MAX_BYTES, MAX_SPILLBACK_MAX_LINES,
+    MIN_SPILLBACK_MAX_BYTES, MIN_SPILLBACK_MAX_LINES,
 };
 use crate::security::wrap_untrusted_page_error;
 use crate::tools::{ToolDef, ToolFuture};
@@ -16,9 +19,12 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-pub const DEFAULT_SCRIPT_MAX_BYTES: usize = 8192;
-pub const MIN_SCRIPT_MAX_BYTES: usize = 512;
-pub const MAX_SCRIPT_MAX_BYTES: usize = 65_536;
+pub const DEFAULT_SCRIPT_MAX_BYTES: usize = DEFAULT_SPILLBACK_MAX_BYTES;
+pub const MIN_SCRIPT_MAX_BYTES: usize = MIN_SPILLBACK_MAX_BYTES;
+pub const MAX_SCRIPT_MAX_BYTES: usize = MAX_SPILLBACK_MAX_BYTES;
+pub const DEFAULT_SCRIPT_MAX_LINES: usize = DEFAULT_SPILLBACK_MAX_LINES;
+pub const MIN_SCRIPT_MAX_LINES: usize = MIN_SPILLBACK_MAX_LINES;
+pub const MAX_SCRIPT_MAX_LINES: usize = MAX_SPILLBACK_MAX_LINES;
 
 struct ApiEntry {
     name: &'static str,
@@ -77,6 +83,22 @@ const PAGE_API_CATALOG: &[ApiEntry] = &[
         read_only: true,
         summary: "Return only added/changed/removed ARIA lines since the previous snapshot/snapshotDiff call.",
         example: "const delta = await page.snapshotDiff();",
+    },
+    ApiEntry {
+        name: "page.state",
+        category: "inspect",
+        signature: "await page.state() -> { url, title, mutationSeq, scrollX, scrollY }",
+        read_only: true,
+        summary: "Read lightweight page state and monotonic DOM mutationSeq without rasterization.",
+        example: "const { mutationSeq, scrollY } = await page.state();",
+    },
+    ApiEntry {
+        name: "page.paintDamageSince",
+        category: "inspect",
+        signature: "await page.paintDamageSince(seq: number, { excludeNodeId? }?) -> { sinceSeq, currentSeq, hasDamage, fullDamage, damagedNodes[], boundingRect }",
+        read_only: true,
+        summary: "Return DOM nodes and unioned paint-damage rect mutated since `seq`, optionally excluding a node subtree.",
+        example: "const dmg = await page.paintDamageSince(prevSeq, { excludeNodeId: clockId });",
     },
     ApiEntry {
         name: "page.eval",
@@ -215,6 +237,22 @@ const PAGE_API_CATALOG: &[ApiEntry] = &[
         example: "const cookies = await page.cookies('example.com');",
     },
     ApiEntry {
+        name: "page.webmcp.list",
+        category: "webmcp",
+        signature: "await page.webmcp.list() -> { untrusted, warning, tools[] }",
+        read_only: true,
+        summary: "List page-registered WebMCP tools (navigator.modelContext / CDP WebMCP) with annotations and untrusted framing.",
+        example: "const { tools } = await page.webmcp.list();",
+    },
+    ApiEntry {
+        name: "page.webmcp.call",
+        category: "webmcp",
+        signature: "await page.webmcp.call(name: string, params?: object, frame?: string) -> { name, frameUrl, untrusted, warning, isError, output }",
+        read_only: false,
+        summary: "Invoke a page-registered WebMCP tool (blocked in --read-only; output is page-provided and untrusted).",
+        example: "const res = await page.webmcp.call('search_catalog', { query: 'shoes' });",
+    },
+    ApiEntry {
         name: "page.close",
         category: "tabs",
         signature: "await page.close() -> { closed: true }",
@@ -227,7 +265,7 @@ const PAGE_API_CATALOG: &[ApiEntry] = &[
 pub static BROWSER_API_SEARCH: ToolDef = ToolDef {
     name: "browser_api_search",
     capability: "script",
-    description: "Search papz's sandboxed `page.*` JavaScript API (24 methods across navigation, inspect, input, audit, tabs, network) for use inside `browser_run_code`. Zero browser side effects.",
+    description: "Search papz's sandboxed `page.*` JavaScript API (28 methods across navigation, inspect, input, audit, tabs, network, webmcp) for use inside `browser_run_code`. Zero browser side effects.",
     input_schema: || {
         json!({
             "type": "object",
@@ -238,7 +276,7 @@ pub static BROWSER_API_SEARCH: ToolDef = ToolDef {
                 },
                 "category": {
                     "type": "string",
-                    "enum": ["navigation", "inspect", "input", "audit", "tabs", "network"],
+                    "enum": ["navigation", "inspect", "input", "audit", "tabs", "network", "webmcp"],
                     "description": "Optional category filter."
                 }
             },
@@ -251,7 +289,7 @@ pub static BROWSER_API_SEARCH: ToolDef = ToolDef {
 pub static BROWSER_RUN_CODE: ToolDef = ToolDef {
     name: "browser_run_code",
     capability: "script",
-    description: "Run an async ES2023 script inside QuickJS-ng (32 MiB heap, timeout, zero host FS/net) with persistent `state` and `page.*` browser API (discover methods via `browser_api_search`). Enforces `--read-only` and `--allow-domains` on every call; output defaults to 8 KB cap with file spillback.",
+    description: "Run an async ES2023 script inside QuickJS-ng (32 MiB heap, timeout, zero host FS/net) with persistent `state` and `page.*` browser API (discover methods via `browser_api_search`). Enforces `--read-only` and `--allow-domains`; tail-truncates output (8 KiB default, up to 64 KiB / 2000 lines) with spillback.",
     input_schema: || {
         json!({
             "type": "object",
@@ -266,7 +304,11 @@ pub static BROWSER_RUN_CODE: ToolDef = ToolDef {
                 },
                 "maxBytes": {
                     "type": "integer",
-                    "description": "Max returned JSON bytes before spilling full output to file (default 8192, max 65536)."
+                    "description": "Max inline output bytes before tail-truncation + spillback (default 8192, max 65536)."
+                },
+                "maxLines": {
+                    "type": "integer",
+                    "description": "Max inline output lines before tail-truncation + spillback (default 2000, max 2000)."
                 },
                 "resetState": {
                     "type": "boolean",
@@ -330,7 +372,7 @@ pub(crate) fn search_api_catalog(
 
     if hits.is_empty() {
         out.push_str(
-            "No methods matched. Categories: navigation, inspect, input, audit, tabs, network.\n",
+            "No methods matched. Categories: navigation, inspect, input, audit, tabs, network, webmcp.\n",
         );
         return out;
     }
@@ -357,17 +399,6 @@ fn handle_api_search(args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> Too
     })
 }
 
-fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut cut = max_bytes;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    &s[..cut]
-}
-
 fn handle_run_code(args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> ToolFuture<'static> {
     Box::pin(async move {
         let code = args
@@ -385,6 +416,11 @@ fn handle_run_code(args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> ToolF
             .and_then(Value::as_u64)
             .map(|n| (n as usize).clamp(MIN_SCRIPT_MAX_BYTES, MAX_SCRIPT_MAX_BYTES))
             .unwrap_or(DEFAULT_SCRIPT_MAX_BYTES);
+        let max_lines = args
+            .get("maxLines")
+            .and_then(Value::as_u64)
+            .map(|n| (n as usize).clamp(MIN_SCRIPT_MAX_LINES, MAX_SCRIPT_MAX_LINES))
+            .unwrap_or(DEFAULT_SCRIPT_MAX_LINES);
         let reset_state = args
             .get("resetState")
             .and_then(Value::as_bool)
@@ -402,51 +438,10 @@ fn handle_run_code(args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> ToolF
         {
             Ok(outcome) => {
                 let mut resp = ToolResponse::new();
-                let payload = json!({
-                    "result": outcome.value,
-                    "logs": outcome.logs,
-                    "stateKeys": outcome.state_keys,
-                    "durationMs": outcome.duration_ms
-                });
-                let full_json = serde_json::to_string_pretty(&payload)?;
-                if full_json.len() <= max_bytes {
-                    resp.add_result(full_json);
-                } else {
-                    // Spill full JSON to safe outputDir and return a strict bounded preview.
-                    let cfg = { ctx.lock().await.config.clone() };
-                    let spill_path = BrowserContextManager::resolve_output_path(
-                        &cfg,
-                        None,
-                        "script-output",
-                        "json",
-                    )
-                    .ok();
-                    let saved_path = if let Some(ref p) = spill_path {
-                        if let Some(parent) = p.parent() {
-                            let _ = tokio::fs::create_dir_all(parent).await;
-                        }
-                        if tokio::fs::write(p, full_json.as_bytes()).await.is_ok() {
-                            Some(p.display().to_string())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    let preview_budget = max_bytes.saturating_sub(320).max(256);
-                    let preview = truncate_utf8_prefix(&full_json, preview_budget);
-                    let capped = json!({
-                        "truncated": true,
-                        "totalBytes": full_json.len(),
-                        "maxBytes": max_bytes,
-                        "fullOutputPath": saved_path,
-                        "stateKeys": outcome.state_keys,
-                        "durationMs": outcome.duration_ms,
-                        "preview": preview,
-                        "hint": "Filter or summarize inside browser_run_code before returning, raise maxBytes, or inspect fullOutputPath."
-                    });
-                    resp.add_result(serde_json::to_string_pretty(&capped)?);
-                }
+                let cfg = { ctx.lock().await.config.clone() };
+                let body =
+                    format_or_spill_script_output(&cfg, &outcome, max_bytes, max_lines).await?;
+                resp.add_result(body);
                 Ok(resp.to_mcp_result())
             }
             Err(err) => {
@@ -471,16 +466,25 @@ mod tests {
     #[test]
     fn api_search_filters_by_query_and_category() {
         let all = search_api_catalog(None, None, false);
-        assert!(all.contains("24/24 methods"));
+        assert!(all.contains("28/28 methods"));
         assert!(all.contains("page.auditA11y"));
         assert!(all.contains("page.snapshotDiff"));
         assert!(all.contains("page.networkRequests"));
+        assert!(all.contains("page.state"));
+        assert!(all.contains("page.paintDamageSince"));
+        assert!(all.contains("page.webmcp.list"));
+        assert!(all.contains("page.webmcp.call"));
 
         let audits = search_api_catalog(Some("a11y|layout"), Some("audit"), true);
-        assert!(audits.contains("2/24 methods"));
+        assert!(audits.contains("2/28 methods"));
         assert!(audits.contains("--read-only active"));
         assert!(audits.contains("page.auditA11y"));
         assert!(audits.contains("page.auditLayout"));
         assert!(!audits.contains("page.click"));
+
+        let webmcp = search_api_catalog(None, Some("webmcp"), false);
+        assert!(webmcp.contains("2/28 methods"));
+        assert!(webmcp.contains("page.webmcp.list"));
+        assert!(webmcp.contains("page.webmcp.call"));
     }
 }
