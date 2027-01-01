@@ -332,13 +332,14 @@ impl CffTable {
             seen_width_op: false,
             stem_count: 0,
             op_count: 0,
+            corrupt: false,
             edges,
         };
 
         match vm.exec(cs_bytes, 0) {
             ExecStatus::EndChar | ExecStatus::Return => {
                 vm.close_subpath();
-                vm.edges.len() <= MAX_TOTAL_GLYPH_EDGES
+                !vm.corrupt && vm.edges.len() <= MAX_TOTAL_GLYPH_EDGES
             }
             ExecStatus::Error => false,
         }
@@ -403,17 +404,13 @@ fn parse_dict(bytes: &[u8]) -> Option<ParsedDict> {
                     // FDArray
                     36 => {
                         if let Some(&v) = stack.last() {
-                            if v >= 0.0 && v <= usize::MAX as f64 {
-                                out.fd_array_offset = Some(v as usize);
-                            }
+                            out.fd_array_offset = dict_offset(v);
                         }
                     }
                     // FDSelect
                     37 => {
                         if let Some(&v) = stack.last() {
-                            if v >= 0.0 && v <= usize::MAX as f64 {
-                                out.fd_select_offset = Some(v as usize);
-                            }
+                            out.fd_select_offset = dict_offset(v);
                         }
                     }
                     _ => {}
@@ -426,31 +423,23 @@ fn parse_dict(bytes: &[u8]) -> Option<ParsedDict> {
                     // CharStrings
                     17 => {
                         if let Some(&v) = stack.last() {
-                            if v >= 0.0 && v <= usize::MAX as f64 {
-                                out.charstrings_offset = Some(v as usize);
-                            }
+                            out.charstrings_offset = dict_offset(v);
                         }
                     }
                     // Private: [size, offset]
                     18 => {
                         if stack.len() >= 2 {
-                            let sz = stack[stack.len() - 2];
-                            let off = stack[stack.len() - 1];
-                            if sz >= 0.0
-                                && off >= 0.0
-                                && sz <= usize::MAX as f64
-                                && off <= usize::MAX as f64
-                            {
-                                out.private = Some((sz as usize, off as usize));
+                            let sz = dict_offset(stack[stack.len() - 2]);
+                            let off = dict_offset(stack[stack.len() - 1]);
+                            if let (Some(sz), Some(off)) = (sz, off) {
+                                out.private = Some((sz, off));
                             }
                         }
                     }
                     // Subrs (Private DICT relative offset)
                     19 => {
                         if let Some(&v) = stack.last() {
-                            if v >= 0.0 && v <= usize::MAX as f64 {
-                                out.subrs_offset = Some(v as usize);
-                            }
+                            out.subrs_offset = dict_offset(v);
                         }
                     }
                     _ => {}
@@ -501,6 +490,14 @@ fn parse_dict(bytes: &[u8]) -> Option<ParsedDict> {
     }
 
     Some(out)
+}
+
+#[inline]
+fn dict_offset(v: f64) -> Option<usize> {
+    if !v.is_finite() || v < 0.0 || v > f64::from(u32::MAX) {
+        return None;
+    }
+    Some(v as usize)
 }
 
 #[inline]
@@ -567,18 +564,19 @@ struct Type2Vm<'a> {
     seen_width_op: bool,
     stem_count: usize,
     op_count: usize,
+    corrupt: bool,
     edges: &'a mut Vec<OutlineEdge>,
 }
 
 impl Type2Vm<'_> {
     fn exec(&mut self, code: &[u8], depth: u8) -> ExecStatus {
-        if depth > MAX_CFF_CALL_DEPTH {
+        if depth > MAX_CFF_CALL_DEPTH || self.corrupt {
             return ExecStatus::Error;
         }
         let mut pos = 0usize;
 
         while pos < code.len() {
-            if self.edges.len() >= MAX_TOTAL_GLYPH_EDGES {
+            if self.corrupt || self.edges.len() >= MAX_TOTAL_GLYPH_EDGES {
                 return ExecStatus::Error;
             }
             let b0 = code[pos];
@@ -1231,7 +1229,12 @@ impl Type2Vm<'_> {
     #[inline]
     fn move_to(&mut self, dx: f32, dy: f32) {
         self.close_subpath();
-        self.cur = (self.cur.0 + dx, self.cur.1 + dy);
+        let next = (self.cur.0 + dx, self.cur.1 + dy);
+        if !next.0.is_finite() || !next.1.is_finite() {
+            self.corrupt = true;
+            return;
+        }
+        self.cur = next;
         self.subpath_start = self.cur;
         self.in_subpath = true;
     }
@@ -1243,8 +1246,16 @@ impl Type2Vm<'_> {
             self.in_subpath = true;
         }
         let next = (self.cur.0 + dx, self.cur.1 + dy);
+        if !next.0.is_finite() || !next.1.is_finite() {
+            self.corrupt = true;
+            return;
+        }
         let a = self.xf.apply(self.cur.0, self.cur.1);
         let b = self.xf.apply(next.0, next.1);
+        if !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
+            self.corrupt = true;
+            return;
+        }
         push_edge(self.edges, a, b);
         self.cur = next;
     }
@@ -1258,12 +1269,34 @@ impl Type2Vm<'_> {
         let p1_raw = (p0_raw.0 + dx1, p0_raw.1 + dy1);
         let p2_raw = (p1_raw.0 + dx2, p1_raw.1 + dy2);
         let p3_raw = (p2_raw.0 + dx3, p2_raw.1 + dy3);
+        if !(p1_raw.0.is_finite()
+            && p1_raw.1.is_finite()
+            && p2_raw.0.is_finite()
+            && p2_raw.1.is_finite()
+            && p3_raw.0.is_finite()
+            && p3_raw.1.is_finite())
+        {
+            self.corrupt = true;
+            return;
+        }
         self.cur = p3_raw;
 
         let p0 = self.xf.apply(p0_raw.0, p0_raw.1);
         let p1 = self.xf.apply(p1_raw.0, p1_raw.1);
         let p2 = self.xf.apply(p2_raw.0, p2_raw.1);
         let p3 = self.xf.apply(p3_raw.0, p3_raw.1);
+        if !(p0.0.is_finite()
+            && p0.1.is_finite()
+            && p1.0.is_finite()
+            && p1.1.is_finite()
+            && p2.0.is_finite()
+            && p2.1.is_finite()
+            && p3.0.is_finite()
+            && p3.1.is_finite())
+        {
+            self.corrupt = true;
+            return;
+        }
 
         flatten_cubic_bezier(self.edges, p0, p1, p2, p3);
     }
@@ -1287,6 +1320,9 @@ fn flatten_cubic_bezier(
     let d2x = 3.0 * p2.0 - p0.0 - 2.0 * p3.0;
     let d2y = 3.0 * p2.1 - p0.1 - 2.0 * p3.1;
     let max_dev_sq = (d1x * d1x + d1y * d1y).max(d2x * d2x + d2y * d2y);
+    if !max_dev_sq.is_finite() {
+        return;
+    }
 
     // Flatness tolerance ~0.2px; 3x scale factor is already absorbed in d1/d2.
     let steps = if max_dev_sq <= 0.16 {
@@ -1315,7 +1351,8 @@ fn flatten_cubic_bezier(
 
 #[inline]
 fn read_u16_be(data: &[u8], off: usize) -> Option<u16> {
-    let s = data.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let s = data.get(off..end)?;
     Some(u16::from_be_bytes([s[0], s[1]]))
 }
 
@@ -1754,6 +1791,71 @@ pub(crate) mod tests {
         assert!(CffTable::parse(&[2, 0, 4, 1], 1000).is_none()); // CFF2 major=2 rejected
         assert!(CffTable::parse(&[1, 0, 2, 1], 1000).is_none()); // hdrSize < 4
         assert!(CffTable::parse(&[1, 0, 4, 9], 1000).is_none()); // offSize > 4
+
+        // 5. Regression: BCD real `1.8446744073709552E19` (== usize::MAX as f64) as CharStrings
+        //    offset must be rejected cleanly without integer overflow panic in `read_u16_be`.
+        let bcd_usize_max: &[u8] = &[
+            30, // BCD real op
+            0x1A, 0x84, 0x46, 0x74, 0x40, 0x73, 0x70, 0x95, 0x52, 0xB1, 0x9F,
+            17, // CharStrings op
+        ];
+        let mut crafted = vec![1u8, 0, 4, 1];
+        crafted.extend_from_slice(&build_cff_index(&[b"OverflowOTF"]));
+        crafted.extend_from_slice(&build_cff_index(&[bcd_usize_max]));
+        crafted.extend_from_slice(&build_cff_index(&[])); // String INDEX
+        crafted.extend_from_slice(&build_cff_index(&[])); // Global Subr INDEX
+        assert!(CffTable::parse(&crafted, 1000).is_none());
+
+        // 6. Regression: extreme & overflowing coordinates from Type 2 arithmetic must not panic
+        //    when rasterized through `TrueTypeFont` + `TileFramebuffer`.
+        //    Build `rmoveto(-1e12, -1e12); rlineto(2e12, 2e12); endchar` via `mul` (`12 24`).
+        let mut cs_extreme = Vec::new();
+        // Push -1e12 = -(10000 * 10000 * 10000)
+        for _ in 0..2 {
+            encode_cff_int(-10_000, &mut cs_extreme);
+            encode_cff_int(10_000, &mut cs_extreme);
+            cs_extreme.extend_from_slice(&[12, 24]); // -1e8
+            encode_cff_int(10_000, &mut cs_extreme);
+            cs_extreme.extend_from_slice(&[12, 24]); // -1e12
+        }
+        cs_extreme.push(21); // rmoveto(-1e12, -1e12)
+        for _ in 0..2 {
+            encode_cff_int(20_000, &mut cs_extreme);
+            encode_cff_int(10_000, &mut cs_extreme);
+            cs_extreme.extend_from_slice(&[12, 24]); // 2e8
+            encode_cff_int(10_000, &mut cs_extreme);
+            cs_extreme.extend_from_slice(&[12, 24]); // 2e12
+        }
+        cs_extreme.push(5); // rlineto(+2e12, +2e12)
+        cs_extreme.push(14); // endchar
+
+        // Also build `cur + dx -> f32::INFINITY` via repeated squaring + rmoveto + rlineto.
+        let mut cs_inf = Vec::new();
+        encode_cff_int(30_000, &mut cs_inf);
+        for _ in 0..3 {
+            cs_inf.extend_from_slice(&[12, 27]); // dup
+            cs_inf.extend_from_slice(&[12, 24]); // mul -> 9e8 -> 8.1e17 -> 6.5e35
+        }
+        encode_cff_int(400, &mut cs_inf);
+        cs_inf.extend_from_slice(&[12, 24]); // ~2.6e38 (finite)
+        cs_inf.extend_from_slice(&[12, 27]); // dup
+        cs_inf.push(21); // rmoveto(2.6e38, 2.6e38)
+        encode_cff_int(30_000, &mut cs_inf);
+        for _ in 0..3 {
+            cs_inf.extend_from_slice(&[12, 27]);
+            cs_inf.extend_from_slice(&[12, 24]);
+        }
+        encode_cff_int(400, &mut cs_inf);
+        cs_inf.extend_from_slice(&[12, 24]); // ~2.6e38
+        cs_inf.extend_from_slice(&[12, 27]); // dup
+        cs_inf.push(5); // rlineto -> cur + dx overflows to +inf
+        cs_inf.push(14);
+
+        let cff_ext = build_synthetic_cff_table(&[&[14], &cs_extreme, &cs_inf], &[], &[]);
+        let otto_ext = build_synthetic_otto_sfnt(&cff_ext, 3);
+        let font_ext = TrueTypeFont::from_bytes(otto_ext).expect("parse extreme CFF");
+        let mut fb = TileFramebuffer::new(64, 64, RgbaColor::WHITE);
+        fb.draw_text_styled(4.0, 4.0, "AB", RgbaColor::BLACK, 32.0, Some(&font_ext));
     }
 
     #[test]

@@ -223,7 +223,7 @@ pub fn unpack_woff1(data: &[u8], limits: WoffLimits) -> Result<Vec<u8>, WoffErro
         return Err(WoffError::MalformedHeader("invalid WOFF1 length"));
     }
     let num_tables = read_u16_be(data, 12).ok_or(WoffError::MalformedHeader("missing numTables"))?;
-    if num_tables == 0 || num_tables > limits.max_tables {
+    if num_tables == 0 || num_tables > limits.max_tables.min(4095) {
         return Err(WoffError::MalformedHeader("invalid WOFF1 numTables"));
     }
     let reserved = read_u16_be(data, 14).ok_or(WoffError::MalformedHeader("missing reserved"))?;
@@ -355,7 +355,7 @@ pub fn unpack_woff2(data: &[u8], limits: WoffLimits) -> Result<Vec<u8>, WoffErro
         return Err(WoffError::MalformedHeader("invalid WOFF2 length"));
     }
     let num_tables = read_u16_be(data, 12).ok_or(WoffError::MalformedHeader("missing numTables"))?;
-    if num_tables == 0 || num_tables > limits.max_tables {
+    if num_tables == 0 || num_tables > limits.max_tables.min(4095) {
         return Err(WoffError::MalformedHeader("invalid WOFF2 numTables"));
     }
     let reserved = read_u16_be(data, 14).ok_or(WoffError::MalformedHeader("missing reserved"))?;
@@ -1086,8 +1086,10 @@ fn assemble_sfnt(
     max_unpacked_bytes: usize,
 ) -> Result<Vec<u8>, WoffError> {
     tables.sort_by_key(|(tag, _)| *tag);
-    let num_tables = u16::try_from(tables.len())
-        .map_err(|_| WoffError::MalformedDirectory("too many tables"))?;
+    if tables.is_empty() || tables.len() > 4095 {
+        return Err(WoffError::MalformedDirectory("invalid table count"));
+    }
+    let num_tables = tables.len() as u16;
 
     let mut total_size = 12usize + tables.len() * 16;
     for (_, bytes) in &tables {
@@ -1231,15 +1233,28 @@ fn read_255uint16(data: &[u8], pos: &mut usize) -> Result<u16, WoffError> {
 }
 
 fn read_bbox(data: &[u8], pos: &mut usize) -> Result<(i16, i16, i16, i16), WoffError> {
-    let x_min = read_i16_be(data, *pos)
+    let p0 = *pos;
+    let p2 = p0
+        .checked_add(2)
+        .ok_or(WoffError::MalformedGlyfTransform("bbox offset overflow"))?;
+    let p4 = p0
+        .checked_add(4)
+        .ok_or(WoffError::MalformedGlyfTransform("bbox offset overflow"))?;
+    let p6 = p0
+        .checked_add(6)
+        .ok_or(WoffError::MalformedGlyfTransform("bbox offset overflow"))?;
+    let p8 = p0
+        .checked_add(8)
+        .ok_or(WoffError::MalformedGlyfTransform("bbox offset overflow"))?;
+    let x_min = read_i16_be(data, p0)
         .ok_or(WoffError::MalformedGlyfTransform("truncated bbox xMin"))?;
-    let y_min = read_i16_be(data, *pos + 2)
+    let y_min = read_i16_be(data, p2)
         .ok_or(WoffError::MalformedGlyfTransform("truncated bbox yMin"))?;
-    let x_max = read_i16_be(data, *pos + 4)
+    let x_max = read_i16_be(data, p4)
         .ok_or(WoffError::MalformedGlyfTransform("truncated bbox xMax"))?;
-    let y_max = read_i16_be(data, *pos + 6)
+    let y_max = read_i16_be(data, p6)
         .ok_or(WoffError::MalformedGlyfTransform("truncated bbox yMax"))?;
-    *pos += 8;
+    *pos = p8;
     Ok((x_min, y_min, x_max, y_max))
 }
 
@@ -1287,19 +1302,22 @@ fn clamp_i16(v: i32) -> i16 {
 
 #[inline]
 fn read_u16_be(data: &[u8], off: usize) -> Option<u16> {
-    let s = data.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let s = data.get(off..end)?;
     Some(u16::from_be_bytes([s[0], s[1]]))
 }
 
 #[inline]
 fn read_i16_be(data: &[u8], off: usize) -> Option<i16> {
-    let s = data.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let s = data.get(off..end)?;
     Some(i16::from_be_bytes([s[0], s[1]]))
 }
 
 #[inline]
 fn read_u32_be(data: &[u8], off: usize) -> Option<u32> {
-    let s = data.get(off..off + 4)?;
+    let end = off.checked_add(4)?;
+    let s = data.get(off..end)?;
     Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 
@@ -1778,6 +1796,15 @@ mod tests {
         assert!(read_uint_base128(&[0x80, 0x01], &mut pos).is_err());
         pos = 0;
         assert!(read_uint_base128(&[0x81, 0x80, 0x80, 0x80, 0x80, 0x01], &mut pos).is_err());
+
+        // 4. Regression: >4095 tables rejected cleanly even if caller sets max_tables = u16::MAX.
+        let huge_tables = (0..4096u32)
+            .map(|i| (i.to_be_bytes(), Vec::new()))
+            .collect();
+        assert!(matches!(
+            assemble_sfnt(SFNT_OTTO, huge_tables, 1024 * 1024),
+            Err(WoffError::MalformedDirectory(_))
+        ));
     }
 
     #[test]

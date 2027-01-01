@@ -736,7 +736,15 @@ impl GlyphMaskAtlas {
             max_fx = max_fx.max(e.x0).max(e.x1);
             max_fy = max_fy.max(e.y0).max(e.y1);
         }
-        if !min_fx.is_finite() {
+        if !(min_fx.is_finite()
+            && min_fy.is_finite()
+            && max_fx.is_finite()
+            && max_fy.is_finite())
+            || min_fx < -1_000_000.0
+            || max_fx > 1_000_000.0
+            || min_fy < -1_000_000.0
+            || max_fy > 1_000_000.0
+        {
             let empty = CachedGlyphMask {
                 dx: 0,
                 dy: 0,
@@ -752,8 +760,8 @@ impl GlyphMaskAtlas {
         let gy0 = min_fy.floor() as i32;
         let gx1 = max_fx.ceil() as i32;
         let gy1 = max_fy.ceil() as i32;
-        let gw = (gx1 - gx0).clamp(0, 256) as usize;
-        let gh = (gy1 - gy0).clamp(0, 256) as usize;
+        let gw = gx1.saturating_sub(gx0).clamp(0, 256) as usize;
+        let gh = gy1.saturating_sub(gy0).clamp(0, 256) as usize;
         let mask_bytes = gw * gh;
 
         if mask_bytes == 0 || mask_bytes > MAX_ATLAS_BYTES {
@@ -1207,6 +1215,9 @@ fn flatten_quad_bezier(
 
 #[inline]
 pub(crate) fn push_edge(edges: &mut Vec<OutlineEdge>, a: (f32, f32), b: (f32, f32)) {
+    if !(a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite()) {
+        return;
+    }
     if (a.1 - b.1).abs() > 1e-4 {
         edges.push(OutlineEdge {
             x0: a.0,
@@ -1316,19 +1327,22 @@ fn parse_cmap_table(cmap: &[u8]) -> HashMap<u32, u16> {
 
 #[inline]
 fn read_u16_be(data: &[u8], off: usize) -> Option<u16> {
-    let s = data.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let s = data.get(off..end)?;
     Some(u16::from_be_bytes([s[0], s[1]]))
 }
 
 #[inline]
 fn read_i16_be(data: &[u8], off: usize) -> Option<i16> {
-    let s = data.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let s = data.get(off..end)?;
     Some(i16::from_be_bytes([s[0], s[1]]))
 }
 
 #[inline]
 fn read_u32_be(data: &[u8], off: usize) -> Option<u32> {
-    let s = data.get(off..off + 4)?;
+    let end = off.checked_add(4)?;
+    let s = data.get(off..end)?;
     Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 

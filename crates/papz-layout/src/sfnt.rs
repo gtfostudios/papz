@@ -346,17 +346,20 @@ pub fn measure_wrapped_text(
 }
 
 fn read_u16_be(data: &[u8], off: usize) -> Option<u16> {
-    let s = data.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let s = data.get(off..end)?;
     Some(u16::from_be_bytes([s[0], s[1]]))
 }
 
 fn read_i16_be(data: &[u8], off: usize) -> Option<i16> {
-    let s = data.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let s = data.get(off..end)?;
     Some(i16::from_be_bytes([s[0], s[1]]))
 }
 
 fn read_u32_be(data: &[u8], off: usize) -> Option<u32> {
-    let s = data.get(off..off + 4)?;
+    let end = off.checked_add(4)?;
+    let s = data.get(off..end)?;
     Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 
