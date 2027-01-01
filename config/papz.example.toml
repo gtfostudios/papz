@@ -26,6 +26,7 @@ viewport = {
 }
 navigation_timeout_ms = 30_000
 action_timeout_ms = 10_000
+# proxy = "socks5h://127.0.0.1:9050"  # optional RFC 1928/1929 SOCKS5h proxy for builtin (remote DNS)
 
 [builtin]
 # Demand-driven stage limits for the in-process Rust browser engine (v0.2)

@@ -110,6 +110,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub isolate_origins: bool,
 
+    /// Outbound SOCKS5h proxy URL for `--browser builtin` (`socks5h://[user:pass@]host[:port]`; overrides PAPZ_PROXY & `[browser] proxy`).
+    #[arg(long, global = true)]
+    pub proxy: Option<String>,
+
     /// Emit token-lean AI-compact output (`@papz` header + schema-once TSV tables, zero ANSI) on QA CLI subcommands.
     #[arg(long, global = true)]
     pub ai: bool,
@@ -147,6 +151,7 @@ pub struct TomlBrowserSection {
     pub viewport: Option<Viewport>,
     pub ignore_https_errors: Option<bool>,
     pub user_agent: Option<String>,
+    pub proxy: Option<String>,
     pub navigation_timeout_ms: Option<u64>,
     pub action_timeout_ms: Option<u64>,
     pub idle_timeout_ms: Option<u64>,
@@ -299,6 +304,7 @@ pub struct ResolvedConfig {
     pub viewport: Viewport,
     pub ignore_https_errors: bool,
     pub user_agent: Option<String>,
+    pub proxy: Option<String>,
     pub storage_state: Option<PathBuf>,
     pub output_dir: PathBuf,
     pub action_timeout: Duration,
@@ -348,6 +354,7 @@ impl Default for ResolvedConfig {
             viewport: Viewport::default(),
             ignore_https_errors: true,
             user_agent: None,
+            proxy: None,
             storage_state: None,
             output_dir: std::env::temp_dir().join("papz"),
             action_timeout: Duration::from_millis(10_000),
@@ -414,6 +421,13 @@ impl TomlConfigFile {
         }
         if self.builtin.http_max_response_bytes < 4_096 {
             bail!("builtin.http_max_response_bytes must be at least 4096 bytes");
+        }
+        if let Some(ref proxy_raw) = self.browser.proxy {
+            let trimmed = proxy_raw.trim_matches(' ');
+            if !trimmed.is_empty() {
+                papz_wire::Socks5hProxy::parse(proxy_raw)
+                    .map_err(|e| anyhow::anyhow!("invalid browser.proxy: {e}"))?;
+            }
         }
         let _ = SandboxMode::from_config_str(&self.security.sandbox)?;
         Ok(())
@@ -548,6 +562,16 @@ impl ResolvedConfig {
             cfg.ignore_https_errors = ignore;
         }
         cfg.user_agent = raw.browser.user_agent;
+        cfg.proxy = args
+            .proxy
+            .clone()
+            .or_else(|| std::env::var("PAPZ_PROXY").ok())
+            .or(raw.browser.proxy)
+            .filter(|s| !s.trim_matches(' ').is_empty());
+        if let Some(ref proxy_raw) = cfg.proxy {
+            papz_wire::Socks5hProxy::parse(proxy_raw)
+                .map_err(|e| anyhow::anyhow!("invalid --proxy / PAPZ_PROXY / browser.proxy: {e}"))?;
+        }
         cfg.storage_state = args
             .storage_state
             .clone()
@@ -1293,6 +1317,7 @@ block_private_networks = true
             include_hidden: false,
             disable_web_security: false,
             isolate_origins: false,
+            proxy: None,
             ai: false,
             command: None,
         };
@@ -1340,6 +1365,33 @@ block_private_networks = true
 
         // Verify invalid bounds fail fast in `.validate()`.
         assert!(TomlConfigFile::from_toml_str("[builtin]\narena_cap_mib = 9999\n").is_err());
+
+        // Verify `[browser] proxy` TOML parsing, `--proxy` CLI override, and strict `socks5h://` validation.
+        let toml_with_proxy = TomlConfigFile::from_toml_str(
+            "[browser]\nproxy = \"socks5h://127.0.0.1:9050\"\n",
+        )
+        .expect("valid socks5h proxy in TOML");
+        assert_eq!(
+            toml_with_proxy.browser.proxy.as_deref(),
+            Some("socks5h://127.0.0.1:9050")
+        );
+        assert!(
+            TomlConfigFile::from_toml_str("[browser]\nproxy = \"socks5://127.0.0.1:9050\"\n")
+                .is_err()
+        );
+        assert!(
+            TomlConfigFile::from_toml_str("[browser]\nproxy = \"http://127.0.0.1:8080\"\n")
+                .is_err()
+        );
+        let cli_proxy =
+            CliArgs::parse_from(["papz", "--proxy", "socks5h://user:pass@127.0.0.1:1080"]);
+        let cfg_proxy = ResolvedConfig::from_cli(&cli_proxy).expect("valid --proxy CLI flag");
+        assert_eq!(
+            cfg_proxy.proxy.as_deref(),
+            Some("socks5h://user:pass@127.0.0.1:1080")
+        );
+        let cli_bad_proxy = CliArgs::parse_from(["papz", "--proxy", "socks5://127.0.0.1:1080"]);
+        assert!(ResolvedConfig::from_cli(&cli_bad_proxy).is_err());
     }
 
     #[test]

@@ -82,6 +82,7 @@ impl BrowserProcess {
                 block_private_networks: cfg.block_private_networks,
                 block_ads_and_trackers: cfg.builtin.block_ads_and_trackers,
                 enforce_cors: cfg.enforce_cors,
+                proxy_url: cfg.proxy.clone(),
             };
             let b_cfg = papz_builtin::BuiltinConfig {
                 viewport_width: cfg.viewport.width,

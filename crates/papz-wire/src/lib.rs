@@ -12,6 +12,9 @@ pub mod h2;
 pub mod hpack;
 pub mod psl;
 pub mod security_headers;
+pub mod socks5;
+
+pub use socks5::{Socks5Auth, Socks5BoundAddr, Socks5ReplyCode, Socks5Target, Socks5hProxy};
 
 use base64::Engine as _;
 use bytes::BytesMut;
@@ -429,12 +432,26 @@ impl ShardedDnsCache {
 /// # Errors
 /// Returns `WireError::InvalidUrl` if any label exceeds 63 octets or the full domain exceeds 253 octets.
 pub fn idna_to_ascii(domain: &str) -> Result<String, WireError> {
+    if domain.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(WireError::InvalidUrl(
+            "host contains forbidden control characters".into(),
+        ));
+    }
     let trimmed = domain.trim();
     if trimmed.is_empty() {
         return Err(WireError::InvalidUrl("empty host".into()));
     }
     if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        return Ok(trimmed.to_ascii_lowercase());
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let v6: std::net::Ipv6Addr = inner
+            .parse()
+            .map_err(|_| WireError::InvalidUrl(format!("invalid IPv6 host '{trimmed}'")))?;
+        return Ok(format!("[{v6}]"));
+    }
+    if trimmed.contains([' ', '\t', '/', '\\', '@', '?', '#', '[', ']']) {
+        return Err(WireError::InvalidUrl(
+            "host contains invalid characters".into(),
+        ));
     }
     let normalized_dots = trimmed.replace(['\u{3002}', '\u{FF0E}', '\u{FF61}'], ".");
     let mut labels = Vec::new();
@@ -580,6 +597,11 @@ impl ParsedUrl {
     /// # Errors
     /// Returns `WireError::InvalidUrl` on unsupported schemes or malformed authority/port syntax.
     pub fn parse_http(raw: &str) -> Result<Self, WireError> {
+        if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+            return Err(WireError::InvalidUrl(
+                "URL contains forbidden CRLF or null-byte characters".into(),
+            ));
+        }
         let trimmed = raw.trim();
         let (scheme, rest) = trimmed
             .split_once("://")
@@ -1521,6 +1543,9 @@ pub struct WireClientConfig {
     pub block_private_networks: bool,
     pub block_ads_and_trackers: bool,
     pub enforce_cors: bool,
+    /// Optional outbound SOCKS5h proxy URI (`socks5h://[user:pass@]host[:port]`).
+    /// Remote DNS resolution (`ATYP=0x03`) is enforced so target hostnames never leak locally.
+    pub proxy_url: Option<String>,
 }
 
 impl Default for WireClientConfig {
@@ -1532,7 +1557,17 @@ impl Default for WireClientConfig {
             block_private_networks: false,
             block_ads_and_trackers: true,
             enforce_cors: true,
+            proxy_url: None,
         }
+    }
+}
+
+impl WireClientConfig {
+    /// Builder helper to route all outbound HTTP/HTTPS/WS/WSS connections through a `socks5h://` proxy.
+    #[must_use]
+    pub fn with_proxy_url(mut self, proxy_url: impl Into<String>) -> Self {
+        self.proxy_url = Some(proxy_url.into());
+        self
     }
 }
 
@@ -1566,6 +1601,7 @@ struct PooledH2Entry {
 
 pub struct WireClient {
     cfg: WireClientConfig,
+    proxy: Result<Option<socks5::Socks5hProxy>, String>,
     pub cookies: Arc<CookieJar>,
     pub cache: Arc<HttpCache>,
     pub dns_cache: Arc<ShardedDnsCache>,
@@ -1626,8 +1662,19 @@ impl WireClient {
     #[must_use]
     pub fn new(cfg: WireClientConfig) -> Self {
         let cache = Arc::new(HttpCache::new(cfg.cache_ram_bytes));
+        // Parse configured SOCKS5h proxy upfront; invalid non-empty proxy URLs fail closed
+        // on outbound connects rather than silently bypassing the proxy.
+        let proxy = match cfg.proxy_url.as_deref() {
+            Some(raw) if !raw.trim_matches(' ').is_empty() => {
+                socks5::Socks5hProxy::parse(raw)
+                    .map(Some)
+                    .map_err(|e| e.to_string())
+            }
+            _ => Ok(None),
+        };
         Self {
             cfg,
+            proxy,
             cookies: Arc::new(CookieJar::new()),
             cache,
             dns_cache: Arc::new(ShardedDnsCache::new()),
@@ -1636,6 +1683,36 @@ impl WireClient {
             ad_filter: DomainBlockFilter::default(),
             exchanges: Mutex::new(VecDeque::new()),
             h2_pool: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Configures a validated outbound `socks5h://` proxy on this client.
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: socks5::Socks5hProxy) -> Self {
+        self.cfg.proxy_url = Some(proxy.to_string());
+        self.proxy = Ok(Some(proxy));
+        self
+    }
+
+    /// Parses and configures a `socks5h://[user:pass@]host[:port]` outbound proxy on this client.
+    ///
+    /// # Errors
+    /// Returns [`WireError::InvalidUrl`] when `proxy_url` is malformed or not a `socks5h://` URI.
+    pub fn with_proxy_url(mut self, proxy_url: &str) -> Result<Self, WireError> {
+        let parsed = socks5::Socks5hProxy::parse(proxy_url)?;
+        self.cfg.proxy_url = Some(proxy_url.to_string());
+        self.proxy = Ok(Some(parsed));
+        Ok(self)
+    }
+
+    /// Returns the active validated SOCKS5h proxy, or an error if `WireClientConfig::proxy_url` was invalid.
+    ///
+    /// # Errors
+    /// Returns [`WireError::InvalidUrl`] if an invalid proxy URI was supplied in [`WireClientConfig`].
+    pub fn proxy(&self) -> Result<Option<&socks5::Socks5hProxy>, WireError> {
+        match &self.proxy {
+            Ok(opt) => Ok(opt.as_ref()),
+            Err(msg) => Err(WireError::InvalidUrl(msg.clone())),
         }
     }
 
@@ -1775,7 +1852,23 @@ impl WireClient {
         Ok(safe)
     }
 
-    /// Opens an SSRF-validated TCP or HTTP/1.1-ALPN TLS stream for `ws://` / `wss://` WebSockets.
+    /// Opens an outbound TCP stream to `(host, port)`, routing through the configured `socks5h://`
+    /// proxy (with remote DNS resolution and target SSRF checks) or connecting directly via
+    /// connect-time SSRF validation and RFC 8305 Happy Eyeballs v2.
+    ///
+    /// # Errors
+    /// Returns [`WireError`] on invalid target/proxy configuration, SSRF denial, or connect failure.
+    pub async fn connect_tcp(&self, host: &str, port: u16) -> Result<TcpStream, WireError> {
+        if let Some(proxy) = self.proxy()? {
+            return socks5::socks5h_connect(proxy, host, port, self.cfg.block_private_networks)
+                .await;
+        }
+        let safe_addrs = self.resolve_and_validate_addrs(host, port).await?;
+        connect_happy_eyeballs(&safe_addrs, HAPPY_EYEBALLS_DELAY).await
+    }
+
+    /// Opens an SSRF-validated TCP or HTTP/1.1-ALPN TLS stream for `ws://` / `wss://` WebSockets
+    /// (routing transparently through `socks5h://` when configured).
     ///
     /// # Errors
     /// Returns [`WireError`] on invalid scheme, blocked tracker domain, SSRF block, or connect error.
@@ -1787,14 +1880,16 @@ impl WireClient {
         if self.cfg.block_ads_and_trackers && self.ad_filter.is_blocked(&parsed.host) {
             return Err(WireError::BlockedDomain(parsed.host));
         }
-        let safe_addrs = self
-            .resolve_and_validate_addrs(&parsed.host, parsed.port)
-            .await?;
-        let tcp = connect_happy_eyeballs(&safe_addrs, HAPPY_EYEBALLS_DELAY).await?;
+        let tcp = self.connect_tcp(&parsed.host, parsed.port).await?;
         if parsed.scheme == "wss" {
             let connector = shared_ws_tls_connector()?;
-            let server_name = ServerName::try_from(parsed.host.clone())
-                .map_err(|_| WireError::InvalidUrl(parsed.host))?;
+            let tls_host = parsed
+                .host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
+            let server_name =
+                ServerName::try_from(tls_host).map_err(|_| WireError::InvalidUrl(parsed.host))?;
             let tls = connector
                 .connect(server_name, tcp)
                 .await
@@ -2152,14 +2247,23 @@ impl WireClient {
                 "zstd, br, gzip, deflate"
             };
 
-            // 1. Resolve via 16-shard DNS cache + enforce connect-time SSRF guard on every hop
-            //    (even before reusing a pooled TLS ALPN `h2` session to prevent DNS-rebinding bypass).
-            let safe_addrs = self
-                .resolve_and_validate_addrs(&parsed.host, parsed.port)
-                .await?;
+            // 1. Validate target SSRF rules on every hop (even before reusing a pooled TLS ALPN `h2`
+            //    session to prevent DNS-rebinding bypass). When a `socks5h://` proxy is active,
+            //    skip local DNS resolution completely so hostnames never leak locally.
+            let proxy_opt = self.proxy()?.cloned();
+            let direct_addrs = if proxy_opt.is_some() {
+                let target = socks5::Socks5Target::parse(&parsed.host)?;
+                socks5::validate_proxied_target_ssrf(&target, self.cfg.block_private_networks)?;
+                None
+            } else {
+                Some(
+                    self.resolve_and_validate_addrs(&parsed.host, parsed.port)
+                        .await?,
+                )
+            };
 
             // 2. Check per-origin pooled ALPN `h2` session first (scoped lock dropped before `.await`),
-            //    falling back to RFC 8305 Happy Eyeballs v2 staggered IPv6/IPv4 connect on miss or stale idle EOF.
+            //    falling back to SOCKS5h tunnel or RFC 8305 Happy Eyeballs v2 connect on miss or stale idle EOF.
             let origin_key = parsed.origin();
             let mut pooled_outcome = None;
             if parsed.scheme == "https" {
@@ -2210,10 +2314,26 @@ impl WireClient {
                 if let Some(reused) = pooled_outcome {
                     reused
                 } else {
-                    let tcp = connect_happy_eyeballs(&safe_addrs, HAPPY_EYEBALLS_DELAY).await?;
+                    let tcp = if let Some(ref proxy) = proxy_opt {
+                        socks5::socks5h_connect(
+                            proxy,
+                            &parsed.host,
+                            parsed.port,
+                            self.cfg.block_private_networks,
+                        )
+                        .await?
+                    } else {
+                        let safe_addrs = direct_addrs.as_deref().unwrap_or(&[]);
+                        connect_happy_eyeballs(safe_addrs, HAPPY_EYEBALLS_DELAY).await?
+                    };
                     if parsed.scheme == "https" {
                         let connector = shared_tls_connector()?;
-                        let server_name = ServerName::try_from(parsed.host.clone())
+                        let tls_host = parsed
+                            .host
+                            .trim_start_matches('[')
+                            .trim_end_matches(']')
+                            .to_string();
+                        let server_name = ServerName::try_from(tls_host)
                             .map_err(|_| WireError::InvalidUrl(parsed.host.clone()))?;
                         let mut tls = connector
                             .connect(server_name, tcp)
