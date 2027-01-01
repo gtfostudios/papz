@@ -1323,11 +1323,26 @@ async fn handle_webmcp(
             let frame_id = target_frame_id(state, &tid).await;
             let list_expr = r#"(async () => {
                 const mc = typeof navigator !== 'undefined' ? navigator.modelContext : null;
-                let raw = [];
-                if (mc && typeof mc.getTools === 'function') raw = await mc.getTools();
-                else if (mc && typeof mc.listTools === 'function') raw = await mc.listTools();
-                else if (Array.isArray(globalThis.__webmcpTools)) raw = globalThis.__webmcpTools;
-                return (raw || []).filter(t => t && t.name).map(t => ({
+                const raw = [];
+                const seen = new Set();
+                let mcTools = [];
+                if (mc && typeof mc.getTools === 'function') mcTools = await mc.getTools();
+                else if (mc && typeof mc.listTools === 'function') mcTools = await mc.listTools();
+                for (const t of (mcTools || [])) {
+                    if (t && t.name && !seen.has(String(t.name))) {
+                        seen.add(String(t.name));
+                        raw.push(t);
+                    }
+                }
+                if (Array.isArray(globalThis.__webmcpTools)) {
+                    for (const t of globalThis.__webmcpTools) {
+                        if (t && t.name && !seen.has(String(t.name))) {
+                            seen.add(String(t.name));
+                            raw.push(t);
+                        }
+                    }
+                }
+                return raw.map(t => ({
                     name: String(t.name),
                     description: String(t.description || ''),
                     inputSchema: t.inputSchema ?? undefined,
@@ -1413,20 +1428,24 @@ async fn handle_webmcp(
                 "(async (req) => {{ \
                     try {{ \
                         const mc = typeof navigator !== 'undefined' ? navigator.modelContext : null; \
-                        if (mc && typeof mc.callTool === 'function') {{ \
-                            const res = await mc.callTool(req.name, req.input || {{}}); \
-                            return {{ ok: true, output: res === undefined ? null : res }}; \
-                        }} \
-                        if (mc && typeof mc.executeTool === 'function') {{ \
-                            const res = await mc.executeTool(req.name, req.input || {{}}); \
-                            return {{ ok: true, output: res === undefined ? null : res }}; \
-                        }} \
-                        if (Array.isArray(globalThis.__webmcpTools)) {{ \
-                            const found = globalThis.__webmcpTools.find(t => t && t.name === req.name && typeof t.execute === 'function'); \
-                            if (found) {{ \
-                                const res = await found.execute(req.input || {{}}); \
+                        const legacy = Array.isArray(globalThis.__webmcpTools) \
+                            ? globalThis.__webmcpTools.find(t => t && t.name === req.name && typeof t.execute === 'function') \
+                            : null; \
+                        if (mc && (typeof mc.callTool === 'function' || typeof mc.executeTool === 'function')) {{ \
+                            let registered = null; \
+                            if (typeof mc.getTools === 'function') registered = await mc.getTools(); \
+                            else if (typeof mc.listTools === 'function') registered = await mc.listTools(); \
+                            const hasRegistered = !Array.isArray(registered) || registered.some(t => t && t.name === req.name); \
+                            if (hasRegistered || !legacy) {{ \
+                                const res = typeof mc.callTool === 'function' \
+                                    ? await mc.callTool(req.name, req.input || {{}}) \
+                                    : await mc.executeTool(req.name, req.input || {{}}); \
                                 return {{ ok: true, output: res === undefined ? null : res }}; \
                             }} \
+                        }} \
+                        if (legacy) {{ \
+                            const res = await legacy.execute(req.input || {{}}); \
+                            return {{ ok: true, output: res === undefined ? null : res }}; \
                         }} \
                         return {{ ok: false, error: 'no such tool: ' + req.name }}; \
                     }} catch (e) {{ \
