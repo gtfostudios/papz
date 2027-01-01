@@ -3,6 +3,7 @@
 
 use papz::config::ResolvedConfig;
 use papz::context::BrowserContextManager;
+use papz::engine::BrowserKind;
 use serde_json::json;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -60,7 +61,10 @@ async fn spawn_fixture_server() -> (String, tokio::task::JoinHandle<()>) {
 
 #[tokio::test]
 async fn live_chromium_launch_events_and_shutdown() {
-    let cfg = ResolvedConfig::default();
+    let cfg = ResolvedConfig {
+        browser: BrowserKind::Chromium,
+        ..ResolvedConfig::default()
+    };
     if cfg.chromium_path.is_none() {
         eprintln!("SKIP live_chromium_launch_events_and_shutdown: no Chromium binary on this host");
         return;

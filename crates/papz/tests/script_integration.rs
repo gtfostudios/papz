@@ -11,6 +11,7 @@
 
 use papz::config::{discover_chromium, ResolvedConfig};
 use papz::context::BrowserContextManager;
+use papz::engine::BrowserKind;
 use papz::mcp::handle_raw_frame;
 use papz::tools::ToolRegistry;
 use serde_json::{json, Value};
@@ -92,6 +93,7 @@ async fn phase8_quickjs_sandbox_state_limits_and_read_only_enforcement() {
     let (base_url, server_task) = start_fixture_server().await;
 
     let mut cfg = ResolvedConfig {
+        browser: BrowserKind::Chromium,
         read_only: true,
         allowed_domains: vec!["127.0.0.1".to_string()],
         ..Default::default()

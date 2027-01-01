@@ -13,7 +13,7 @@ use std::time::Duration;
 #[command(
     name = "papz",
     version,
-    about = "Fast Rust browser MCP server (89 tools; Builtin, Chromium, Firefox, WebKit, Servo) & headless QA CLI"
+    about = "Fast Rust browser MCP server (89 tools; Builtin default, Chromium, Firefox, WebKit, Servo) & headless QA CLI"
 )]
 pub struct CliArgs {
     /// Path to TOML v1.1 browser/MCP configuration file (`papz.toml`).
@@ -29,23 +29,23 @@ pub struct CliArgs {
     #[arg(long)]
     pub mode: Option<String>,
 
-    /// Target browser engine (`builtin`, `chromium`, `firefox`, `webkit`, `servo`; overrides config & PAPZ_BROWSER).
+    /// Target browser engine (`builtin` [default], `chromium`, `firefox`, `webkit`, `servo`; overrides config & PAPZ_BROWSER).
     #[arg(long, global = true)]
     pub browser: Option<String>,
 
-    /// Explicit path to Chromium / Chrome binary (overrides auto-discovery and PAPZ_CHROMIUM).
+    /// Explicit path to Chromium / Chrome binary (selects `chromium` engine unless `--browser` is set; overrides auto-discovery and PAPZ_CHROMIUM).
     #[arg(long)]
     pub chromium: Option<PathBuf>,
 
-    /// Explicit path to Firefox binary (overrides auto-discovery and PAPZ_FIREFOX).
+    /// Explicit path to Firefox binary (selects `firefox` engine unless `--browser` is set; overrides auto-discovery and PAPZ_FIREFOX).
     #[arg(long)]
     pub firefox: Option<PathBuf>,
 
-    /// Explicit path to WebKit WebDriver binary (`WebKitWebDriver`, `WPEWebDriver`, or `safaridriver`; overrides PAPZ_WEBKIT).
+    /// Explicit path to WebKit WebDriver binary (`WebKitWebDriver`, `WPEWebDriver`, or `safaridriver`; selects `webkit` engine unless `--browser` is set; overrides PAPZ_WEBKIT).
     #[arg(long)]
     pub webkit: Option<PathBuf>,
 
-    /// Explicit path to Servo browser binary (`servoshell` / `servo`; overrides PAPZ_SERVO).
+    /// Explicit path to Servo browser binary (`servoshell` / `servo`; selects `servo` engine unless `--browser` is set; overrides PAPZ_SERVO).
     #[arg(long)]
     pub servo: Option<PathBuf>,
 
@@ -333,10 +333,10 @@ impl Default for ResolvedConfig {
             capabilities.insert(cap.to_string());
         }
         let chromium_path = discover_chromium(true);
-        let default_browser = if chromium_path.is_some() || !cfg!(feature = "builtin") {
-            BrowserKind::Chromium
-        } else {
+        let default_browser = if cfg!(feature = "builtin") {
             BrowserKind::Builtin
+        } else {
+            BrowserKind::Chromium
         };
         Self {
             browser: default_browser,
@@ -476,14 +476,40 @@ impl ResolvedConfig {
 
         let base_defaults = Self::default();
         // 1. Apply browser & launch options.
-        let browser_name = args
+        // Precedence: `--browser` > explicit engine binary CLI flag (`--chromium`/`--firefox`/`--webkit`/`--servo`)
+        // > `PAPZ_BROWSER` env > `[browser] engine` in `papz.toml` > compiled-in default (`builtin`).
+        let explicit_cli_browser = args
             .browser
             .clone()
-            .or_else(|| std::env::var("PAPZ_BROWSER").ok())
-            .or_else(|| raw.browser.engine.clone());
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if args.chromium.is_some() {
+                    Some("chromium".to_string())
+                } else if args.firefox.is_some() {
+                    Some("firefox".to_string())
+                } else if args.webkit.is_some() {
+                    Some("webkit".to_string())
+                } else if args.servo.is_some() {
+                    Some("servo".to_string())
+                } else {
+                    None
+                }
+            });
+        let browser_name = explicit_cli_browser
+            .or_else(|| {
+                std::env::var("PAPZ_BROWSER")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                raw.browser
+                    .engine
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+            });
         let browser = match browser_name {
-            Some(ref name) if !name.trim().is_empty() => name.parse::<BrowserKind>()?,
-            _ => base_defaults.browser,
+            Some(ref name) => name.parse::<BrowserKind>()?,
+            None => base_defaults.browser,
         };
         let mut cfg = Self {
             browser,
@@ -1435,5 +1461,114 @@ block_private_networks = true
             .iter()
             .find_map(|d| find_cached_browser_binary(d, "chromium-", &["bin/chrome"]));
         assert_eq!(found, Some(own.join("chrome")));
+    }
+
+    #[test]
+    fn defaults_to_builtin_and_honors_explicit_engine_overrides() {
+        let empty_cfg = tempfile::NamedTempFile::new().expect("empty toml");
+        let cfg_arg = empty_cfg.path().to_string_lossy().to_string();
+
+        #[cfg(feature = "builtin")]
+        assert_eq!(ResolvedConfig::default().browser, BrowserKind::Builtin);
+
+        let cli_default = CliArgs::parse_from(["papz", "--config", &cfg_arg]);
+        let cfg_default = ResolvedConfig::from_cli(&cli_default).expect("default cli");
+        if std::env::var("PAPZ_BROWSER")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            #[cfg(feature = "builtin")]
+            assert_eq!(cfg_default.browser, BrowserKind::Builtin);
+        }
+
+        // Explicit `--browser` selects external engines cleanly.
+        for (flag, expected) in [
+            ("builtin", BrowserKind::Builtin),
+            ("chromium", BrowserKind::Chromium),
+            ("firefox", BrowserKind::Firefox),
+            ("webkit", BrowserKind::WebKit),
+            ("servo", BrowserKind::Servo),
+        ] {
+            let cli = CliArgs::parse_from(["papz", "--config", &cfg_arg, "--browser", flag]);
+            let cfg = ResolvedConfig::from_cli(&cli).expect("explicit --browser");
+            assert_eq!(cfg.browser, expected);
+        }
+
+        // Explicit binary path flags select their corresponding engine unless `--browser` is set.
+        for (flag, expected) in [
+            ("--chromium", BrowserKind::Chromium),
+            ("--firefox", BrowserKind::Firefox),
+            ("--webkit", BrowserKind::WebKit),
+            ("--servo", BrowserKind::Servo),
+        ] {
+            let cli = CliArgs::parse_from(["papz", "--config", &cfg_arg, flag, "/opt/browser"]);
+            let cfg = ResolvedConfig::from_cli(&cli).expect("explicit binary flag");
+            assert_eq!(cfg.browser, expected);
+        }
+
+        // Explicit `--browser builtin` still wins even when `--chromium` path is also supplied.
+        let cli_both = CliArgs::parse_from([
+            "papz",
+            "--config",
+            &cfg_arg,
+            "--browser",
+            "builtin",
+            "--chromium",
+            "/opt/chromium",
+        ]);
+        let cfg_both = ResolvedConfig::from_cli(&cli_both).expect("explicit --browser wins");
+        assert_eq!(cfg_both.browser, BrowserKind::Builtin);
+
+        // Attach endpoints select their required external protocol engines.
+        let cli_cdp = CliArgs::parse_from([
+            "papz",
+            "--config",
+            &cfg_arg,
+            "--cdp-url",
+            "http://127.0.0.1:9222",
+        ]);
+        assert_eq!(
+            ResolvedConfig::from_cli(&cli_cdp).expect("cdp").browser,
+            BrowserKind::Chromium
+        );
+        let cli_relay = CliArgs::parse_from(["papz", "--config", &cfg_arg, "--relay"]);
+        assert_eq!(
+            ResolvedConfig::from_cli(&cli_relay).expect("relay").browser,
+            BrowserKind::Chromium
+        );
+        let cli_bidi = CliArgs::parse_from([
+            "papz",
+            "--config",
+            &cfg_arg,
+            "--bidi-url",
+            "ws://127.0.0.1:9222",
+        ]);
+        assert_eq!(
+            ResolvedConfig::from_cli(&cli_bidi).expect("bidi").browser,
+            BrowserKind::Firefox
+        );
+
+        // TOML `[browser] engine = "chromium"` overrides default, and CLI `--browser builtin` overrides TOML.
+        let mut toml_cr = tempfile::NamedTempFile::new().expect("toml chromium");
+        writeln!(toml_cr, "[browser]\nengine = \"chromium\"\n").expect("write toml");
+        let toml_cr_arg = toml_cr.path().to_string_lossy().to_string();
+        if std::env::var("PAPZ_BROWSER")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            let cli_toml = CliArgs::parse_from(["papz", "--config", &toml_cr_arg]);
+            assert_eq!(
+                ResolvedConfig::from_cli(&cli_toml).expect("toml cr").browser,
+                BrowserKind::Chromium
+            );
+        }
+        let cli_override =
+            CliArgs::parse_from(["papz", "--config", &toml_cr_arg, "--browser", "builtin"]);
+        assert_eq!(
+            ResolvedConfig::from_cli(&cli_override)
+                .expect("cli override")
+                .browser,
+            BrowserKind::Builtin
+        );
     }
 }

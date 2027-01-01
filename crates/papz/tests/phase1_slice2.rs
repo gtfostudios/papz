@@ -4,6 +4,7 @@
 use base64::Engine as _;
 use papz::config::ResolvedConfig;
 use papz::context::BrowserContextManager;
+use papz::engine::BrowserKind;
 use papz::mcp::handle_raw_frame;
 use papz::tools::ToolRegistry;
 use serde_json::{json, Value};
@@ -85,7 +86,10 @@ async fn call_tool(
 #[tokio::test]
 async fn slice2_observation_tools_end_to_end() {
     let out_dir = tempfile::tempdir().expect("temp out dir");
-    let mut cfg = ResolvedConfig::default();
+    let mut cfg = ResolvedConfig {
+        browser: BrowserKind::Chromium,
+        ..ResolvedConfig::default()
+    };
     if cfg.chromium_path.is_none() {
         eprintln!("SKIP slice2_observation_tools_end_to_end: no Chromium on host");
         return;

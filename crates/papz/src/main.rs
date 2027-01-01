@@ -52,15 +52,69 @@ async fn run_main(args: CliArgs) -> Result<()> {
     let is_serve_cdp = matches!(args.command, Some(papz::qa::QaCommand::ServeCdp(_)));
     if is_serve_cdp
         && args.browser.is_none()
+        && args.chromium.is_none()
+        && args.firefox.is_none()
+        && args.webkit.is_none()
+        && args.servo.is_none()
         && std::env::var("PAPZ_BROWSER")
             .ok()
             .is_none_or(|v| v.trim().is_empty())
     {
         cfg.browser = papz::engine::BrowserKind::Builtin;
     }
-    if cfg.browser == papz::engine::BrowserKind::Builtin {
+
+    // Apply the in-process Landlock + W^X seccomp-bpf self-sandbox only for commands that
+    // actually execute the built-in browser engine without spawning external browser binaries
+    // or binding relay/CDP sockets first (`serve-cdp` applies the sandbox right after binding).
+    let should_apply_sandbox = cfg.browser == papz::engine::BrowserKind::Builtin
+        && match &args.command {
+            None => true,
+            Some(papz::qa::QaCommand::Shot(s)) => {
+                if args.output_dir.is_none() {
+                    if let Some(parent) = s
+                        .output
+                        .as_deref()
+                        .and_then(|p| p.parent())
+                        .filter(|p| !p.as_os_str().is_empty())
+                    {
+                        cfg.output_dir = parent.to_path_buf();
+                    }
+                }
+                true
+            }
+            Some(papz::qa::QaCommand::VisualRegression(v)) => {
+                if args.output_dir.is_none() {
+                    if let Some(ref out_dir) = v.out_dir {
+                        cfg.output_dir = out_dir.clone();
+                    }
+                }
+                true
+            }
+            Some(papz::qa::QaCommand::A11y(_)) => true,
+            Some(papz::qa::QaCommand::ResponsiveAudit(r)) => {
+                // Skip seccomp `execve` confinement when `--browsers` requests any external engine.
+                r.browsers.as_deref().is_none_or(|csv| {
+                    csv.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .all(|tok| {
+                            tok.parse::<papz::engine::BrowserKind>()
+                                .is_ok_and(|k| k == papz::engine::BrowserKind::Builtin)
+                        })
+                })
+            }
+            Some(
+                papz::qa::QaCommand::Doctor(_)
+                | papz::qa::QaCommand::Relay(_)
+                | papz::qa::QaCommand::Pair(_)
+                | papz::qa::QaCommand::Sheet(_)
+                | papz::qa::QaCommand::ServeCdp(_),
+            ) => false,
+        };
+    if should_apply_sandbox {
         papz::sandbox::apply_builtin_sandbox(&cfg)?;
     }
+
     if let Some(cmd) = args.command {
         if let papz::qa::QaCommand::ServeCdp(serve_args) = cmd {
             return papz::cdp_server::run_serve_cdp_cli(serve_args, cfg).await;

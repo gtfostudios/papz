@@ -200,9 +200,11 @@ pub async fn run_serve_cdp_cli(args: ServeCdpArgs, mut cfg: ResolvedConfig) -> R
             token: token.clone(),
             engine: None,
         },
-        cfg,
+        cfg.clone(),
     )
     .await?;
+    // Confine the process after TCP bind so Landlock `NET_BIND_TCP` does not block startup.
+    crate::sandbox::apply_builtin_sandbox(&cfg)?;
 
     let auth_status = if token.is_some() {
         "Bearer token required"

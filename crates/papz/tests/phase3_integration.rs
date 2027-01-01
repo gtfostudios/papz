@@ -5,6 +5,7 @@
 
 use papz::config::ResolvedConfig;
 use papz::context::BrowserContextManager;
+use papz::engine::BrowserKind;
 use papz::mcp::handle_raw_frame;
 use papz::tools::ToolRegistry;
 use serde_json::{json, Value};
@@ -97,7 +98,10 @@ async fn call_tool(
 
 #[tokio::test]
 async fn phase3_all_eleven_tools_end_to_end() {
-    let mut cfg = ResolvedConfig::default();
+    let mut cfg = ResolvedConfig {
+        browser: BrowserKind::Chromium,
+        ..ResolvedConfig::default()
+    };
     if cfg.chromium_path.is_none() {
         eprintln!("SKIP phase3_all_eleven_tools_end_to_end: no Chromium on host");
         return;

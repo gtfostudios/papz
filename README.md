@@ -65,7 +65,7 @@ Full methodology, 16-tab scaling numbers, and reproduction commands live in [BEN
 
 | Area | Capabilities |
 | :--- | :--- |
-| **Five Selectable Engines** | Auto-selects the built-in zero-copy Rust browser (`--browser builtin`) when no external browser is installed, and drives Chromium/Chrome/Edge (direct CDP), Firefox (direct W3C WebDriver BiDi, no `geckodriver`), WebKit/Safari (`WebKitWebDriver`/`safaridriver`), and Servo (`servoshell`) behind one `BrowserEngine` trait. |
+| **Five Selectable Engines** | Runs the built-in zero-copy Rust browser (`builtin`) by default with zero external dependencies, and drives Chromium/Chrome/Edge (direct CDP), Firefox (direct W3C WebDriver BiDi, no `geckodriver`), WebKit/Safari (`WebKitWebDriver`/`safaridriver`), and Servo (`servoshell`) behind one `BrowserEngine` trait when explicitly requested (`--browser`, `PAPZ_BROWSER`, `papz.toml`, `--chromium`/`--firefox`/`--webkit`/`--servo`, or attach flags). |
 | **Demand-Driven 3-Stage Pipeline** | `builtin` runs Stage-1 Arena DOM + QuickJS-ng + pull ARIA snapshots by default (`8.1 MiB Pss`), computes Stage-2 Taffy Flexbox/Grid + SFNT font metrics only when geometry is queried (`0` RGBA buffers), and allocates Stage-3 `64x64` dirty-tile PNG or vector PDF 1.7 output only when requested. |
 | **Token-Saving Snapshot Diffs** | `browser_snapshot` with `diff: true` returns only what changed since the last step (60% to 90% fewer tokens), plus `maxChars` caps for large pages. |
 | **Visual Set-of-Mark** | `browser_annotate` draws numbered `[1]..[N]` overlays on interactive elements across both `builtin` and external browsers so vision models click accurately on headless Linux servers. |
@@ -118,8 +118,6 @@ Works with Antigravity, Claude Code, Cursor, VS Code, Windsurf, Zed, or any MCP 
     "papz": {
       "command": "papz",
       "args": [
-        "--browser",
-        "builtin",
         "--caps",
         "storage,pdf,network,vision,testing,devtools"
       ]
@@ -128,7 +126,7 @@ Works with Antigravity, Claude Code, Cursor, VS Code, Windsurf, Zed, or any MCP 
 }
 ```
 
-For custom viewports, engine defaults, or domain allowlists, copy [config/papz.example.toml](config/papz.example.toml) to `~/.config/papz/config.toml` (see [CONFIGURATION.md](CONFIGURATION.md)).
+`papz` uses the built-in zero-copy Rust browser (`builtin`) by default. Pass `--browser chromium` (or `firefox`, `webkit`, `servo`) when a task needs an external browser. For custom viewports, engine defaults, or domain allowlists, copy [config/papz.example.toml](config/papz.example.toml) to `~/.config/papz/config.toml` (see [CONFIGURATION.md](CONFIGURATION.md)).
 
 ### Optional 2-Tool Code Mode (`--mode code`)
 
@@ -139,7 +137,7 @@ Keep Classic mode (default) for full drop-in `@playwright/mcp` tool compatibilit
   "mcpServers": {
     "papz": {
       "command": "papz",
-      "args": ["--browser", "builtin", "--mode", "code"]
+      "args": ["--mode", "code"]
     }
   }
 }
@@ -162,9 +160,9 @@ papz --relay --read-only --allow-domains example.com,*.example.com
 ```bash
 papz doctor --json
 papz doctor --ai
-papz --browser builtin shot http://localhost:3000/ /tmp/page.png
-papz --browser builtin a11y / /login /dashboard
-papz --browser builtin a11y --ai --top 25 / /login /dashboard
+papz shot http://localhost:3000/ /tmp/page.png
+papz a11y / /login /dashboard
+papz a11y --ai --top 25 / /login /dashboard
 papz visual-regression --ai --out-dir reports/screenshots
 papz responsive-audit --ai --browsers=builtin,chromium,firefox --all-viewports /dashboard
 ```

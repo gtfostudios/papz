@@ -90,7 +90,15 @@ async fn code_mode_two_tool_profile_full_qa_loop_and_maestro_hardening() {
         return;
     };
 
-    let cli = CliArgs::parse_from(["papz", "--mode", "code", "--allow-domains", "127.0.0.1"]);
+    let cli = CliArgs::parse_from([
+        "papz",
+        "--browser",
+        "chromium",
+        "--mode",
+        "code",
+        "--allow-domains",
+        "127.0.0.1",
+    ]);
     let cfg = ResolvedConfig::from_cli(&cli).expect("resolve code mode config");
     assert!(cfg.code_mode);
 

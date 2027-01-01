@@ -42,7 +42,7 @@ Every numeric key carries an explicit unit suffix (`_ms`, `_secs`, `_bytes`, `_k
 
 | Key | Type | Default | Notes & Limits |
 | :--- | :--- | :--- | :--- |
-| **`engine`** | `string` | `"builtin"` (auto-selected when no external engine is requested) | Target engine: `"builtin"` (in-process zero-copy Rust browser), `"chromium"` (aliases `"chrome"`, `"edge"`, `"brave"`), `"firefox"` (`"gecko"`), `"webkit"` (`"safari"`, `"wpe"`), or `"servo"`. |
+| **`engine`** | `string` | `"builtin"` | Target engine: `"builtin"` (default; in-process zero-copy Rust browser), `"chromium"` (aliases `"chrome"`, `"edge"`, `"brave"`), `"firefox"` (`"gecko"`), `"webkit"` (`"safari"`, `"wpe"`), or `"servo"`. Explicit CLI flags (`--chromium`, `--firefox`, `--webkit`, `--servo`, `--cdp-url`, `--bidi-url`, `--relay`) select their corresponding engine unless `--browser` is set. |
 | **`headless`** | `bool` | `true` | Runs external browsers without a visible OS window (`builtin` is always headless). |
 | **`executable_path`** | `string` (optional) | Auto-discovered | Explicit binary path when using an external engine (`chromium`, `firefox`, `webkit`, `servo`). |
 | **`cdp_url`** | `string` (optional) | Unset | Attach to a running Chromium CDP endpoint (`http://127.0.0.1:9222` or `ws://...`). |

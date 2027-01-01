@@ -23,8 +23,8 @@ pub type EngineFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + '
 /// Supported and planned browser engine backends selectable via `--browser` / `PAPZ_BROWSER`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BrowserKind {
-    Builtin,
     #[default]
+    Builtin,
     Chromium,
     Firefox,
     WebKit,
@@ -2022,6 +2022,11 @@ mod tests {
 
     #[test]
     fn parses_browser_kind_aliases_and_reports_capabilities() {
+        assert_eq!(BrowserKind::default(), BrowserKind::Builtin);
+        assert_eq!(
+            "builtin".parse::<BrowserKind>().unwrap(),
+            BrowserKind::Builtin
+        );
         assert_eq!(
             "chromium".parse::<BrowserKind>().unwrap(),
             BrowserKind::Chromium

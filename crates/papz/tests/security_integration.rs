@@ -4,6 +4,7 @@
 
 use papz::config::ResolvedConfig;
 use papz::context::BrowserContextManager;
+use papz::engine::BrowserKind;
 use papz::mcp::handle_raw_frame;
 use papz::tools::ToolRegistry;
 use serde_json::{json, Value};
@@ -40,7 +41,10 @@ fn is_rejected(res: &Value) -> bool {
 #[tokio::test]
 async fn security_blocks_file_urls_path_traversal_symlinks_and_enforces_0600_perms() {
     let tmp_dir = tempfile::tempdir().expect("tmp dir");
-    let mut cfg = ResolvedConfig::default();
+    let mut cfg = ResolvedConfig {
+        browser: BrowserKind::Chromium,
+        ..ResolvedConfig::default()
+    };
     if cfg.chromium_path.is_none() {
         eprintln!("SKIP security_blocks_file_urls_path_traversal_symlinks_and_enforces_0600_perms: no Chromium on host");
         return;

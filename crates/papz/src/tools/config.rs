@@ -27,13 +27,21 @@ fn handle_get_config(_args: Value, ctx: Arc<Mutex<BrowserContextManager>>) -> To
         let cfg = { ctx.lock().await.config.clone() };
         let mut caps: Vec<&String> = cfg.capabilities.iter().collect();
         caps.sort();
+        let executable_path = match cfg.browser {
+            crate::engine::BrowserKind::Builtin => None,
+            crate::engine::BrowserKind::Chromium => cfg.chromium_path.as_ref(),
+            crate::engine::BrowserKind::Firefox => cfg.firefox_path.as_ref(),
+            crate::engine::BrowserKind::WebKit => cfg.webkit_path.as_ref(),
+            crate::engine::BrowserKind::Servo => cfg.servo_path.as_ref(),
+        }
+        .map(|p| p.display().to_string());
         let doc = json!({
             "browser": {
-                "browserName": "chromium",
+                "browserName": cfg.browser.as_str(),
                 "isolated": cfg.isolated,
                 "launchOptions": {
                     "headless": cfg.headless,
-                    "executablePath": cfg.chromium_path.as_ref().map(|p| p.display().to_string()),
+                    "executablePath": executable_path,
                     "args": cfg.launch_args,
                 },
                 "contextOptions": {

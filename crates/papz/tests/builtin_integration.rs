@@ -1000,9 +1000,10 @@ async fn builtin_cli_ai_mode_doctor_a11y_responsive_and_errors() {
 
     let bin = env!("CARGO_BIN_EXE_papz");
 
-    // 1. `papz --browser builtin doctor --no-launch --ai`
+    // 1. `papz doctor --no-launch --ai` defaults to `builtin` even without `--browser builtin`
     let doc_out = Command::new(bin)
-        .args(["--browser", "builtin", "doctor", "--no-launch", "--ai"])
+        .env_remove("PAPZ_BROWSER")
+        .args(["doctor", "--no-launch", "--ai"])
         .output()
         .expect("spawn papz doctor --ai");
     assert!(
@@ -1012,6 +1013,10 @@ async fn builtin_cli_ai_mode_doctor_a11y_responsive_and_errors() {
     );
     let doc_stdout = String::from_utf8(doc_out.stdout).expect("utf8");
     assert!(doc_stdout.starts_with("@papz cmd=doctor ok=true "));
+    assert!(
+        doc_stdout.contains("engine=builtin "),
+        "expected default engine=builtin, got: {doc_stdout}"
+    );
     assert!(doc_stdout.contains("#engines[5/5]\tengine\tstatus\tversion\tpath\n"));
     assert!(!doc_stdout.contains('\x1b'));
 

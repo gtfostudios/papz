@@ -3,6 +3,7 @@
 
 use papz::config::ResolvedConfig;
 use papz::context::BrowserContextManager;
+use papz::engine::BrowserKind;
 use papz::mcp::handle_raw_frame;
 use papz::tools::ToolRegistry;
 use regex::Regex;
@@ -108,7 +109,10 @@ fn find_ref(yaml: &str, role: &str, label: &str) -> String {
 
 #[tokio::test]
 async fn slice4_forms_keyboard_select_and_hover_end_to_end() {
-    let cfg = ResolvedConfig::default();
+    let cfg = ResolvedConfig {
+        browser: BrowserKind::Chromium,
+        ..ResolvedConfig::default()
+    };
     if cfg.chromium_path.is_none() {
         eprintln!("SKIP slice4_forms_keyboard_select_and_hover_end_to_end: no Chromium on host");
         return;

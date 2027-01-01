@@ -1,6 +1,6 @@
 //! Native Rust CLI QA subcommands (`shot`, `visual-regression`, `a11y`, `responsive-audit`, `doctor`).
-//! Generic by default (configurable via `config/papz-qa.json`, `papz-qa.json`, or `--qa-config`)
-//! with parallel CDP tabs inside a single headless Chromium process.
+//! Generic by default (configurable via `config/papz-qa.toml`, `papz-qa.toml`, or `--qa-config`)
+//! running on the built-in zero-copy Rust browser by default (or external Chromium/Firefox/WebKit/Servo).
 
 use crate::ai_render::{
     format_ai_error, render_a11y_ai, render_doctor_ai, render_pair_ai, render_responsive_audit_ai,
@@ -132,7 +132,7 @@ pub enum QaCommand {
     A11y(A11yArgs),
     /// Run multi-viewport responsive, table, toolbar, chrome-budget & modal audit.
     ResponsiveAudit(ResponsiveAuditArgs),
-    /// Diagnose browser discovery (Chromium, Firefox, WebKit, Servo), QuickJS/relay status, ffmpeg codecs, and live handshake latency.
+    /// Diagnose browser discovery (Builtin default, Chromium, Firefox, WebKit, Servo), QuickJS/relay status, ffmpeg codecs, and live handshake latency.
     Doctor(DoctorArgs),
     /// Run the authenticated loopback WebSocket relay for the companion MV3 browser extension.
     Relay(RelayArgs),
@@ -164,7 +164,7 @@ pub struct DoctorArgs {
     /// Emit machine-readable JSON health report.
     #[arg(long)]
     pub json: bool,
-    /// Skip live Chromium launch test (check binary discovery & ffmpeg only).
+    /// Skip live browser launch test (check binary discovery & ffmpeg only).
     #[arg(long)]
     pub no_launch: bool,
 }
@@ -3247,10 +3247,20 @@ async fn run_doctor(args: DoctorArgs, base_cfg: ResolvedConfig, ai: bool) -> Res
             browser_kind.as_str(),
             browser_kind.protocol_name()
         );
+        if cfg!(feature = "builtin") {
+            println!("  [OK]   Builtin:  v{version} (in-process zero-copy Rust, default)");
+        } else {
+            println!("  [INFO] Builtin:  disabled at compile time (--no-default-features)");
+        }
         match (&chromium_path, &chromium_version) {
             (Some(p), Some(v)) => println!("  [OK]   Chromium: {v} ({p})"),
             (Some(p), None) => println!("  [OK]   Chromium: {p}"),
-            (None, _) => println!("  [WARN] Chromium: not found (install Chromium / chrome-headless-shell or set PAPZ_CHROMIUM)"),
+            (None, _) if browser_kind == crate::engine::BrowserKind::Chromium => {
+                println!("  [WARN] Chromium: not found (install Chromium / chrome-headless-shell or set PAPZ_CHROMIUM)")
+            }
+            (None, _) => {
+                println!("  [INFO] Chromium: not found (optional; install Chromium / chrome-headless-shell or set PAPZ_CHROMIUM)")
+            }
         }
         match (&firefox_path, &firefox_version) {
             (Some(p), Some(v)) => println!("  [OK]   Firefox:  {v} ({p})"),

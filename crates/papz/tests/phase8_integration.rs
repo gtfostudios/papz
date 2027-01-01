@@ -6,6 +6,7 @@
 
 use papz::config::ResolvedConfig;
 use papz::context::BrowserContextManager;
+use papz::engine::BrowserKind;
 use papz::mcp::handle_raw_frame;
 use papz::tools::ToolRegistry;
 use serde_json::{json, Value};
@@ -119,7 +120,10 @@ fn is_error(res: &Value) -> bool {
 #[tokio::test]
 async fn phase8_diff_shadow_audit_and_har_superpowers() {
     let tmp_dir = tempfile::tempdir().expect("tmp dir");
-    let mut cfg = ResolvedConfig::default();
+    let mut cfg = ResolvedConfig {
+        browser: BrowserKind::Chromium,
+        ..ResolvedConfig::default()
+    };
     if cfg.chromium_path.is_none() {
         eprintln!("SKIP phase8_diff_shadow_audit_and_har_superpowers: no Chromium on host");
         return;

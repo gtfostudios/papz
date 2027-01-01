@@ -4,6 +4,7 @@
 
 use papz::config::ResolvedConfig;
 use papz::context::BrowserContextManager;
+use papz::engine::BrowserKind;
 use papz::mcp::handle_raw_frame;
 use papz::tools::ToolRegistry;
 use regex::Regex;
@@ -106,7 +107,10 @@ async fn call_tool(
 
 #[tokio::test]
 async fn phase2a_tabs_back_media_network_files_drag_drop() {
-    let cfg = ResolvedConfig::default();
+    let cfg = ResolvedConfig {
+        browser: BrowserKind::Chromium,
+        ..ResolvedConfig::default()
+    };
     if cfg.chromium_path.is_none() {
         eprintln!("SKIP phase2a_tabs_back_media_network_files_drag_drop: no Chromium on host");
         return;

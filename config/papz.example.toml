@@ -15,7 +15,7 @@ output_dir = "/tmp/papz"
 save_trace = false
 
 [browser]
-# "builtin" (in-process zero-copy Rust browser, v0.2 target default),
+# "builtin" (default, in-process zero-copy Rust browser),
 # or external: "chromium", "firefox", "webkit", "servo"
 engine = "builtin"
 headless = true
