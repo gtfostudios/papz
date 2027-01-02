@@ -187,6 +187,14 @@ See [TESTING.md](TESTING.md) for the complete verification catalog, [COMPATIBILI
 
 ---
 
+## Ecosystem Sister Projects
+
+- [`papz-desktop`](https://github.com/gtfostudios/papz-desktop): Full-desktop and single-app AI operator over DinkyWire (`DKW1`) with GUI-Geass lossless WebP token budgeting (`overview`, `dirty_crop`, `dual`, also supported on `browser_take_screenshot` via `preset` and `sinceSeq`).
+- [`papz-mobile`](https://github.com/gtfostudios/papz-mobile): Android and iOS device automation, farm management, and StrongBox biometric lease approver.
+- [`dinkydesk`](https://github.com/gtfostudios/dinkydesk): Self-hosted remote desktop, terminal gateway, `wcp` 4-tier SSH copy CLI, and `dinkydesk-host` DinkyWire (`DKW1`) workstation server.
+
+---
+
 ## Help Us Test and Improve It
 
 `papz` is **pre-1.0 (`v0.2.2`)**. If you use browser MCP tools with AI coding agents, try swapping `papz --browser builtin` into your config and let us know where a site, browser version, or MCP client behaves differently than expected.
