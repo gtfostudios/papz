@@ -10,6 +10,7 @@ pub mod image;
 pub mod sheet;
 pub mod svg;
 pub mod ttf_glyf;
+pub mod vision;
 pub mod woff;
 
 pub use image::{
